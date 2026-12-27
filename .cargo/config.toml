@@ -1,0 +1,4 @@
+[env]
+# Minimum supported macOS. Keep in step with LSMinimumSystemVersion in
+# packaging/Info.plist; scripts/bundle fails if the two differ.
+MACOSX_DEPLOYMENT_TARGET = "14.0"

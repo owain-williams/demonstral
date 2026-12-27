@@ -1,0 +1,14 @@
+#!/bin/bash
+# The one check entry point, used locally, by Orkestrion and by CI.
+# Needs no macOS privacy permissions: tests that need a GPU or a permission are #[ignore]d.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+step() { printf '\n==> %s\n' "$*"; "$@"; }
+
+step cargo fmt --all --check
+step cargo clippy --workspace --all-targets --locked -- -D warnings
+step cargo test --workspace --locked
+step ./scripts/bundle --debug
+
+printf '\nAll checks passed.\n'

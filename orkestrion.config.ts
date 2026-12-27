@@ -1,7 +1,7 @@
 import type { OrkestrionConfig } from "orkestrion";
 
 export default {
-  setup: "cargo install",
+  setup: "cargo fetch --locked",
   implement: {
     model: "claude-sonnet-5-6",
   },
@@ -9,7 +9,7 @@ export default {
     model: "claude-opus-5-6",
   },
   verify: {
-    commands: ["cargo check"],
+    commands: ["./scripts/check"],
   },
   reviews: {
     autoFix: {
