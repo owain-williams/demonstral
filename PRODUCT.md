@@ -1,0 +1,101 @@
+# Product
+
+<!-- impeccable:product-schema 1 -->
+
+## Platform
+
+web
+
+## Stack
+
+- **App:** native macOS-first desktop app in Rust with GPUI. The `web` value above is the closest one the schema allows (`web`, `ios`, `android`, `adaptive`); it does not mean the app has a browser interface. iOS and Android guidance does not apply.
+- **App tokens:** `brand/design/tokens.json`.
+- **Web surfaces (marketing site and similar):** `brand/design/tokens.css`. Framework and host are undecided.
+- **Status:** the repository is an empty Rust scaffold. GPUI has not been added yet.
+
+## Users
+
+**Primary: automation builders.** Consultants or internal teams who capture other people's processes and turn them into agent workflows. The person who knows the process and the person building the workflow may therefore be different people.
+
+No secondary audience is confirmed. The brand book's website mockup has a "For developers" navigation item, but that is concept material.
+
+## Product Purpose
+
+Demonstral captures a deliberately started, scoped computer demonstration, turns its actions and evidence into reviewable steps, and exports a portable, agent-ready workflow bundle.
+
+It exists because the way people work is hard to put into words. Its promise is to make an experienced user's tacit knowledge visible and transferable.
+
+Success metrics are undecided.
+
+## Positioning
+
+- **Category:** agent demonstration workspace.
+- **One-liner:** Show an AI agent how you do a task, one meaningful interaction at a time.
+- **Mechanism:** it captures meaningful actions with contextual evidence rather than hours of idle video. Each step gets intent, an expected outcome, and privacy or approval boundaries before anything is exported.
+- **Local-first** is the stated design intent. It is not yet an implemented or verified property.
+
+## Operating Context
+
+The intended workflow is **Capture, Review, Hand off**:
+
+1. **Capture:** the user deliberately starts a recording with a defined source scope. Actions, context and screenshots are collected.
+2. **Review:** the user checks before/after evidence for each step, edits its intent and expected outcome, and removes sensitive information.
+3. **Hand off:** the user exports a bundle containing a human-readable guide, structured events and reviewed evidence.
+
+Which agents or tools consume the bundle is undecided.
+
+## Capabilities and Constraints
+
+Nothing below is implemented. These are the product rules future work must preserve:
+
+- Recording is never invisible. Capture state, source scope, elapsed time, and pause and stop controls are always clear.
+- Stop and pause respond immediately.
+- Review playback is separate from automation. Playback is not replay.
+- Redaction is a deliberate review state, never represented by an ambiguous blur alone.
+- Export stays unavailable until required privacy checks are complete, and the interface shows what remains.
+- Idle gaps remain visible in the timeline against real elapsed time.
+
+**Terminology:** demonstration, step, evidence, intent, expected outcome, checkpoint, source scope, handoff. Outputs are "structured demonstration guides" or "agent-ready workflow bundles".
+
+**Undecided:** bundle format, supported applications, capture method and permissions, first-release scope, pricing, licence, release date, and platforms after macOS.
+
+## Brand Commitments
+
+The brand pack in `brand/` (v1.0) is binding. `brand/design/design.md` is the authority for identity, visual rules, motion and launch language; this file does not restate them.
+
+- **Name:** Demonstral. It is proposed, not cleared: domain availability and trademark checks are outstanding before public launch.
+- **Tagline:** Teach agents by doing.
+- **Campaign line:** Stop explaining. Start showing.
+- **Voice:** direct, practical, assured, human; calm and a little rebellious.
+- **Logos:** use the supplied SVG masters, never retyped or approximated versions.
+
+**Never claim:** model-weight training, autonomous replay, guaranteed execution or accuracy, zero risk, universal app compatibility, or that human approval is unnecessary.
+
+**Calls to action:** "Join the early access list" or "Explore the concept" only when the real flow exists. "Download for macOS" only when a compatible build exists.
+
+## Evidence on Hand
+
+- Brand book: `brand/brand-book.html`, `brand/Demonstral-Brand-Book.pdf`
+- Logos and icons: `brand/logos/`, `brand/icons/`
+- Campaign art: `brand/campaign/`. `trace-sculpture.png` is generated artwork, not a product screenshot.
+- Fonts with OFL notices: `brand/typography/`. Keep the notices when redistributing the fonts.
+
+The brand book's product screens, sample workflow and website are concept mockups with sample data. Do not present them as working features.
+
+**Absent, do not fabricate:** customers, logos, testimonials, ratings, signups, performance figures, real product screenshots, or a live service.
+
+## Product Principles
+
+1. **Recording is always deliberate and visible.** The user chooses what to record and can always see that it is happening.
+2. **Evidence sits beside intent.** Each step shows what happened as well as why.
+3. **Nothing leaves without review.** Privacy checks and human approval are explicit gates.
+4. **Capture what matters.** Meaningful actions take priority over continuous footage.
+5. **Claim only what is real.** Concepts are labelled as concepts, and promises match shipped capability.
+
+## Accessibility & Inclusion
+
+No formal standard has been chosen. The brand pack requires:
+
+- Respect for the system reduced-motion preference.
+- States labelled with text or an icon, never by colour alone.
+- Contrast verified for derived states and at real text sizes.

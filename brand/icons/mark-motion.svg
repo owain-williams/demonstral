@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+<title id="title">Demonstral trace, animated from start to end</title>
+<style>
+.route{stroke-dasharray:230;animation:trace .9s cubic-bezier(.2,.7,.2,1) both}
+.end{animation:end .9s ease both;transform-origin:65px 99px}
+@keyframes trace{from{stroke-dashoffset:230}to{stroke-dashoffset:0}}
+@keyframes end{0%,70%{opacity:0;transform:scale(.5)}100%{opacity:1;transform:scale(1)}}
+@media(prefers-reduced-motion:reduce){.route,.end{animation:none;stroke-dashoffset:0;opacity:1}}
+</style>
+<path class="route" d="M29 99V28H57C81 28 99 43 99 63.5S81 99 65 99" fill="none" stroke="#F5F1E8" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="29" cy="99" r="10.5" fill="#F5F1E8"/>
+<circle class="end" cx="65" cy="99" r="10.5" fill="#FF5B35"/>
+</svg>
