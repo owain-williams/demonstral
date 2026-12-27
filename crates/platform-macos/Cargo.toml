@@ -1,0 +1,6 @@
+[package]
+name = "demonstral-platform-macos"
+description = "macOS platform adapter; the only crate that may contain capture code"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true

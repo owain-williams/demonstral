@@ -1,0 +1,9 @@
+[package]
+name = "demonstral-exporter"
+description = "Reviewed workflow bundle export"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+demonstral-model.workspace = true

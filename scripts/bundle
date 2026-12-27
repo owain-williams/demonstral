@@ -1,0 +1,48 @@
+#!/bin/sh
+# Builds and signs target/bundle/Demonstral.app for Apple Silicon.
+#
+# DEMONSTRAL_SIGNING_IDENTITY names the codesigning identity from your keychain.
+# It defaults to "-", an ad-hoc signature. See docs/development.md.
+set -eu
+cd "$(dirname "$0")/.."
+
+identity=${DEMONSTRAL_SIGNING_IDENTITY:--}
+target=aarch64-apple-darwin
+app=target/bundle/Demonstral.app
+contents=$app/Contents
+iconset=target/bundle/Demonstral.iconset
+
+cargo build --release --locked --package demonstral --target "$target"
+
+rm -rf "$app" "$iconset"
+mkdir -p "$contents/MacOS" "$contents/Resources/Licenses" "$iconset"
+
+cp "target/$target/release/demonstral" "$contents/MacOS/Demonstral"
+cp packaging/Info.plist "$contents/Info.plist"
+cp brand/typography/*-OFL.txt "$contents/Resources/Licenses/"
+
+version=$(cargo pkgid --package demonstral | sed 's/.*[#@]//')
+plutil -replace CFBundleShortVersionString -string "$version" "$contents/Info.plist"
+plutil -replace CFBundleVersion -string "$version" "$contents/Info.plist"
+
+for size in 16 32 128 256 512; do
+    cp "brand/icons/app-icon-$size.png" "$iconset/icon_${size}x$size.png"
+    cp "brand/icons/app-icon-$((size * 2)).png" "$iconset/icon_${size}x$size@2x.png"
+done
+iconutil --convert icns --output "$contents/Resources/Demonstral.icns" "$iconset"
+rm -rf "$iconset"
+
+declared=$(plutil -extract LSMinimumSystemVersion raw "$contents/Info.plist")
+built=$(otool -l "$contents/MacOS/Demonstral" | awk '$1 == "minos" { print $2 }')
+if [ "$declared" != "$built" ]; then
+    echo "Info.plist declares macOS $declared but the binary was built for $built" >&2
+    exit 1
+fi
+
+codesign --force --sign "$identity" "$app"
+codesign --verify --strict "$app"
+
+echo "Built $app"
+if [ "$identity" = "-" ]; then
+    echo "Ad-hoc signed: macOS may ask for permissions again after each rebuild."
+fi

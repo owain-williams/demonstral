@@ -1,0 +1,21 @@
+#!/bin/sh
+# The one check for this repository. CI and Orkestrion run this same script.
+# None of it needs macOS permissions, a display or a signing identity.
+set -eu
+cd "$(dirname "$0")/.."
+
+step() { printf '\n==> %s\n' "$1"; }
+
+step "Format"
+cargo fmt --all --check
+
+step "Clippy, warnings denied"
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+step "Tests, including crate boundaries"
+cargo test --workspace --locked
+
+step "App build"
+cargo build --package demonstral --locked
+
+step "All checks passed"

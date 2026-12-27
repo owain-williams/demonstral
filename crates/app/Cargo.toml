@@ -1,0 +1,13 @@
+[package]
+name = "demonstral"
+description = "Demonstral desktop app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+demonstral-platform-macos.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true

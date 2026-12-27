@@ -11,7 +11,7 @@ web
 - **App:** native macOS-first desktop app in Rust with GPUI. The `web` value above is the closest one the schema allows (`web`, `ios`, `android`, `adaptive`); it does not mean the app has a browser interface. iOS and Android guidance does not apply.
 - **App tokens:** `brand/design/tokens.json`.
 - **Web surfaces (marketing site and similar):** `brand/design/tokens.css`. Framework and host are undecided.
-- **Status:** the repository is an empty Rust scaffold. GPUI has not been added yet.
+- **Status:** the app opens to an empty library. It cannot record, review or export yet. Real-Mac results are in `docs/real-mac-checklist.md`; build instructions are in `docs/development.md`.
 
 ## Users
 
@@ -46,7 +46,7 @@ Which agents or tools consume the bundle is undecided.
 
 ## Capabilities and Constraints
 
-Nothing below is implemented. These are the product rules future work must preserve:
+None of the behaviour below is implemented. These are the product rules future work must preserve:
 
 - Recording is never invisible. Capture state, source scope, elapsed time, and pause and stop controls are always clear.
 - Stop and pause respond immediately.
@@ -57,7 +57,9 @@ Nothing below is implemented. These are the product rules future work must prese
 
 **Terminology:** demonstration, step, evidence, intent, expected outcome, checkpoint, source scope, handoff. Outputs are "structured demonstration guides" or "agent-ready workflow bundles".
 
-**Undecided:** bundle format, supported applications, capture method and permissions, first-release scope, pricing, licence, release date, and platforms after macOS.
+**Decided:** macOS 14 or later on Apple Silicon only. Versions nobody has tested are described as untested.
+
+**Undecided:** supported applications, capture method and permissions, pricing, licence, release date, and platforms after macOS.
 
 ## Brand Commitments
 

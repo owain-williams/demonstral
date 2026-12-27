@@ -1,0 +1,9 @@
+[package]
+name = "demonstral-storage"
+description = "Local session persistence"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+demonstral-model.workspace = true

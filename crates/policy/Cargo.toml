@@ -1,0 +1,6 @@
+[package]
+name = "demonstral-policy"
+description = "Privacy and scope rules shared by capture, review and export"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true

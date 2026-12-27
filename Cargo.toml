@@ -1,6 +1,22 @@
-[package]
-name = "demonstral"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+publish = false
 
-[dependencies]
+[workspace.dependencies]
+demonstral-model = { path = "crates/model" }
+demonstral-platform-macos = { path = "crates/platform-macos" }
+demonstral-policy = { path = "crates/policy" }
+
+# Pre-1.0: every release may break the API, so the versions are exact.
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+# `runtime_shaders` compiles Metal shaders at launch, so building needs only the
+# Command Line Tools rather than a full Xcode with the Metal toolchain.
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

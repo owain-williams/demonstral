@@ -1,0 +1,9 @@
+[package]
+name = "demonstral-engine"
+description = "Turns captured observations into ordered session events"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+demonstral-policy.workspace = true

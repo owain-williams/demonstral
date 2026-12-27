@@ -1,0 +1,9 @@
+[package]
+name = "boundary-check"
+description = "Fails the build when a portable crate depends on GPUI or macOS capture code"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true

@@ -1,0 +1,4 @@
+# Oldest macOS the binaries may load on. Keep in step with LSMinimumSystemVersion
+# in packaging/Info.plist; scripts/bundle fails if they differ.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.0"
