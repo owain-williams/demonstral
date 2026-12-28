@@ -1,19 +1,28 @@
-//! `workflow.md`, made only from what is in `workflow.json`.
+//! `workflow.md`, made only from what is in `workflow.json`, and the guide of a text-only export,
+//! which has no images and no other files next to it.
 
 use std::fmt::Write;
 
 use demonstral_engine::role_name;
+use demonstral_model::{is_valid_name, literal, references};
 
 use crate::contract::{
-    Action, Annotation, Counts, GATE_RULE, Image, NO_PERMISSION, Screenshot, Statement, Step,
-    Target, Text, UNTRUSTED, Workflow,
+    Action, Annotation, Counts, GATE_RULE, Image, NO_PERMISSION, Parameter, Recording, Screenshot,
+    Statement, Step, Target, Text, UNTRUSTED, Workflow,
 };
 
 /// Stands for what the author did not write.
 const UNSPECIFIED: &str = "Unspecified.";
 
-/// A part of the guide that can be shown by itself. All of them together are `workflow.md`.
-#[derive(Debug)]
+/// What a guide has to say itself if it is all that is exported.
+pub struct Alone<'a> {
+    pub recording: &'a Recording,
+    /// Those of the workflow, without references to other files.
+    pub limitations: &'a [String],
+}
+
+/// A part of a guide that can be shown by itself. All of them together are the file.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Section {
     pub name: String,
     pub markdown: String,
@@ -23,9 +32,14 @@ impl Section {
     fn new(name: impl Into<String>, lines: Lines) -> Self {
         Self {
             name: name.into(),
-            markdown: lines.0,
+            markdown: lines.text,
         }
     }
+}
+
+/// The whole file.
+pub fn join(sections: &[Section]) -> String {
+    sections.iter().map(|section| &*section.markdown).collect()
 }
 
 /// The image that a line of the guide shows, as its path in the bundle. Text from outside never
@@ -35,12 +49,19 @@ pub fn image_path(line: &str) -> Option<&str> {
     path.strip_suffix(')')
 }
 
-pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
-    let mut lines = Lines::default();
+pub fn workflow(workflow: &Workflow, counts: &Counts, alone: Option<&Alone>) -> Vec<Section> {
+    let names = workflow.parameters.iter().flatten();
+    let names: Vec<_> = names.map(|parameter| &*parameter.name).collect();
+    let new_lines = || Lines {
+        text: String::new(),
+        names: &names,
+        has_images: alone.is_none(),
+    };
+    let mut lines = new_lines();
     // Only a preview can be without a goal.
     let goal = match &*workflow.goal.text {
         "" => UNSPECIFIED.into(),
-        goal => escape(goal),
+        goal => lines.written(goal),
     };
     lines.add(format!("# {goal}"));
     lines.add("");
@@ -53,12 +74,30 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
         "- **Workflow:** {}, revision {}",
         workflow.id, workflow.revision
     ));
+    if let Some(Alone { recording, .. }) = alone {
+        lines.add(
+            "- **Format:** Text only. Every screenshot is left out, and named in the step that it \
+             belongs to. A folder or ZIP export of the same revision has it under that name.",
+        );
+        lines.add(format!(
+            "- **Positions:** in {} from the {}",
+            recording.position_unit, recording.position_origin
+        ));
+    }
     lines.add(format!("- **Steps:** {}", counts.steps));
     lines.add(format!(
         "- **Steps excluded during review:** {}",
         counts.excluded_steps
     ));
-    lines.add(format!("- **Screenshots:** {}", counts.screenshots));
+    let left_out = if alone.is_some() {
+        ", left out of this file"
+    } else {
+        ""
+    };
+    lines.add(format!(
+        "- **Screenshots:** {}{left_out}",
+        counts.screenshots
+    ));
     lines.add(format!("- **Approval gates:** {}", counts.approval_gates));
     lines.add(format!(
         "- **Unresolved items:** {}",
@@ -72,15 +111,19 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
     lines.all("App and version assumption", &workflow.assumptions);
     lines.all("Required permission", &workflow.required_permissions);
     lines.add("");
+    lines.add("## Inputs");
+    lines.add("");
+    lines.parameters(&workflow.parameters);
+    lines.add("");
     lines.add("## Steps");
     let mut sections = vec![Section::new("overview", lines)];
     for step in &workflow.steps {
-        let mut lines = Lines::default();
+        let mut lines = new_lines();
         self::step(step, &mut lines);
         sections.push(Section::new(step.id.to_string(), lines));
     }
 
-    let mut lines = Lines::default();
+    let mut lines = new_lines();
     lines.add("");
     lines.add("## Stop conditions");
     lines.add("");
@@ -89,8 +132,8 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
             lines.add(format!(
                 "- **Before {}, stop for human approval:** {}. {}",
                 step.id,
-                escape(&gate.name),
-                escape(&gate.instruction)
+                lines.written(&gate.name),
+                lines.written(&gate.instruction)
             ));
         }
     }
@@ -114,8 +157,12 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
     lines.add("## Known limitations");
     lines.add("");
     lines.all("Known limitation", &workflow.known_limitations);
-    for limitation in &workflow.limitations {
+    let limitations = alone.map_or(&*workflow.limitations, |alone| alone.limitations);
+    for limitation in limitations {
         lines.add(format!("- **Of the recording:** {limitation}"));
+    }
+    if let Some(alone) = alone {
+        lines.not_captured(alone.recording);
     }
     sections.push(Section::new(
         "stop conditions, questions and limitations",
@@ -127,19 +174,19 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
 fn step(step: &Step, lines: &mut Lines) {
     lines.add("");
     match &step.title {
-        Some(title) => lines.add(format!("### {}: {}", step.id, escape(&title.text))),
+        Some(title) => lines.add(format!("### {}: {}", step.id, lines.written(&title.text))),
         None => lines.add(format!("### {}", step.id)),
     }
     lines.add("");
     if let Some(gate) = &step.approval_gate {
         lines.add(format!(
             "> **STOP: human approval required (human-authored gate).** {}",
-            escape(&gate.name)
+            lines.written(&gate.name)
         ));
         lines.add(">");
         lines.add(format!(
             "> **What to approve:** {}",
-            escape(&gate.instruction)
+            lines.written(&gate.instruction)
         ));
         lines.add(">");
         lines.add(format!("> {GATE_RULE}"));
@@ -148,23 +195,23 @@ fn step(step: &Step, lines: &mut Lines) {
     lines.add(format!(
         "- **Instruction ({}):** {}",
         step.instruction.source,
-        escape(&step.instruction.text)
+        lines.written(&step.instruction.text)
     ));
     lines.one("Reason", &step.rationale);
     lines.add(format!(
         "- **Expected outcome (human-authored, not evidence that it happened):** {}",
-        or(&step.expected_outcome, UNSPECIFIED)
+        lines.or(&step.expected_outcome, UNSPECIFIED)
     ));
     lines.add(format!(
         "- **Observed outcome (human-confirmed):** {}",
-        or(&step.observed_outcome, "Not confirmed.")
+        lines.or(&step.observed_outcome, "Not confirmed.")
     ));
     for (index, note) in step.branch_notes.iter().enumerate() {
         lines.add(format!(
             "- **Branch note {} (human-authored, not observed):** **If:** {} **Then:** {}",
             index + 1,
-            escape(&note.condition),
-            escape(&note.outcome)
+            lines.written(&note.condition),
+            lines.written(&note.outcome)
         ));
     }
     for (action, event) in step.actions.iter().zip(&step.source_event_ids) {
@@ -197,26 +244,9 @@ fn step(step: &Step, lines: &mut Lines) {
                 continue;
             }
         };
-        lines.add(picture(step, name, screenshot, note));
+        lines.picture(step, name, screenshot, note);
         annotations(name, &screenshot.annotations, lines);
     }
-}
-
-fn picture(step: &Step, name: &str, screenshot: &Screenshot, note: &str) -> String {
-    let redacted = if screenshot.redacted {
-        " Solid black areas were redacted."
-    } else {
-        ""
-    };
-    let cropped = if screenshot.cropped {
-        " Cropped by the author."
-    } else {
-        ""
-    };
-    format!(
-        "{name}, taken at {} ms.{note}{redacted}{cropped}\n\n![{name} {}]({})",
-        screenshot.taken_until_ms, step.id, screenshot.path
-    )
 }
 
 /// What the author drew on an image, for readers that do not look at it.
@@ -228,7 +258,12 @@ fn annotations(name: &str, annotations: &[Annotation], lines: &mut Lines) {
     for (index, annotation) in annotations.iter().enumerate() {
         let what = match annotation {
             Annotation::Label { text, area, .. } => {
-                format!("Label at {}, {}: {}", area.x, area.y, escape(text))
+                format!(
+                    "Label at {}, {}: {}",
+                    area.x,
+                    area.y,
+                    escape(&literal(text))
+                )
             }
             Annotation::Highlight { area, .. } => format!(
                 "Highlight around {} × {} pixels at {}, {}.",
@@ -242,13 +277,6 @@ fn annotations(name: &str, annotations: &[Annotation], lines: &mut Lines) {
             "- **{name} image, annotation {} (human-authored, not part of the screen):** {what}",
             index + 1
         ));
-    }
-}
-
-fn or(statement: &Option<Statement>, missing: &str) -> String {
-    match statement {
-        Some(statement) => escape(&statement.text),
-        None => missing.into(),
     }
 }
 
@@ -314,17 +342,149 @@ fn quote(text: &Text) -> String {
     }
 }
 
-#[derive(Default)]
-struct Lines(String);
+struct Lines<'a> {
+    text: String,
+    /// Of the inputs.
+    names: &'a [&'a str],
+    /// Or only their names.
+    has_images: bool,
+}
 
-impl Lines {
+impl Lines<'_> {
+    /// Something a person wrote, like `escape`, but with references to inputs as code, so that they
+    /// are the same here as in `workflow.json`.
+    fn written(&self, text: &str) -> String {
+        let text = text.trim();
+        let mut written = String::new();
+        let mut from = 0;
+        for (at, name) in references(text) {
+            if self.names.contains(&&*name) && is_valid_name(&name) {
+                written.push_str(&escape_part(&text[from..at.start]));
+                written.push_str(&reference(&name));
+                from = at.end;
+            }
+        }
+        written + &escape_part(&text[from..])
+    }
+
+    fn picture(&mut self, step: &Step, name: &str, screenshot: &Screenshot, note: &str) {
+        let redacted = if screenshot.redacted {
+            " Solid black areas were redacted."
+        } else {
+            ""
+        };
+        let cropped = if screenshot.cropped {
+            " Cropped by the author."
+        } else {
+            ""
+        };
+        let (at, path) = (screenshot.taken_until_ms, &screenshot.path);
+        let about = format!("{name}, taken at {at} ms.{note}{redacted}{cropped}");
+        if self.has_images {
+            self.add(format!("{about}\n\n![{name} {}]({path})", step.id));
+        } else {
+            let (width, height) = (screenshot.width, screenshot.height);
+            self.add(format!(
+                "{about} Image left out: `{path}`, {width} × {height} pixels."
+            ));
+        }
+    }
+
+    /// When nothing or not everything was recorded, which is otherwise in the manifest.
+    fn not_captured(&mut self, recording: &Recording) {
+        self.add("");
+        self.add("## Gaps in the recording");
+        self.add("");
+        // The reasons are the codes of the manifest, which are words.
+        let words = |code: &str| code.replace('-', " ");
+        for pause in &recording.pauses {
+            let start = pause.start_ms;
+            let until = match pause.end_ms {
+                Some(end) => format!("{start} to {end} ms after the recording started"),
+                None => format!("from {start} ms after the recording started until its end"),
+            };
+            self.add(format!(
+                "- **Nothing recorded:** {until}, because: {}.",
+                words(pause.reason)
+            ));
+        }
+        for part in &recording.incomplete {
+            self.add(format!(
+                "- **Something can be missing:** {} to {} ms after the recording started, \
+                 because: {}.",
+                part.start_ms,
+                part.end_ms,
+                words(part.reason)
+            ));
+        }
+        if recording.ended_unexpectedly {
+            self.add(
+                "- **Something can be missing:** the last actions, because the recording ended \
+                 unexpectedly.",
+            );
+        }
+        let is_whole = recording.pauses.is_empty() && recording.incomplete.is_empty();
+        if is_whole && !recording.ended_unexpectedly {
+            self.add("- None known.");
+        }
+    }
+
+    fn or(&self, statement: &Option<Statement>, missing: &str) -> String {
+        match statement {
+            Some(statement) => self.written(&statement.text),
+            None => missing.into(),
+        }
+    }
+
+    fn parameters(&mut self, parameters: &Option<Vec<Parameter>>) {
+        let Some(parameters) = parameters else {
+            return self.one("Input", &None);
+        };
+        self.add(
+            "Replace each name in double braces with the value of that input. If a required value \
+             was not given, ask for it. Double braces after a backslash or in captured text are \
+             only text.",
+        );
+        self.add("");
+        for (index, parameter) in parameters.iter().enumerate() {
+            let name = if is_valid_name(&parameter.name) {
+                reference(&parameter.name)
+            } else {
+                escape(&parameter.reference)
+            };
+            self.add(format!(
+                "- **Input {} (human-authored):** {name}, {}, {}. {}",
+                index + 1,
+                match parameter.kind {
+                    "yes-no" => "yes or no",
+                    kind => kind,
+                },
+                if parameter.required {
+                    "required"
+                } else {
+                    "optional"
+                },
+                escape(&parameter.description.text)
+            ));
+            for (index, option) in parameter.options.iter().flatten().enumerate() {
+                self.add(format!("  - Option {}: {}", index + 1, escape(option)));
+            }
+            if let Some(example) = &parameter.example {
+                self.add(format!(
+                    "  - Example, confirmed as safe to share: {}",
+                    escape(&example.text)
+                ));
+            }
+        }
+    }
+
     fn add(&mut self, line: impl AsRef<str>) {
-        writeln!(self.0, "{}", line.as_ref()).expect("writing to a string cannot fail");
+        writeln!(self.text, "{}", line.as_ref()).expect("writing to a string cannot fail");
     }
 
     /// Something the author may have written.
     fn one(&mut self, name: &str, statement: &Option<Statement>) {
-        let text = or(statement, UNSPECIFIED);
+        let text = self.or(statement, UNSPECIFIED);
         self.add(format!("- **{name} (human-authored):** {text}"));
     }
 
@@ -334,18 +494,27 @@ impl Lines {
             return self.one(name, &None);
         };
         for (index, statement) in statements.iter().enumerate() {
-            let (number, text) = (index + 1, escape(&statement.text));
+            let (number, text) = (index + 1, self.written(&statement.text));
             self.add(format!("- **{name} {number} (human-authored):** {text}"));
         }
     }
 }
 
+fn reference(name: &str) -> String {
+    format!("`{{{{{name}}}}}`")
+}
+
 /// Makes text from outside appear as it is, on one line, wherever something else precedes it on
 /// that line. No part of it can become formatting, HTML, a link or an image.
 pub fn escape(text: &str) -> String {
+    escape_part(text.trim())
+}
+
+/// The same for part of a line, where space at the ends matters.
+fn escape_part(text: &str) -> String {
     let mut escaped = String::new();
     let mut last = None;
-    let mut letters = text.trim().chars().peekable();
+    let mut letters = text.chars().peekable();
     while let Some(letter) = letters.next() {
         let letter = if is_invisible(letter) { ' ' } else { letter };
         // Several spaces are shown as one anyway.

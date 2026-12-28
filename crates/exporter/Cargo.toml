@@ -22,6 +22,7 @@ sha2.workspace = true
 tempfile.workspace = true
 tiny-skia.workspace = true
 ttf-parser.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 demonstral-policy.workspace = true

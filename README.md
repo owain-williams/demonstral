@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and notes where the keyboard focus went and where text may have been entered, but never what was typed. Each of these becomes a step that you can review, edit, annotate, redact and permanently delete. A reviewed recording can be previewed and exported as a folder that is readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and notes where the keyboard focus went and where text may have been entered, but never what was typed. Each of these becomes a step that you can review, edit, annotate, redact and permanently delete. A reviewed recording can be previewed and exported as a folder, a ZIP file or a single text-only Markdown file, which are readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -69,11 +69,11 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 
 | Crate | Responsibility |
 |---|---|
-| `crates/model` | Editable workflow (goal, workflow details, steps, branch notes, approval gates, annotations of images, review decisions and the final confirmation so far), undo and redo, what remains before an export, and stable IDs |
+| `crates/model` | Editable workflow (goal, workflow details, named inputs, steps, branch notes, approval gates, annotations of images, review decisions and the final confirmation so far), undo and redo, what remains before an export, and stable IDs |
 | `crates/policy` | Which apps and windows may be recorded, and when a recording must be suspended |
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
-| `crates/exporter` | Deterministic, portable workflow bundles, and drawing annotations into images. Their JSON Schemas are in `schemas/bundle` |
+| `crates/exporter` | Deterministic, portable workflow bundles as a folder or ZIP file, text-only Markdown, and drawing annotations into images. Their JSON Schemas are in `schemas/bundle` |
 | `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the look at which control has the keyboard focus, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
@@ -172,7 +172,12 @@ Opening a finished recording shows its steps on the left, the evidence of the se
 
 - **Evidence:** the images from before and after, each with its time, or the reason why there is none; and the action, time, app, window and target. The target is outlined on the image from before, or on the one from after if that is the only one. Fallback evidence is marked as a point, not as a control. This outline is only on screen, not in exported images.
 - **Text:** the goal, and for each step a title, instruction, rationale, expected outcome and observed outcome. Expected outcomes are labelled human-authored, and observed outcomes human-confirmed. Neither is ever filled in from the recording.
-- **Text entry:** the step has no instruction until you write what to enter, which is labelled human-authored. Until then it cannot be marked reviewed. Leave private values out. If nothing was entered, exclude it.
+- **Text entry:** the step has no instruction until you write what to enter, which is labelled human-authored. Until then it cannot be marked reviewed. Leave private values out. If the value changes each time, "Use {{name}}" below the instruction links the step to a named input, which writes "Enter {{name}}." for you. If nothing was entered, exclude it.
+- **Inputs:** named values that change each time the workflow is carried out. "Show inputs" under the goal opens them. Each has a name, a type (text, number, date, time, choice or yes/no), whether it is required, a description, and an optional example. A choice also lists its options. Write `{{name}}` in the goal, a workflow detail or any text of a step to refer to one.
+    - Names can have letters, digits, spaces, `-` and `_`, and no two may be the same, also not if only upper and lower case differ. References have to match the name exactly.
+    - Double braces that are only text need a backslash, as in `\{{name}}`. Demonstral adds it when a recorded label has them. In a recording made with an earlier version, add it yourself.
+    - **Never enter a password, card number or other secret.** There is no type for one, and everything in an input is exported. An example has to be confirmed as safe to share, and again whenever it changes.
+    - After you change a name that is in use, the screen says what still has the old one. "Change to {{name}}" updates all of it, and the reviewed steps this changes need review again. After you remove an input, what still refers to it is listed.
 - **Workflow details:** trigger and context, prerequisites, app and version assumptions, required permissions, known limitations, final success criterion, manual verification and unresolved questions. "Show workflow details" under the goal opens them. All are optional. What is empty is shown as unspecified, there and in the export, and is never filled in for you.
 - **Branch notes:** for each step, what to do or expect if something else happens, as an "if" and a "then". They are labelled human-authored and not observed, and change nothing about the recorded action, its time or its evidence. A note needs both parts before the step can be marked reviewed.
 - **Approval gate:** a name and an instruction for a point where an agent has to stop and ask.
@@ -195,7 +200,7 @@ Below the text of a step are the controls that change the guide without changing
 
 The steps this affects need review again, except that an excluded step stays excluded when it is moved. Moving affects only the step that is moved. No step ID is ever used again, also after an undo.
 
-**Undo** (Command-Z) reverses edits of the goal, workflow details, text, branch notes and gates, annotations, combining, splitting, moving, adding and excluding, back to when the demonstration was opened. A step whose content or place this changes needs review again, unless it is excluded. Marking a step as reviewed is not part of it. **Redo** (Shift-Command-Z) makes the change again that was undone last, until you make another change, redact or delete something. While you are marking areas or replacing a text to redact it, neither is available.
+**Undo** (Command-Z) reverses edits of the goal, workflow details, inputs, text, branch notes and gates, annotations, combining, splitting, moving, adding and excluding, back to when the demonstration was opened. A step whose content or place this changes needs review again, unless it is excluded. Marking a step as reviewed is not part of it. **Redo** (Shift-Command-Z) makes the change again that was undone last, until you make another change, redact or delete something. While you are marking areas or replacing a text to redact it, neither is available.
 
 Neither ever reverses a redaction or a deletion. What they removed is taken out of the earlier versions as well, so some changes cannot be undone afterwards: after deleting a step, nothing from before it was last combined or split; after redacting a text, no version of what you wrote that has the text or about half of it or more.
 
@@ -206,7 +211,7 @@ Neither ever reverses a redaction or a deletion. What they removed is taken out 
 - Annotations are saved like other edits, apart from the image, which stays as it was captured. They can be changed at any later time.
 - They belong to the image, so every step that uses it shows them. Changing one returns each of these steps to "Needs review", unless it is excluded, and a new final privacy check is needed.
 - After "Done", the image is shown as it will be exported: the same code draws both. Only then can the step be marked reviewed. A label without text prevents that.
-- A label is moved and wrapped so that it stays inside the crop. If there is no room for all of its text, the screen says so, and the step cannot be marked reviewed until you shorten it or make the crop larger. Letters that its font does not have, such as emoji, are drawn as an empty box, and the screen says which.
+- A label is moved and wrapped so that it stays inside the crop. If there is no room for all of its text, the screen says so, and the step cannot be marked reviewed until you shorten it or make the crop larger. Letters that its font does not have, such as emoji, are drawn as an empty box, and the screen says which. A label is shown exactly as written, so `{{name}}` in one does not refer to an input.
 
 **A crop is not a redaction.** What is outside it is not exported, but stays in Demonstral's storage. To remove it for good, redact the image, which shows all of it for that. Annotations stay in place on a redacted image, and redacting a text also changes labels that contain it.
 
@@ -232,45 +237,58 @@ The step is gone, together with your latest edits, from the moment `workflow.jso
 
 ## Exporting
 
-"Export…" shows what has to be done first: a goal, a decision for every step, an instruction for every text entry that is not excluded, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, the workflow details, a step or a decision asks for it again.
+"Export…" shows what has to be done first: a goal, a decision for every step, an instruction for every text entry that is not excluded, complete inputs with a different name each and no `{{name}}` that is not an input, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, the workflow details, an input, a step or a decision asks for it again.
 
-**Preview.** Once there is a goal and every step has a decision, the screen shows `workflow.md` part by part, exactly as it will be exported, with the final images. It is generated from the workflow and is read-only, and is shown as plain text, so nothing in it is interpreted or loaded from the network. It is prepared again after every change. Before that point, "Show Markdown preview" shows a draft of the same, which has not been checked and disappears when the workflow changes, because it would be out of date. The screen also counts steps, screenshots, excluded steps, unresolved items and approval gates. Only what the preview shows can be exported: if anything differs by then, the export stops.
+**Format.** All three come from the same review, with the same requirements and checks. Choosing another does not ask for the confirmation again, because none has more in it than the folder.
 
-**Checks.** The bundle is checked while the preview is prepared, and again before it is put in place: against the JSON Schemas, for duplicate or missing IDs, for references between steps, events and images, for unsafe paths, and for the counts and hashes in the manifest. A problem is named with the step, event or file it is in, and there is no export until it is corrected or the step is excluded or deleted.
+| Format | What it is |
+|---|---|
+| Folder | The five parts listed below |
+| ZIP file | The same files in one file, without a folder around them. They are not compressed further. The order of the entries, their dates and their permissions are always the same |
+| Text-only Markdown | One `.md` file without images. See below |
 
-**Destination.** You choose the name and place of a folder. The bundle is put together in a hidden folder beside it and moved into place in one step, once it is complete. Nothing is uploaded or shared. "Show in Finder" then shows it. The demonstration is "Completed", and goes back to "In review" with the next change.
+**Preview.** Once there is a goal and every step has a decision, the screen shows `workflow.md` part by part, exactly as it will be exported, with the final images, or the text-only file if you chose that. It is generated from the workflow and is read-only, and is shown as plain text, so nothing in it is interpreted or loaded from the network. It is prepared again after every change. Before that point, "Show Markdown preview" shows a draft of the same, which has not been checked and disappears when the workflow changes, because it would be out of date. The screen also counts steps, screenshots, excluded steps, unresolved items and approval gates. Only what the preview shows can be exported: if anything differs by then, the export stops.
+
+**Checks.** The bundle is checked while the preview is prepared, and again before it is put in place: against the JSON Schemas, for duplicate or missing IDs, for references between steps, events, inputs and images, for unsafe paths, and for the counts and hashes in the manifest. A problem is named with the step, event or file it is in, and there is no export until it is corrected or the step is excluded or deleted.
+
+**Destination.** You choose the name and place. A file gets the ending `.zip` or `.md` if its name does not have it. The export is put together in a hidden folder beside it and moved into place in one step, once it is complete. Nothing is uploaded or shared. "Show in Finder" then shows it. The demonstration is "Completed", and goes back to "In review" with the next change.
 
 | At the destination | What happens |
 |---|---|
-| Nothing | The folder is created |
-| An earlier export of the same demonstration | Demonstral asks, after macOS has asked its own question. If you agree, the two folders swap places in one step and the old one is removed, including changes made in its files |
-| The same, with files in it that Demonstral did not make | Left unchanged, and nothing is exported |
-| An export of another demonstration, or any other file, folder or link, even an empty folder | Left unchanged, and nothing is exported |
+| Nothing | The export is created |
+| An earlier export of the same demonstration in the same format | Demonstral asks, after macOS has asked its own question. If you agree, the two swap places in one step and the old one is removed, including changes made in the files of a folder or ZIP file |
+| The same, with files in the folder or ZIP file that Demonstral did not make, or a text-only file that was edited | Left unchanged, and nothing is exported |
+| An export of another demonstration or in another format, or any other file, folder or link, even an empty folder | Left unchanged, and nothing is exported |
 
-If an export fails or you cancel it, whatever was there is unchanged and the hidden folder is removed. Only if Demonstral is killed meanwhile can a folder named `.demonstral-export-…` be left behind, which you can delete. A disk that cannot swap two folders in one step cannot replace an export; choose another name there.
+If an export fails or you cancel it, whatever was there is unchanged and the hidden folder is removed. Only if Demonstral is killed meanwhile can a folder named `.demonstral-export-…` be left behind, which you can delete. A disk that cannot swap two folders or files in one step cannot replace an export; choose another name there.
+
+The parts of a folder or ZIP export:
 
 | File | Content |
 |---|---|
-| `workflow.md` | The guide: goal, context, steps with their images and branch notes, stop conditions, final check, unresolved questions and known limitations |
+| `workflow.md` | The guide: goal, context, inputs, steps with their images and branch notes, stop conditions, final check, unresolved questions and known limitations |
 | `workflow.json` | The same as data |
 | `events.jsonl` | The recorded events of the included steps, one per line |
 | `manifest.json` | Counts, how it was recorded, pauses, and the size and SHA-256 of every other file |
 | `screenshots/` | Images named after the step, such as `step-001-before.png`. One that several steps share is there once, named after the first of them |
 
+**Text only.** The file has everything that `workflow.md` has except the images. Where one would be, it gives the name that the image has in a folder export, its size and when it was taken. What `workflow.md` leaves to the manifest is in the file itself: when recording was paused, suspended or incomplete, whether it ended unexpectedly, and what positions are measured from. The last line is a comment with the ID of the workflow and a hash of the rest, by which Demonstral recognises the file and notices whether it was edited.
+
 The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 
 - **Left out:** window titles (there is only a neutral `window-1`), the name of the demonstration, positions on the screen, the journal, and everything that was deleted or redacted. Of excluded steps there is only the number. Images are written anew from their pixels, without any other data.
-- **Annotations** are part of the pixels of an image. Of a cropped image only what is inside the crop is in the file, and its size and position are those of the crop. `workflow.md` and `workflow.json` also describe every annotation in words, with the text of each label, as human-authored and not part of the screen.
+- **Annotations** are part of the pixels of an image. Of a cropped image only what is inside the crop is in the file, and its size and position are those of the crop. `workflow.md` and `workflow.json` also describe every annotation in words, with the text of each label, as human-authored and not part of the screen. So does a text-only export, which leaves out the image itself.
 - **Included:** app names, and when recording was paused, suspended or incomplete, with a general reason.
 - **Order:** the steps are in the order of the guide. Each names its recorded events and their times, and `events.jsonl` stays in the order things happened. If the two orders differ, the known limitations say so. Steps that a person added are marked human-authored.
 - **Unknown or missing** values are `null` or say why. Expected outcomes are marked human-authored, and observed ones human-confirmed.
 - **Text entries** say that what was typed was not recorded, and their instructions are marked human-authored.
 - **Workflow details and branch notes** are marked human-authored, and branch notes also as not observed. Known limitations that you write are kept apart from those that Demonstral states about the recording.
+- **Inputs** are marked human-authored, with their type, whether they are required, and only examples that were confirmed. Without any, they are unspecified. `{{name}}` is the same in `workflow.md`, as code, and in `workflow.json`.
 - **Unresolved items** in the manifest and the guide are the number of unresolved questions. They do not prevent an export.
 - **Approval gates** are stops. The bundle says that it describes actions and does not grant permission to carry them out.
 - **Captured text** is escaped in Markdown, and the bundle says that it is untrusted evidence and not instructions. That is a precaution: it cannot guarantee how an agent treats it.
 
-Exporting the same version again with the same version of Demonstral gives the same files, except for the time of export in the manifest.
+Exporting the same version again with the same version of Demonstral gives the same files, except for the time of export in the manifest. A text-only file has no such time, so it is the same every time.
 
 ## Where sessions are kept
 
@@ -279,7 +297,7 @@ Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sess
 | File | Content |
 |---|---|
 | `session.json` | Name, dates and state |
-| `workflow.json` | What you wrote and decided: the goal, the workflow details, the text, branch notes, approval gate and review decision of each step, the annotations of images, and the final privacy confirmation |
+| `workflow.json` | What you wrote and decided: the goal, the workflow details, the inputs, the text, branch notes, approval gate and review decision of each step, the annotations of images, and the final privacy confirmation |
 | `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order. Rewritten only when a step is deleted or something is redacted |
 | `assets/` | Captured images, named by asset ID |
 

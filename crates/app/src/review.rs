@@ -5,6 +5,7 @@ mod annotation;
 mod details;
 mod evidence;
 mod export;
+mod inputs;
 mod preview;
 mod redaction;
 mod saver;
@@ -35,6 +36,7 @@ use annotation::{Annotating, Drawn};
 use details::Details;
 use evidence::Mark;
 use export::Export;
+use inputs::Inputs;
 use redaction::{Draft, TextEdit};
 use saver::Saver;
 #[cfg(test)]
@@ -252,6 +254,7 @@ pub struct Review {
     goal: Entity<TextInput>,
     _goal_edits: Subscription,
     details: Details,
+    inputs: Inputs,
     editor: Option<Editor>,
     /// Those of the selected step only, because each can take up many megabytes.
     pictures: HashMap<AssetId, Picture>,
@@ -307,6 +310,7 @@ impl Review {
             }),
         ];
         let details = Details::new(session.workflow.details(), false, cx);
+        let inputs = Inputs::new(&session.workflow.details().parameters, false, cx);
         let tab_stop = || cx.focus_handle().tab_stop(true);
         let mut review = Self {
             saver: Arc::new(Saver::new(store.clone(), session.id)),
@@ -317,6 +321,7 @@ impl Review {
             goal,
             _goal_edits: goal_edits,
             details,
+            inputs,
             editor: None,
             pictures: HashMap::new(),
             drawn: HashMap::new(),
@@ -373,6 +378,7 @@ impl Review {
     fn show_written_again(&mut self, cx: &mut Context<Self>) {
         self.show_goal_again(cx);
         self.show_details_again(cx);
+        self.show_inputs_again(cx);
         if let Some(editor) = &self.editor {
             self.edit_fields_of(editor.step, cx);
         }
@@ -1376,16 +1382,11 @@ impl Review {
         };
         let heading = ui::heading("details", 2, format!("Edit {}", step.id));
         let mut parts = vec![(None, heading.into_any_element())];
-        parts.extend(
-            [
-                Field::Title,
-                Field::Instruction,
-                Field::Rationale,
-                Field::Expected,
-                Field::Observed,
-            ]
-            .map(show),
-        );
+        parts.extend([Field::Title, Field::Instruction].map(show));
+        if step.is_text_entry() {
+            parts.push(self.link_part(step, cx));
+        }
+        parts.extend([Field::Rationale, Field::Expected, Field::Observed].map(show));
         parts.extend(self.note_parts(cx));
         let has_gate = step.authored().approval_gate.is_some();
         parts.push((
@@ -1582,8 +1583,8 @@ fn decision_label(decision: Decision) -> &'static str {
 }
 
 fn checkbox(
-    id: &'static str,
-    label: &'static str,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
     is_on: bool,
     focus: &FocusHandle,
     cx: &App,
@@ -1591,13 +1592,15 @@ fn checkbox(
 ) -> Stateful<Div> {
     let colors = theme::colors(cx);
     let ring = ui::focus_ring(cx);
+    let (id, label) = (id.into(), label.into());
+    let selector = id.to_string();
     div()
         .id(id)
         .role(Role::CheckBox)
-        .aria_label(label)
+        .aria_label(label.clone())
         .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
         .track_focus(focus)
-        .debug_selector(move || id.into())
+        .debug_selector(move || selector)
         .flex()
         .items_center()
         .gap(px(8.))
@@ -1865,6 +1868,7 @@ impl Render for Review {
             let height = ROW_HEIGHT * rows as f32 + px(4.);
             let mut parts = vec![(None, warning.into_any_element()), self.goal(cx)];
             parts.extend(self.details_parts(cx));
+            parts.extend(self.input_parts(cx));
             parts.extend([
                 (None, undecided.into_any_element()),
                 (
@@ -1943,6 +1947,7 @@ impl Render for Review {
 
         let mut parts = vec![self.goal(cx)];
         parts.extend(self.details_parts(cx));
+        parts.extend(self.input_parts(cx));
         parts.extend(self.fields(&step, cx));
         let scroll = self.details_scroll.clone();
         self.follow_focus(&parts, &scroll, window, cx);

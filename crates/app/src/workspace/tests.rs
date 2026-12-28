@@ -5,7 +5,7 @@ use demonstral_engine::{
     NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction, SessionState,
     Shot, Target, WindowContext,
 };
-use demonstral_model::{ApprovalGate, BranchNote, Decision, Workflow};
+use demonstral_model::{ApprovalGate, BranchNote, Decision, Parameter, ParameterType, Workflow};
 use demonstral_platform::Permission;
 use demonstral_policy::BlockedApp;
 use demonstral_storage::{Recording, SessionStore};
@@ -353,6 +353,23 @@ fn renders_in_light_and_dark() {
             "Who approves an amount above the usual limit?".into(),
             "What if the account is closed?".into(),
         ];
+        details.parameters = vec![
+            Parameter {
+                name: "refund reason".into(),
+                kind: ParameterType::Choice,
+                description: "Why the money goes back".into(),
+                options: vec!["Charged twice".into(), "Cancelled".into()],
+                example: "Charged twice".into(),
+                is_example_safe: true,
+                ..Parameter::default()
+            },
+            Parameter {
+                name: "Refund reason".into(),
+                kind: ParameterType::Date,
+                example: "5 May".into(),
+                ..Parameter::default()
+            },
+        ];
     });
     workflow.decide(steps[1], Decision::Reviewed).unwrap();
     workflow.decide(steps[2], Decision::Excluded).unwrap();
@@ -507,14 +524,14 @@ fn renders_in_light_and_dark() {
                 (1280., 800.)
             }
             "annotate-image" | "annotated-image" => (1280., 1000.),
-            "review-tall" => (1600., 3000.),
+            "review-tall" => (1600., 4400.),
             "review-structure" => (1280., 1600.),
             "review-narrow" => (600., 2600.),
-            "export" => (1280., 1100.),
-            "export-narrow" => (600., 1300.),
-            "export-preview" => (1280., 2700.),
-            "export-ready" => (1280., 2100.),
-            "export-ready-narrow" => (600., 2850.),
+            "export" => (1280., 1250.),
+            "export-narrow" => (600., 1480.),
+            "export-preview" => (1280., 2850.),
+            "export-ready" => (1280., 2250.),
+            "export-ready-narrow" => (600., 3030.),
             _ => (960., 640.),
         };
         for (suffix, appearance) in [

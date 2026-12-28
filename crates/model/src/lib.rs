@@ -8,6 +8,7 @@ mod annotation;
 mod details;
 mod history;
 mod id;
+mod parameter;
 mod step;
 
 use std::collections::BTreeMap;
@@ -18,6 +19,9 @@ pub use annotation::{AnnotationId, Annotations, Area, Mark, Spot};
 pub use details::Details;
 pub use history::{History, Kind};
 pub use id::{AssetId, EventId, InvalidId, StepId};
+pub use parameter::{
+    Flaw, Parameter, ParameterProblem, ParameterType, Place, is_valid_name, literal, references,
+};
 pub use step::{ApprovalGate, Authored, BranchNote, Decision, Missing, Step};
 
 /// What the user has authored about a demonstration. Kept apart from the recorded
@@ -53,6 +57,8 @@ pub enum Requirement {
     Decisions,
     /// The user said what to enter wherever text was entered, or excluded the step.
     TextEntries,
+    /// Every parameter is complete, and every `{{name}}` refers to one.
+    Parameters,
     /// At least one step is not excluded.
     IncludedStep,
     /// The final privacy confirmation, given for exactly what there is now.
@@ -60,10 +66,11 @@ pub enum Requirement {
 }
 
 impl Requirement {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Goal,
         Self::Decisions,
         Self::TextEntries,
+        Self::Parameters,
         Self::IncludedStep,
         Self::Confirmation,
     ];
@@ -127,6 +134,7 @@ impl Workflow {
             Requirement::Goal => self.goal.is_some(),
             Requirement::Decisions => self.undecided().next().is_none(),
             Requirement::TextEntries => self.needing_input().next().is_none(),
+            Requirement::Parameters => self.parameter_problems().is_empty(),
             Requirement::IncludedStep => self.included().next().is_some(),
             Requirement::Confirmation => self.confirmed_revision == Some(self.revision),
         };
@@ -169,6 +177,156 @@ impl Workflow {
         let changed = self.details != details;
         self.details = details;
         self.count(changed)
+    }
+
+    /// Changes one of the parameters. Its example has to be confirmed again if it changed.
+    /// References keep an earlier name until `update_references`. Returns whether that changed
+    /// anything.
+    pub fn edit_parameter(&mut self, index: usize, edit: impl FnOnce(&mut Parameter)) -> bool {
+        let parameters = &self.details.parameters;
+        let Some(old) = parameters.get(index).cloned() else {
+            return false;
+        };
+        // Also an invalid one, which has to be changed: a redaction can have left it.
+        let is_ambiguous = matches!(
+            self.name_flaw(index),
+            Some(Flaw::NoName | Flaw::DuplicateName)
+        );
+        let is_own_name = !is_ambiguous && self.is_referred_to(&old.name);
+        let former = old.former_name.clone();
+        let former = former.filter(|name| self.is_referred_to(name));
+        let former = former.or_else(|| is_own_name.then(|| old.name.clone()));
+        self.edit_details(|details| {
+            let new = &mut details.parameters[index];
+            edit(new);
+            new.tidy();
+            new.is_example_safe &= new.example == old.example;
+            new.former_name = former.filter(|name| *name != new.name);
+        })
+    }
+
+    /// What is wrong with the name of a parameter.
+    fn name_flaw(&self, index: usize) -> Option<Flaw> {
+        let parameters = &self.details.parameters;
+        let parameter = &parameters[index];
+        let mut others = parameters.iter().enumerate();
+        if parameter.name.is_empty() {
+            Some(Flaw::NoName)
+        } else if !parameter.has_valid_name() {
+            Some(Flaw::InvalidName)
+        } else if others.any(|(other, it)| other != index && it.is_called_like(parameter)) {
+            Some(Flaw::DuplicateName)
+        } else {
+            None
+        }
+    }
+
+    /// Everything that has to be put right about a parameter.
+    pub fn flaws(&self, index: usize) -> Vec<Flaw> {
+        let Some(parameter) = self.details.parameters.get(index) else {
+            return Vec::new();
+        };
+        let has_no_options =
+            parameter.kind == ParameterType::Choice && parameter.options.is_empty();
+        let has_unconfirmed = !parameter.example.is_empty() && !parameter.is_example_safe;
+        let others = [
+            (parameter.description.is_empty(), Flaw::NoDescription),
+            (has_no_options, Flaw::NoOptions),
+            (has_unconfirmed, Flaw::UnconfirmedExample),
+        ];
+        let others = others.into_iter();
+        let others = others.filter_map(|(is_there, flaw)| is_there.then_some(flaw));
+        self.name_flaw(index).into_iter().chain(others).collect()
+    }
+
+    /// Everything about the parameters that prevents an export. What an excluded step refers to
+    /// does not matter.
+    pub fn parameter_problems(&self) -> Vec<ParameterProblem> {
+        let parameters = &self.details.parameters;
+        let mut problems = Vec::new();
+        for (index, parameter) in parameters.iter().enumerate() {
+            let flaws = self.flaws(index).into_iter();
+            problems.extend(
+                flaws.map(|flaw| ParameterProblem::Flawed(index, parameter.name.clone(), flaw)),
+            );
+        }
+        let goal = self.goal.iter().map(|text| (Place::Goal, text));
+        let details = self.details.statements();
+        let details = details.map(|text| (Place::Details, text));
+        let steps = self.included().flat_map(|step| {
+            let texts = step.authored().texts().into_iter().flatten();
+            texts.map(|text| (Place::Step(step.id), text))
+        });
+        for (place, text) in goal.chain(details).chain(steps) {
+            for (_, name) in references(text) {
+                let is_known = parameters.iter().any(|parameter| parameter.name == name);
+                let problem = ParameterProblem::Unknown(place, name);
+                if !is_known && !problems.contains(&problem) {
+                    problems.push(problem);
+                }
+            }
+        }
+        problems
+    }
+
+    /// Whether anything refers to this name, also in an excluded step.
+    fn is_referred_to(&self, name: &str) -> bool {
+        let steps = self.steps.iter();
+        let steps = steps.flat_map(|step| step.authored().texts().into_iter().flatten());
+        let texts = self.goal.iter().chain(self.details.statements());
+        let mut texts = texts.chain(steps);
+        texts.any(|text| parameter::refers_to(text, name))
+    }
+
+    /// The earlier name of a parameter, if something still refers to that and no other parameter
+    /// has it now.
+    pub fn outdated_reference(&self, index: usize) -> Option<&str> {
+        let parameters = &self.details.parameters;
+        let former = parameters.get(index)?.former_name.as_deref()?;
+        let is_taken = parameters.iter().any(|parameter| parameter.name == former);
+        (!is_taken && self.is_referred_to(former)).then_some(former)
+    }
+
+    /// Makes everything that refers to the earlier name of a parameter refer to its current one.
+    /// Reviewed steps this changes need review again. Returns whether there was anything to do.
+    pub fn update_references(&mut self, index: usize) -> bool {
+        let Some(old) = self.outdated_reference(index).map(str::to_owned) else {
+            return false;
+        };
+        if self.name_flaw(index).is_some() {
+            return false;
+        }
+        let new = self.details.parameters[index].name.clone();
+        let rename = |text: &str| parameter::rename(text, &old, &new);
+        self.goal = self.goal.take().map(|goal| rename(&goal).unwrap_or(goal));
+        self.details.rewrite_statements(&rename);
+        self.details.parameters[index].former_name = None;
+        for step in &mut self.steps {
+            step.rewrite(&rename);
+        }
+        self.count(true)
+    }
+
+    /// Whether a step can be linked to a parameter: it has a usable name, and the instruction does
+    /// not refer to it yet.
+    pub fn can_link(&self, id: StepId, index: usize) -> bool {
+        let Some((step, parameter)) = self.step(id).zip(self.details.parameters.get(index)) else {
+            return false;
+        };
+        let instruction = &step.authored().instruction;
+        self.name_flaw(index).is_none() && !parameter::refers_to(instruction, &parameter.name)
+    }
+
+    /// Says in the instruction of a step to enter the value of a parameter, which answers what to
+    /// enter in a text entry. Returns whether that was possible.
+    pub fn link(&mut self, id: StepId, index: usize) -> bool {
+        if !self.can_link(id, index) {
+            return false;
+        }
+        let entry = format!("Enter {}.", self.details.parameters[index].reference());
+        self.edit_step(id, |step| {
+            step.instruction = step::join(&step.instruction, &entry);
+        })
     }
 
     /// How many things the author left open. They do not prevent an export, but are counted in it.

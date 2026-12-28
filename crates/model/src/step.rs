@@ -305,7 +305,7 @@ impl Step {
 
 impl Authored {
     /// Every text. All but those of the branch notes, which come last, are always at the same place.
-    fn texts(&self) -> Vec<Option<&String>> {
+    pub(crate) fn texts(&self) -> Vec<Option<&String>> {
         let gate = self.approval_gate.as_ref();
         let notes = self.branch_notes.iter();
         let notes = notes.flat_map(|note| [&note.condition, &note.outcome]);
@@ -416,7 +416,7 @@ pub(crate) fn rewrite_text(
 }
 
 /// Two texts as sentences after each other.
-fn join(first: &str, second: &str) -> String {
+pub(crate) fn join(first: &str, second: &str) -> String {
     if first.is_empty() || second.is_empty() {
         return format!("{first}{second}");
     }
@@ -504,6 +504,7 @@ mod tests {
                 success_criterion: list().pop(),
                 verification: list(),
                 questions: list(),
+                parameters: Vec::new(),
             };
         });
         workflow.edit_step(first, |step| {

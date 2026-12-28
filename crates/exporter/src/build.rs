@@ -8,7 +8,9 @@ use std::{
 use demonstral_engine::{
     self as engine, CapturedText, LabelSource, NoImage, Point, SecureFieldCheck,
 };
-use demonstral_model::{self as model, Annotations, Area, AssetId, Decision, Mark, Spot};
+use demonstral_model::{
+    self as model, Annotations, Area, AssetId, Decision, Mark, ParameterType, Spot,
+};
 use demonstral_storage::{Session, SessionId, SessionStore};
 use serde::Serialize;
 
@@ -16,14 +18,14 @@ use crate::{
     Error, Moment, PreviewImage, Result, Source,
     contract::{
         self, Action, Annotation, BranchNote, Counts, Event, Evidence, FileEntry, GATE_RULE, Gate,
-        Generator, Image, Incomplete, Manifest, NO_PERMISSION, Notices, Pause, Pixel, PixelArea,
-        Recording, Review, SCHEMA_VERSION, Screenshot, Statement, Step, Target, Text, Timing,
-        UNTRUSTED, Workflow,
+        Generator, Image, Incomplete, Manifest, NO_PERMISSION, Notices, Parameter, Pause, Pixel,
+        PixelArea, Recording, Review, SCHEMA_VERSION, Screenshot, Statement, Step, Target, Text,
+        Timing, UNTRUSTED, Workflow,
     },
     draw,
     files::{Files, sha256},
-    markdown::{self, Section},
-    screenshot_path,
+    markdown::{self, Alone, Section},
+    screenshot_path, text_only,
 };
 
 const HUMAN: &str = "human-authored";
@@ -36,8 +38,7 @@ const NOTICES: Notices = Notices {
     permission: NO_PERMISSION,
 };
 /// True of every bundle that this version writes.
-const ALWAYS: [&str; 2] = [
-    "Input parameters are unspecified, because this version of Demonstral cannot state them.",
+const ALWAYS: [&str; 1] = [
     "Only single clicks with the main mouse button, changes of keyboard focus and places where \
      text can be entered are recorded. What was typed is never recorded. Scrolling, dragging and \
      other actions can be missing.",
@@ -50,6 +51,8 @@ pub struct Built {
     pub counts: Counts,
     /// `workflow.md`, in parts.
     pub guide: Vec<Section>,
+    /// A text-only export, in parts.
+    pub text: Vec<Section>,
     pub images: Vec<PreviewImage>,
     pub manifest: Vec<u8>,
     pub workflow: Vec<u8>,
@@ -102,21 +105,29 @@ pub fn write(
         prerequisites: statements(&details.prerequisites),
         assumptions: statements(&details.assumptions),
         required_permissions: statements(&details.permissions),
+        parameters: parameters(&details.parameters),
         excluded_steps: counts.excluded_steps,
         steps,
         success_criterion: statement(&details.success_criterion, HUMAN),
         manual_verification: statements(&details.verification),
         unresolved_questions: statements(&details.questions),
         known_limitations: statements(&details.limitations),
-        limitations: limitations(session, &included),
+        limitations: limitations(session, &included, true),
     };
     let workflow_json = json(&workflow)?;
     files.add("workflow.json", &workflow_json)?;
-    let guide = markdown::workflow(&workflow, &counts);
-    let text: String = guide.iter().map(|section| &*section.markdown).collect();
-    files.add("workflow.md", text.as_bytes())?;
+    let guide = markdown::workflow(&workflow, &counts, None);
+    files.add("workflow.md", markdown::join(&guide).as_bytes())?;
     let events = events(session, &included)?;
     files.add("events.jsonl", &events)?;
+
+    let recording = recording(session, &workflow);
+    let alone = Alone {
+        recording: &recording,
+        limitations: &limitations(session, &included, false),
+    };
+    let text = markdown::workflow(&workflow, &counts, Some(&alone));
+    let text = text_only::seal(text, workflow.id);
 
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
@@ -135,7 +146,7 @@ pub fn write(
             final_privacy_confirmation: true,
         },
         counts,
-        recording: recording(session, &workflow),
+        recording,
         limitations: workflow.limitations,
         files: files.listed(),
     };
@@ -146,6 +157,7 @@ pub fn write(
         revision: workflow.revision,
         counts,
         guide,
+        text,
         images,
         manifest: manifest_json,
         workflow: workflow_json,
@@ -283,6 +295,24 @@ fn statements(texts: &[String]) -> Option<Vec<Statement>> {
         source: HUMAN,
     });
     (!texts.is_empty()).then(|| statements.collect())
+}
+
+fn parameters(parameters: &[model::Parameter]) -> Option<Vec<Parameter>> {
+    let human = |text: &String| Statement {
+        text: text.clone(),
+        source: HUMAN,
+    };
+    let exported = parameters.iter().map(|parameter| Parameter {
+        name: parameter.name.clone(),
+        reference: parameter.reference(),
+        kind: contract::parameter_type(parameter.kind),
+        required: parameter.is_required,
+        description: human(&parameter.description),
+        options: (parameter.kind == ParameterType::Choice).then(|| parameter.options.clone()),
+        // Not even a draft shows one that is not confirmed.
+        example: parameter.is_example_safe.then(|| human(&parameter.example)),
+    });
+    (!parameters.is_empty()).then(|| exported.collect())
 }
 
 /// A reason as it is called in the bundle, and in words.
@@ -581,7 +611,15 @@ fn recording(session: &Session, workflow: &Workflow) -> Recording {
     }
 }
 
-fn limitations(session: &Session, included: &[&model::Step]) -> Vec<String> {
+/// `has_manifest` is whether it is there to be referred to.
+fn limitations(session: &Session, included: &[&model::Step], has_manifest: bool) -> Vec<String> {
+    let listed = |under: &str| {
+        if has_manifest {
+            format!("The manifest lists when, under recording.{under}.")
+        } else {
+            "“Gaps in the recording” lists when.".into()
+        }
+    };
     let mut limitations: Vec<String> = ALWAYS.map(String::from).into();
     // All of them: a combined step can have events from before and after those of another.
     let recorded = included.iter().flat_map(|step| &step.source_events);
@@ -597,18 +635,16 @@ fn limitations(session: &Session, included: &[&model::Step]) -> Vec<String> {
             .push("The recording ended unexpectedly, so the last actions can be missing.".into());
     }
     if !session.journal.incomplete.is_empty() {
-        limitations.push(
-            "Some clicks or text entries can be missing. The manifest lists when, under \
-             recording.incomplete."
-                .into(),
-        );
+        limitations.push(format!(
+            "Some clicks or text entries can be missing. {}",
+            listed("incomplete")
+        ));
     }
     if !session.journal.gaps().is_empty() {
-        limitations.push(
-            "Recording was paused or suspended. What happened then was not recorded. The manifest \
-             lists when, under recording.pauses."
-                .into(),
-        );
+        limitations.push(format!(
+            "Recording was paused or suspended. What happened then was not recorded. {}",
+            listed("pauses")
+        ));
     }
     limitations
 }

@@ -1,6 +1,6 @@
 //! Observed events.
 
-use demonstral_model::{AssetId, EventId};
+use demonstral_model::{AssetId, EventId, literal};
 use serde::{Deserialize, Serialize};
 
 use crate::Image;
@@ -268,15 +268,16 @@ pub enum IncompleteCause {
 
 impl Action {
     /// A first instruction for the step, made only of what was observed. `None` if only the user
-    /// can say what to do.
+    /// can say what to do. Braces in a label never refer to an input.
     pub fn instruction(&self) -> Option<String> {
-        Some(match self {
+        let instruction = match self {
             Self::Checkpoint { label: Some(label) } => label.clone(),
             Self::Checkpoint { label: None } => "Checkpoint".into(),
             Self::Click(click) => format!("Click {}", click.target.describe()),
             Self::Focus(focus) => format!("Move the focus to {}", focus.target.describe()),
             Self::TextEntry(_) => return None,
-        })
+        };
+        Some(literal(&instruction))
     }
 }
 
@@ -382,6 +383,13 @@ mod tests {
             instruction(None),
             "Click an unlabelled control (pop up button)"
         );
+        assert_eq!(
+            instruction(Some("{{baseUrl}}")),
+            r"Click “\{{baseUrl}}” (pop up button)"
+        );
+        let label = Some("{{x}}".into());
+        let checkpoint = Action::Checkpoint { label }.instruction();
+        assert_eq!(checkpoint.as_deref(), Some(r"\{{x}}"));
     }
 
     #[test]

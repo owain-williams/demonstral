@@ -15,8 +15,8 @@ use demonstral_engine::{
     Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction, SessionState, Shot, Target,
     WindowContext,
 };
-use demonstral_exporter::Preview;
-use demonstral_model::{Decision, Step, Workflow};
+use demonstral_exporter::{Format, Preview};
+use demonstral_model::{Decision, Parameter, ParameterType, Step, Workflow};
 use demonstral_storage::{Recording, SessionStore};
 use gpui::{Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, size};
 
@@ -1119,7 +1119,11 @@ fn the_preview_follows_the_workflow_and_details_need_confirmation(cx: &mut TestA
     wait_for_save(cx);
     assert!(is_shown("guide", cx));
     let preview = Preview::new(&fixture.store, fixture.id, &|| false).unwrap();
-    let guide: String = preview.guide().iter().map(|part| &*part.markdown).collect();
+    let guide: String = preview
+        .guide(Format::Folder)
+        .iter()
+        .map(|part| &*part.markdown)
+        .collect();
     assert!(guide.contains("(human-authored):** Who pays?\n"));
 
     // What will be exported is on screen, wherever it was hidden before.
@@ -1197,6 +1201,7 @@ fn to_do(cx: &mut VisualTestContext) -> Vec<&'static str> {
         "todo-goal",
         "todo-decisions",
         "todo-text-entries",
+        "todo-inputs",
         "todo-included",
         "todo-confirmation",
     ];
@@ -1327,6 +1332,7 @@ fn a_text_entry_is_rewritten_or_excluded_before_export(cx: &mut TestAppContext) 
     click("step-1", cx);
     click("exclude", cx);
     assert_eq!(summary(cx), "No text entry needs your input.");
+    cx.simulate_resize(size(px(1280.), px(4000.)));
     click("open-export", cx);
     assert_eq!(to_do(cx), ["todo-confirmation"]);
     click("confirm", cx);
@@ -1445,8 +1451,17 @@ fn exporting_works_from_the_keyboard(cx: &mut TestAppContext) {
     ready_to_export(&fixture, cx);
     press("escape", cx);
     click("open-export", cx);
-    // Back to steps, the goal, the details, and the next part of the preview.
-    for _ in 0..4 {
+    // Back to steps, the goal, the details, the inputs, and the three formats.
+    for _ in 0..6 {
+        press("tab", cx);
+    }
+    press("space", cx);
+    assert!(is_shown("choice-zip", cx));
+    press("shift-tab", cx);
+    press("enter", cx);
+    assert!(is_shown("choice-folder", cx));
+    // The next part of the preview.
+    for _ in 0..3 {
         press("tab", cx);
     }
     // The focus stays on a button that works.
@@ -1891,6 +1906,60 @@ fn an_earlier_export_is_replaced_only_after_asking_and_shown_in_finder(cx: &mut 
 }
 
 #[gpui::test]
+fn the_same_review_is_exported_as_a_zip_or_as_text(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let mac = Arc::new(FakeMac::default());
+    let (_, cx) = fixture.open_on(mac.clone(), cx);
+    ready_to_export(&fixture, cx);
+    click("next-part", cx);
+    assert!(is_shown("choice-folder", cx) && is_shown("preview-image", cx));
+    let outside = tempfile::tempdir().unwrap();
+    for (format, choice, extension) in [
+        ("format-zip", "choice-zip", "zip"),
+        ("format-text", "choice-text", "md"),
+    ] {
+        click(format, cx);
+        assert!(is_shown(choice, cx));
+        // The part stays, and the confirmation holds. Only text has no images.
+        assert!(is_shown("part-1", cx) && to_do(cx).is_empty());
+        assert_eq!(is_shown("preview-image", cx), extension == "zip");
+
+        // The name gets its ending, and what is there with that name is safe.
+        let file = outside.path().join(format!("export.{extension}"));
+        fs::write(&file, "mine").unwrap();
+        export_to(&outside.path().join("export"), cx);
+        assert!(is_shown("not-exported", cx) && !cx.has_pending_prompt());
+        assert_eq!(fs::read(&file).unwrap(), b"mine");
+        fs::remove_file(&file).unwrap();
+
+        export_to(&file, cx);
+        assert!(is_shown("exported", cx));
+        assert_eq!(state(&fixture), SessionState::Completed);
+        click("reveal", cx);
+        assert_eq!(mac.state().revealed.last(), Some(&file));
+        export_to(&file, cx);
+        let (question, _) = cx.pending_prompt().unwrap();
+        assert_eq!(question, "Replace the earlier export?");
+        cx.simulate_prompt_answer("Replace export");
+        cx.run_until_parked();
+        assert!(is_shown("exported", cx));
+    }
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 2);
+    let text = fs::read_to_string(outside.path().join("export.md")).unwrap();
+    assert!(text.starts_with("# A slot is booked\n") && text.contains("Image left out"));
+
+    // What was said about the last one is not about another format.
+    click("format-folder", cx);
+    assert!(!is_shown("exported", cx) && is_shown("preview-image", cx));
+    // Without everything reviewed there is no export in any format.
+    click("confirm", cx);
+    for format in ["format-folder", "format-zip", "format-text"] {
+        click(format, cx);
+        assert!(is_shown("export-unavailable", cx) && !is_shown("export-to", cx));
+    }
+}
+
+#[gpui::test]
 fn an_export_can_be_cancelled(cx: &mut TestAppContext) {
     let fixture = sharing_clicks();
     let (workspace, cx) = fixture.open(cx);
@@ -2025,4 +2094,154 @@ fn workflow_details_and_branch_notes_can_be_undone(cx: &mut TestAppContext) {
     wait_for_save(cx);
     assert!(fixture.workflow().details().questions.is_empty());
     assert!(!is_shown("undo", cx) && !is_shown("field-question-0", cx));
+}
+
+fn parameters(fixture: &Fixture) -> Vec<Parameter> {
+    fixture.workflow().details().parameters.clone()
+}
+
+#[gpui::test]
+fn inputs_of_every_type_are_created_edited_and_removed(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let (_, window) = fixture.open(cx);
+    window.simulate_resize(size(px(1280.), px(9000.)));
+    assert!(!is_shown("add-input", window));
+    click("toggle-inputs", window);
+    let types = [
+        ("text", "field-input-description-0", "input-type-0-Text"),
+        ("count", "field-input-description-1", "input-type-1-Number"),
+        ("date", "field-input-description-2", "input-type-2-Date"),
+        ("time", "field-input-description-3", "input-type-3-Time"),
+        ("length", "field-input-description-4", "input-type-4-Choice"),
+        ("paid", "field-input-description-5", "input-type-5-Yes/no"),
+    ];
+    for (name, description, kind) in types {
+        click("add-input", window);
+        // The name has the focus already.
+        window.simulate_input(name);
+        write(description, "What it is", window);
+        click(kind, window);
+    }
+    click("input-required-1", window);
+    assert!(is_shown("input-flaws-4", window), "a choice needs options");
+    for text in ["30 minutes", "", "60 minutes"] {
+        click("add-option-to-input-5", window);
+        window.simulate_input(text);
+    }
+    click("remove-option-2-of-input-5", window);
+    assert!(!is_shown("input-flaws-4", window));
+
+    // An example counts only once it is confirmed, exactly as it is.
+    assert!(!is_shown("input-safe-2", window));
+    write("field-input-example-2", "5 May", window);
+    assert!(is_shown("input-flaws-2", window));
+    click("input-safe-2", window);
+    assert!(!is_shown("input-flaws-2", window));
+    write("field-input-example-2", "6 May", window);
+    assert!(is_shown("input-flaws-2", window));
+    click("input-safe-2", window);
+    click("back", window);
+
+    let saved = parameters(&fixture);
+    let kinds: Vec<_> = saved.iter().map(|parameter| parameter.kind).collect();
+    assert_eq!(kinds, ParameterType::ALL);
+    let names: Vec<_> = saved.iter().map(|parameter| &*parameter.name).collect();
+    assert_eq!(names, types.map(|(name, ..)| name));
+    let required = saved.iter().map(|parameter| parameter.is_required);
+    assert!(required.eq([true, false, true, true, true, true]));
+    assert_eq!(saved[4].options, ["30 minutes", "60 minutes"]);
+    assert!(saved[2].example == "6 May" && saved[2].is_example_safe);
+
+    // They are shown again, and removing one keeps the rest as they are.
+    let mut restarted = cx.new_app();
+    let (_, window) = fixture.open(&mut restarted);
+    window.simulate_resize(size(px(1280.), px(9000.)));
+    click("toggle-inputs", window);
+    click("remove-input-1", window);
+    write("field-input-description-0", "How many", window);
+    wait_for_save(window);
+    let changed = parameters(&fixture);
+    assert_eq!(changed[0].description, "How many");
+    assert_eq!(changed[1..], saved[2..]);
+    // Each edit is undone by itself, and removing as well.
+    for _ in 0..2 {
+        press("cmd-z", window);
+    }
+    wait_for_save(window);
+    assert_eq!(parameters(&fixture), saved);
+    assert!(is_shown("remove-input-6", window));
+}
+
+#[gpui::test]
+fn a_text_entry_is_linked_to_an_input_and_follows_its_name(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(|recording| {
+        record_text_entry(recording, 1000, Some("Date"));
+        record_click(
+            recording,
+            2000,
+            button(),
+            Image::Unavailable(NoImage::NotInTime),
+            Image::Unavailable(NoImage::NotInTime),
+        );
+    });
+    let (_, cx) = fixture.open(cx);
+    cx.simulate_resize(size(px(1280.), px(6000.)));
+    write("field-goal", "A slot is booked", cx);
+    assert!(!is_shown("mark-reviewed", cx) && !is_shown("link-input-1", cx));
+    click("new-input", cx);
+    cx.simulate_input("date");
+    write("field-input-description-0", "The day of the visit", cx);
+    click("link-input-1", cx);
+    assert!(!is_shown("link-input-1", cx), "it is linked");
+    click("mark-reviewed", cx);
+    click("step-1", cx);
+    assert!(!is_shown("new-input", cx), "no text was entered here");
+    click("mark-reviewed", cx);
+    wait_for_save(cx);
+    let instruction = |fixture: &Fixture| fixture.step(0).authored().instruction.clone();
+    assert_eq!(instruction(&fixture), "Enter {{date}}.");
+
+    click("open-export", cx);
+    assert_eq!(to_do(cx), ["todo-confirmation"]);
+    click("confirm", cx);
+    assert!(is_shown("export-to", cx));
+    // A change of an input asks for the confirmation again, but not for the steps.
+    click("input-required-0", cx);
+    assert_eq!(to_do(cx), ["todo-confirmation"]);
+    // Another input with the same name.
+    click("add-input", cx);
+    cx.simulate_input("Date");
+    write("field-input-description-1", "Another", cx);
+    assert_eq!(to_do(cx), ["todo-inputs", "todo-confirmation"]);
+    assert!(is_shown("input-flaws-0", cx) && is_shown("input-flaws-1", cx));
+    assert!(!is_shown("export-to", cx) && !is_shown("confirm", cx));
+    click("remove-input-2", cx);
+    assert_eq!(to_do(cx), ["todo-confirmation"]);
+
+    // A new name is reported until the steps have it too, and those need review again.
+    write("field-input-name-0", "day", cx);
+    assert_eq!(to_do(cx), ["todo-inputs", "todo-confirmation"]);
+    assert!(is_shown("unknown-inputs", cx));
+    click("update-input-1", cx);
+    assert!(!is_shown("unknown-inputs", cx) && !is_shown("update-input-1", cx));
+    assert_eq!(to_do(cx), ["todo-decisions", "todo-confirmation"]);
+    wait_for_save(cx);
+    assert_eq!(instruction(&fixture), "Enter {{day}}.");
+    assert_eq!(
+        fixture.decisions(),
+        [Decision::NeedsReview, Decision::Reviewed]
+    );
+
+    // Without the input, what refers to it is named.
+    click("remove-input-1", cx);
+    let left = ["todo-decisions", "todo-inputs", "todo-confirmation"];
+    assert_eq!(to_do(cx), left);
+    assert!(is_shown("unknown-inputs", cx));
+    click("back-to-steps", cx);
+    for _ in 0..2 {
+        click("undo", cx);
+    }
+    wait_for_save(cx);
+    assert_eq!(instruction(&fixture), "Enter {{date}}.");
+    assert_eq!(parameters(&fixture)[0].name, "day");
 }

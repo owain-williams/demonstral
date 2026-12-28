@@ -88,7 +88,7 @@ pub trait System: Send + Sync {
     /// a recording that the user has started.
     fn watch(&self, window: &AppWindow, handler: Handler) -> Watch;
     /// Shows a folder in Finder. Returns whether that was possible.
-    fn reveal_folder(&self, path: &Path) -> bool;
+    fn reveal(&self, path: &Path) -> bool;
 }
 
 pub struct Mac;
@@ -139,8 +139,8 @@ impl System for Mac {
         }
     }
 
-    fn reveal_folder(&self, path: &Path) -> bool {
-        demonstral_platform::reveal_folder(path)
+    fn reveal(&self, path: &Path) -> bool {
+        demonstral_platform::reveal(path)
     }
 }
 
@@ -369,7 +369,7 @@ pub mod fake {
             }
         }
 
-        fn reveal_folder(&self, path: &Path) -> bool {
+        fn reveal(&self, path: &Path) -> bool {
             self.state().revealed.push(path.into());
             true
         }

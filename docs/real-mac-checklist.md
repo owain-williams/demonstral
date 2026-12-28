@@ -209,11 +209,14 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and rev
 | RV-22 | Steps can be combined, split, moved and added with the buttons under "Order and grouping", and moved with Option-Up and Option-Down in the list. Each keeps showing its recorded position, and an added one says "Human-authored". The same holds after reopening the app, and `journal.jsonl` has not changed | not yet verified | | | | |
 | RV-23 | Command-Z, Edit > Undo and the Undo button reverse typing, also in the workflow details and branch notes, combining, splitting, moving, adding and excluding, one after the other. In a text field, the focus stays there and typing goes on | not yet verified | | | | |
 | RV-24 | After redacting a text and deleting a step, undoing as far as possible brings back neither. Searching the session's folder for the text finds nothing | not yet verified | | | | |
-| RV-25 | Highlights, arrows, labels and a crop can be added, moved, changed and removed with a mouse, a trackpad and the keyboard. They follow the pointer exactly and without lag, also with "Larger images", after scrolling and on a Retina display | not yet verified | | | | |
-| RV-26 | After reopening the app, annotations are where they were and can still be changed, and the files in `assets` have not changed | not yet verified | | | | |
-| RV-27 | Changing an annotation returns every step that uses the image to "Needs review". Command-Z and Shift-Command-Z, Edit > Undo and Redo and both buttons reverse it and make it again | not yet verified | | | | |
-| RV-28 | After redacting an annotated and cropped image, the annotations are in the same place, the marked areas are solid black, and the old file is gone | not yet verified | | | | |
-| RV-29 | VoiceOver reads each annotation with its kind, place and text | not yet verified | | | | |
+| RV-25 | "Show inputs" lets you add, change and remove an input of each of the six types with the mouse and with the keyboard only, with visible focus. VoiceOver reads the name, the chosen type and both checkboxes. All are still there after reopening the app | not yet verified | | | | |
+| RV-26 | Below a text entry, "Use {{name}}" writes "Enter {{name}}." as the instruction, and the step can then be marked reviewed | not yet verified | | | | |
+| RV-27 | After changing the name of an input that is in use, the screen says what still has the old name. "Change to {{name}}" updates it, and the reviewed steps it changes say "Needs review" | not yet verified | | | | |
+| RV-28 | Highlights, arrows, labels and a crop can be added, moved, changed and removed with a mouse, a trackpad and the keyboard. They follow the pointer exactly and without lag, also with "Larger images", after scrolling and on a Retina display | not yet verified | | | | |
+| RV-29 | After reopening the app, annotations are where they were and can still be changed, and the files in `assets` have not changed | not yet verified | | | | |
+| RV-30 | Changing an annotation returns every step that uses the image to "Needs review". Command-Z and Shift-Command-Z, Edit > Undo and Redo and both buttons reverse it and make it again | not yet verified | | | | |
+| RV-31 | After redacting an annotated and cropped image, the annotations are in the same place, the marked areas are solid black, and the old file is gone | not yet verified | | | | |
+| RV-32 | VoiceOver reads each annotation with its kind, place and text | not yet verified | | | | |
 
 ## Export
 
@@ -240,8 +243,15 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and pre
 | EX-17 | "Cancel export" during the export of a long recording, over an earlier one, leaves the earlier one unchanged | not yet verified | | | | |
 | EX-18 | After deleting an image from the session's `assets`, opening "Export…" names the step and export is not possible | not yet verified | | | | |
 | EX-19 | After moving, combining and adding steps, `workflow.md` has them in the order of the guide, names the recorded events of each, and marks the added one as human-authored | not yet verified | | | | |
-| EX-20 | Exported images have the annotations exactly as on the review screen and in the preview, sharp on a Retina display, and `workflow.md` describes them as human-authored | not yet verified | | | | |
-| EX-21 | An exported cropped image opens in Preview with the size of the crop, and nothing outside the crop is in it | not yet verified | | | | |
+| EX-20 | Two inputs with the same name, an unknown `{{name}}` in a step and an unconfirmed example each block the export, and the export screen names the input or the step | not yet verified | | | | |
+| EX-21 | Changing an input asks for the final privacy check again. `workflow.md` and `workflow.json` have every input with its type, whether it is required, description, options and confirmed example | not yet verified | | | | |
+| EX-22 | "ZIP file" under Format exports one `.zip`. Opening it in Finder gives a folder with the same files as a folder export, and only `exportedAt` in `manifest.json` differs | not yet verified | | | | |
+| EX-23 | "Text-only Markdown" exports one `.md` file that matches the preview, has no images and names each one that is left out, and has the approval gates and the gaps in the recording | not yet verified | | | | |
+| EX-24 | Exporting a ZIP or text-only file over an earlier one of the same demonstration asks first. Over any other file, or a text-only export that you have edited, it says "Not exported" and leaves it unchanged | not yet verified | | | | |
+| EX-25 | "Show in Finder" selects an exported ZIP or Markdown file. The save dialog suggests a name with the right ending, and a name typed without it gets it | not yet verified | | | | |
+| EX-26 | The format can be chosen using only the keyboard with visible focus, and VoiceOver reads which one is chosen | not yet verified | | | | |
+| EX-27 | Exported images have the annotations exactly as on the review screen and in the preview, sharp on a Retina display, and `workflow.md` describes them as human-authored | not yet verified | | | | |
+| EX-28 | An exported cropped image opens in Preview with the size of the crop, and nothing outside the crop is in it | not yet verified | | | | |
 
 ## Fixture app
 
