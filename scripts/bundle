@@ -1,0 +1,59 @@
+#!/bin/bash
+# Builds and signs Demonstral.app for Apple Silicon.
+#
+#   scripts/bundle            optimised build
+#   scripts/bundle --debug    faster, unoptimised build
+#
+# DEMONSTRAL_SIGNING_IDENTITY names the codesigning identity (default "-", ad-hoc).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+fail() { echo "bundle: $*" >&2; exit 1; }
+
+profile=release
+case "${1-}" in
+  '') ;;
+  --debug) profile=debug ;;
+  *) fail "unknown option $1" ;;
+esac
+identity="${DEMONSTRAL_SIGNING_IDENTITY:--}"
+
+build=(cargo build --package demonstral-app --locked)
+[[ $profile == release ]] && build+=(--release)
+"${build[@]}"
+
+target_dir="${CARGO_TARGET_DIR:-target}"
+binary="$target_dir/$profile/demonstral"
+app="$target_dir/$profile/Demonstral.app"
+
+[[ "$(lipo -archs "$binary")" == arm64 ]] || fail "$binary is not an Apple Silicon binary"
+minimum="$(plutil -extract LSMinimumSystemVersion raw packaging/Info.plist)"
+built_for="$(vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }')"
+[[ "$built_for" == "$minimum" ]] \
+  || fail "binary targets macOS $built_for but Info.plist declares $minimum"
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Licences"
+cp "$binary" "$app/Contents/MacOS/demonstral"
+cp brand/typography/*-OFL.txt "$app/Contents/Resources/Licences/"
+
+pkgid="$(cargo pkgid --package demonstral-app)"
+version="${pkgid##*[@#]}"
+cp packaging/Info.plist "$app/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+iconset="$work/AppIcon.iconset"
+mkdir "$iconset"
+for size in 16 32 128 256 512; do
+  cp "brand/icons/app-icon-$size.png" "$iconset/icon_${size}x${size}.png"
+  cp "brand/icons/app-icon-$((size * 2)).png" "$iconset/icon_${size}x${size}@2x.png"
+done
+iconutil --convert icns --output "$app/Contents/Resources/AppIcon.icns" "$iconset"
+
+codesign --force --sign "$identity" "$app"
+codesign --verify --strict "$app"
+
+echo "Built $app ($version, signed with identity \"$identity\")"
