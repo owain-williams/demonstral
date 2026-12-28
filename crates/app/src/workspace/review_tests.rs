@@ -15,7 +15,7 @@ use demonstral_engine::{
 };
 use demonstral_model::{Decision, Step, Workflow};
 use demonstral_storage::{Recording, SessionStore};
-use gpui::{Pixels, TestAppContext, VisualTestContext, size};
+use gpui::{Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, size};
 
 use super::{
     tests::{click, press, start},
@@ -100,7 +100,7 @@ fn button() -> Target {
         role: "AXButton".into(),
         label: Some(Label {
             text: "Approve".into(),
-            source: LabelSource::Title,
+            source: Some(LabelSource::Title),
         }),
         bounds: Some(BUTTON),
     }
@@ -115,7 +115,7 @@ fn record_click(
 ) {
     let click = Click {
         window: WindowContext {
-            app: "Fixture".into(),
+            app: Some("Fixture".into()),
             title: Some("Fixture Controls".into()),
         },
         target,
@@ -192,10 +192,11 @@ fn the_panes_are_steps_then_evidence_then_details(cx: &mut TestAppContext) {
     assert!(is_shown("warning", cx) && is_shown("undecided", cx));
 
     // Everything a decision is about is on screen with it. The stand-in font is wider than the real
-    // one, so this takes slightly more than the 800 points the window opens with.
-    cx.simulate_resize(size(px(1280.), px(840.)));
+    // one and wraps more next to the redaction buttons, so this takes more than the 800 points the
+    // window opens with.
+    cx.simulate_resize(size(px(1280.), px(870.)));
     cx.run_until_parked();
-    let window = px(840.);
+    let window = px(870.);
     for selector in [
         "image-before",
         "image-after",
@@ -689,12 +690,12 @@ fn the_library_finishes_a_deletion_that_was_cut_short(cx: &mut TestAppContext) {
     let fixture = sharing_clicks();
     let mut session = fixture.store.open(fixture.id).unwrap();
     let first = session.workflow.steps()[0].id;
-    let events = session.delete_step(first);
+    let removal = session.delete_step(first);
     let folder = fixture.dir().join("assets");
     let set_mode = |mode| fs::set_permissions(&folder, Permissions::from_mode(mode)).unwrap();
     set_mode(0o500);
     let store = &fixture.store;
-    let deleted = store.delete_events(fixture.id, &session.workflow, &events);
+    let deleted = store.remove(fixture.id, &session.workflow, removal);
     assert!(deleted.is_err());
     set_mode(0o700);
     assert_eq!(assets(&fixture).len(), 3);
@@ -702,4 +703,273 @@ fn the_library_finishes_a_deletion_that_was_cut_short(cx: &mut TestAppContext) {
     let (_, cx) = start(fixture.root.path(), cx);
     cx.run_until_parked();
     assert_eq!(assets(&fixture), ["asset-002.png", "asset-003.png"]);
+}
+
+/// Drags from one place to another. Both are fractions of the size of `on`.
+fn drag(on: &'static str, from: (f32, f32), to: (f32, f32), cx: &mut VisualTestContext) {
+    let bounds = cx.debug_bounds(on).unwrap();
+    let place = |(x, y): (f32, f32)| {
+        bounds.origin + gpui::point(bounds.size.width * x, bounds.size.height * y)
+    };
+    let (none, left) = (Modifiers::default(), MouseButton::Left);
+    cx.simulate_mouse_down(place(from), left, none);
+    cx.simulate_mouse_move(place(to), left, none);
+    cx.simulate_mouse_up(place(to), left, none);
+    cx.run_until_parked();
+}
+
+/// Where an area is on the image, as fractions of its size: left, top, width and height.
+fn area(selector: &'static str, cx: &mut VisualTestContext) -> [f32; 4] {
+    let image = cx.debug_bounds("image-before").unwrap();
+    let area = cx.debug_bounds(selector).unwrap();
+    [
+        (area.left() - image.left()) / image.size.width,
+        (area.top() - image.top()) / image.size.height,
+        area.size.width / image.size.width,
+        area.size.height / image.size.height,
+    ]
+}
+
+fn assert_near(actual: [f32; 4], expected: [f32; 4]) {
+    let is_near = actual
+        .iter()
+        .zip(expected)
+        .all(|(a, b)| (a - b).abs() < 0.01);
+    assert!(is_near, "{actual:?} is not {expected:?}");
+}
+
+/// Every file of the recording, one after the other.
+fn everything_stored(fixture: &Fixture) -> Vec<u8> {
+    let mut stored = Vec::new();
+    for name in ["session.json", "workflow.json", "journal.jsonl"] {
+        stored.extend(fs::read(fixture.dir().join(name)).unwrap());
+    }
+    for name in assets(fixture) {
+        stored.extend(fs::read(fixture.dir().join("assets").join(name)).unwrap());
+    }
+    stored
+}
+
+#[gpui::test]
+fn areas_can_be_changed_or_cancelled_without_touching_the_stored_image(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let before = everything_stored(&fixture);
+    let (_, cx) = fixture.open(cx);
+    click("redact-before", cx);
+    assert!(!is_shown("image-after", cx) && !is_shown("apply-redaction", cx));
+    // Too small to be meant.
+    drag("image-before", (0.5, 0.5), (0.501, 0.501), cx);
+    assert!(!is_shown("area-0", cx));
+
+    drag("image-before", (0.2, 0.2), (0.4, 0.5), cx);
+    assert_near(area("area-0", cx), [0.2, 0.2, 0.2, 0.3]);
+    // Moved by half its size, then resized at two corners, the second time past the other side.
+    drag("area-0", (0.5, 0.5), (1., 1.), cx);
+    assert_near(area("area-0", cx), [0.3, 0.35, 0.2, 0.3]);
+    let place = cx.debug_bounds("area-0").unwrap();
+    drag("area-0-bottom-right", (0.5, 0.5), (0.5, 0.5), cx);
+    assert_eq!(cx.debug_bounds("area-0").unwrap(), place);
+    drag("area-0-top-left", (0.5, 0.5), (-1.5, 0.5), cx);
+    let [left, _, width, _] = area("area-0", cx);
+    assert!(left < 0.3 && (left + width - 0.5).abs() < 0.01);
+    // Never beyond the image.
+    drag("area-0", (0.5, 0.5), (30., 30.), cx);
+    let [left, top, width, height] = area("area-0", cx);
+    assert!((left + width - 1.).abs() < 0.01 && (top + height - 1.).abs() < 0.01);
+
+    drag("image-before", (0.1, 0.1), (0.2, 0.2), cx);
+    assert!(is_shown("area-1", cx));
+    click("remove-area", cx);
+    assert!(is_shown("area-0", cx) && !is_shown("area-1", cx));
+
+    // Neither reviewed nor left behind while it could seem to be applied.
+    assert!(!is_shown("mark-reviewed", cx));
+    click("step-2", cx);
+    assert!(is_shown("area-0", cx));
+    click("cancel-redaction", cx);
+    assert!(!is_shown("area-0", cx) && is_shown("image-after", cx));
+    assert!(is_shown("mark-reviewed", cx));
+    wait_for_save(cx);
+    assert_eq!(everything_stored(&fixture), before);
+}
+
+#[gpui::test]
+fn areas_can_be_marked_with_the_keyboard(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let (workspace, cx) = fixture.open(cx);
+    click("redact-before", cx);
+    click("add-area", cx);
+    let [left, top, width, height] = area("area-0", cx);
+    // Four points each, of a window of 400 by 300.
+    let (x, y) = (4. / WINDOW.0 as f32, 4. / WINDOW.1 as f32);
+    for _ in 0..5 {
+        press("left", cx);
+        press("down", cx);
+        press("shift-right", cx);
+        press("shift-up", cx);
+    }
+    let expected = [left - 5. * x, top + 5. * y, width + 5. * x, height - 5. * y];
+    assert_near(area("area-0", cx), expected);
+    press("delete", cx);
+    assert!(!is_shown("area-0", cx) && is_shown("add-area", cx));
+    click("add-area", cx);
+    // Cancels, instead of going back to the library.
+    press("escape", cx);
+    assert!(!is_shown("add-area", cx));
+    let is_open = |workspace: &Workspace| matches!(workspace.screen, Screen::Session(_));
+    assert!(workspace.read_with(cx, |workspace, _| is_open(workspace)));
+}
+
+#[gpui::test]
+fn applying_a_redaction_asks_first_and_then_replaces_the_image_everywhere(cx: &mut TestAppContext) {
+    use Decision::{NeedsReview, Reviewed};
+    let fixture = sharing_clicks();
+    let (_, window) = fixture.open(cx);
+    for _ in 0..3 {
+        click("mark-reviewed", window);
+        if is_shown("next-undecided", window) {
+            click("next-undecided", window);
+        }
+    }
+    wait_for_save(window);
+    assert_eq!(fixture.decisions(), [Reviewed; 3]);
+
+    // The image from after the first click is also the one from before the second.
+    click("step-0", window);
+    click("redact-after", window);
+    drag("image-after", (0.25, 0.25), (0.75, 0.5), window);
+    click("apply-redaction", window);
+    let (title, detail) = window.pending_prompt().unwrap();
+    assert!(title.contains("permanently"));
+    for part in ["cannot be undone", "original image is deleted", "backups"] {
+        assert!(detail.contains(part), "{part}");
+    }
+    window.simulate_prompt_answer("Cancel");
+    window.run_until_parked();
+    assert_eq!(assets(&fixture).len(), 3);
+    assert!(is_shown("area-0", window));
+
+    click("apply-redaction", window);
+    window.simulate_prompt_answer("Apply redaction");
+    window.run_until_parked();
+    assert!(is_shown("image-after", window) && !is_shown("area-0", window));
+    let left = ["asset-001.png", "asset-003.png", "asset-004.png"];
+    assert_eq!(assets(&fixture), left);
+    assert_eq!(fixture.decisions(), [NeedsReview, NeedsReview, Reviewed]);
+    let redacted = image::open(fixture.dir().join("assets/asset-004.png")).unwrap();
+    let redacted = redacted.into_rgba8();
+    for (x, y, pixel) in redacted.enumerate_pixels() {
+        let is_inside = (101..299).contains(&x) && (76..149).contains(&y);
+        let is_outside = !(99..301).contains(&x) || !(74..151).contains(&y);
+        if is_inside {
+            assert_eq!(pixel.0, [0, 0, 0, 255], "{x}, {y}");
+        } else if is_outside {
+            assert_eq!(pixel.0, [20, 200, 220, 255], "{x}, {y}");
+        }
+    }
+    click("step-1", window);
+    assert!(is_shown("image-before", window) && is_shown("mark-reviewed", window));
+
+    let mut restarted = cx.new_app();
+    let (_, window) = fixture.open(&mut restarted);
+    assert!(is_shown("image-before", window) && is_shown("image-after", window));
+    assert_eq!(assets(&fixture), left);
+}
+
+#[gpui::test]
+fn a_captured_text_is_replaced_or_removed_everywhere(cx: &mut TestAppContext) {
+    use Decision::{NeedsReview, Reviewed};
+    let fixture = sharing_clicks();
+    let has = |text: &str| {
+        let stored = everything_stored(&fixture);
+        stored
+            .windows(text.len())
+            .any(|part| part == text.as_bytes())
+    };
+    let (_, window) = fixture.open(cx);
+    write("field-goal", "Approve it", window);
+    write("field-title", "Approve", window);
+    click("mark-reviewed", window);
+    wait_for_save(window);
+    assert_eq!(fixture.decisions()[0], Reviewed);
+    assert!(has("Approve"));
+
+    click("redact-text-label", window);
+    window.simulate_input("Approve now");
+    assert!(!is_shown("apply-text", window), "it still has the original");
+    press("cmd-a", window);
+    window.simulate_input("Submit");
+    click("apply-text", window);
+    let (_, detail) = window.pending_prompt().unwrap();
+    assert!(detail.contains("cannot be undone") && detail.contains("Images can still show"));
+    window.simulate_prompt_answer("Cancel");
+    window.run_until_parked();
+    assert!(has("Approve"));
+    click("apply-text", window);
+    window.simulate_prompt_answer("Replace text");
+    window.run_until_parked();
+    assert!(!has("Approve") && !is_shown("field-replacement", window));
+    assert_eq!(fixture.decisions(), [NeedsReview; 3]);
+
+    // The fields do not bring the original back.
+    click("field-goal", window);
+    window.simulate_input("!");
+    wait_for_save(window);
+    let workflow = fixture.workflow();
+    assert_eq!(workflow.goal.as_deref(), Some("Submit it!"));
+    let step = workflow.steps()[0].authored();
+    assert_eq!(step.title.as_deref(), Some("Submit"));
+    assert_eq!(step.instruction, "Click “Submit” (button)");
+
+    // Without a replacement it is removed, and then there is nothing left to redact.
+    click("redact-text-window", window);
+    click("apply-text", window);
+    window.simulate_prompt_answer("Remove text");
+    window.run_until_parked();
+    assert!(!has("Fixture Controls") && !is_shown("redact-text-window", window));
+    click("redact-text-app", window);
+    press("escape", window);
+    assert!(!is_shown("field-replacement", window) && has("Fixture"));
+}
+
+#[gpui::test]
+fn a_redaction_that_fails_is_reported_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let folder = fixture.dir().join("assets");
+    let set_mode = |mode| fs::set_permissions(&folder, Permissions::from_mode(mode)).unwrap();
+    let (workspace, cx) = fixture.open(cx);
+    click("redact-before", cx);
+    click("add-area", cx);
+
+    // Not applied yet, so leaving asks, and does not go on by itself.
+    click("back", cx);
+    let (title, _) = cx.pending_prompt().unwrap();
+    assert_eq!(title, "Leave without applying the redaction?");
+    cx.simulate_prompt_answer("Stay");
+    cx.run_until_parked();
+    assert!(is_shown("area-0", cx));
+
+    set_mode(0o500);
+    click("apply-redaction", cx);
+    cx.simulate_prompt_answer("Apply redaction");
+    cx.run_until_parked();
+    assert!(is_shown("save-again", cx) && is_shown("image-before", cx));
+    click("back", cx);
+    assert!(cx.pending_prompt().unwrap().1.contains("may still be in"));
+    cx.simulate_prompt_answer("Stay");
+    cx.run_until_parked();
+    set_mode(0o700);
+    click("save-again", cx);
+    assert!(!is_shown("save-again", cx) && is_shown("image-before", cx));
+    let left = ["asset-002.png", "asset-003.png", "asset-004.png"];
+    assert_eq!(assets(&fixture), left);
+
+    click("redact-before", cx);
+    click("add-area", cx);
+    click("back", cx);
+    cx.simulate_prompt_answer("Leave without applying");
+    cx.run_until_parked();
+    let is_library = |workspace: &Workspace| matches!(workspace.screen, Screen::Library(_));
+    assert!(workspace.read_with(cx, |workspace, _| is_library(workspace)));
+    assert_eq!(assets(&fixture), left);
 }

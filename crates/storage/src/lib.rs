@@ -4,7 +4,7 @@
 //! Sessions/<session ID>/
 //! ├── session.json    name, dates and state
 //! ├── workflow.json   what the user authored: goal, steps and review decisions
-//! ├── journal.jsonl   what was observed, in order; changed only to delete a step's events
+//! ├── journal.jsonl   what was observed, in order; changed only to delete or redact
 //! └── assets/         captured images, named by asset ID
 //! ```
 //!
@@ -17,7 +17,9 @@ mod error;
 mod files;
 mod journal;
 mod live;
+mod picture;
 mod recording;
+mod removal;
 
 use std::{
     cmp::Reverse,
@@ -28,8 +30,9 @@ use std::{
     time::SystemTime,
 };
 
-use demonstral_engine::{Interruption, SessionAction, SessionState};
-use demonstral_model::{EventId, StepId, Workflow};
+use demonstral_engine::{CapturedText, Interruption, SessionAction, SessionState};
+use demonstral_model::{AssetId, EventId, StepId, Workflow};
+use demonstral_policy::{MaskedArea, RedactionRefused, TextRedaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -42,6 +45,9 @@ pub use error::{Error, Result};
 pub use journal::{Asset, Journal, MissingAsset};
 pub use live::{LiveRecording, Observation, Press, Refused, ResumeRefused, Sample, Status};
 pub use recording::Recording;
+pub use removal::Removal;
+
+use removal::{RedactedImage, RedactedText};
 
 const ASSETS_DIR: &str = "assets";
 
@@ -124,28 +130,116 @@ pub struct Session {
     pub workflow: Workflow,
     pub journal: Journal,
     pub missing_assets: Vec<MissingAsset>,
+    /// Something that was deleted or redacted could not be removed from storage yet, and why.
+    pub unfinished_removal: Option<Error>,
+    /// The highest asset ID that was ever used here, as far as is known.
+    last_asset: AssetId,
 }
 
 impl Session {
     /// Removes a step, the events that no other step has, and the assets that only those events
-    /// use. This changes no file: pass the workflow and the returned events to
-    /// `SessionStore::delete_events`.
-    pub fn delete_step(&mut self, id: StepId) -> Vec<EventId> {
+    /// use. Like the redactions below, this changes no file: pass the workflow and what is
+    /// returned to `SessionStore::remove`.
+    pub fn delete_step(&mut self, id: StepId) -> Removal {
         let Some(step) = self.workflow.remove_step(id) else {
-            return Vec::new();
+            return Removal::default();
         };
         let mut events = step.source_events;
         events.retain(|event| {
             let mut others = self.workflow.steps().iter();
             !others.any(|step| step.source_events.contains(event))
         });
-        self.journal.forget(&events);
+        self.remove(Removal {
+            deleted_events: events,
+            ..Removal::default()
+        })
+    }
+
+    /// Covers parts of an image for good. Every event that uses it gets a new image, and every
+    /// step with such an event needs review again. Returns the ID of the new image too. `None`
+    /// if there is no such image or nothing to cover.
+    pub fn redact_image(
+        &mut self,
+        old: AssetId,
+        areas: Vec<MaskedArea>,
+    ) -> Option<(AssetId, Removal)> {
+        let is_listed = self.journal.assets.iter().any(|asset| asset.id == old);
+        if !is_listed || areas.is_empty() {
+            return None;
+        }
+        self.last_asset.0 += 1;
+        let new = self.last_asset;
+        let events = self.journal.events.iter();
+        let affected: Vec<_> = events
+            .filter(|event| event.assets().any(|asset| asset == old))
+            .map(|event| event.id)
+            .collect();
+        self.workflow.redact(&affected, |_| None);
+        let removal = self.remove(Removal {
+            redacted_images: vec![RedactedImage { old, new, areas }],
+            ..Removal::default()
+        });
+        Some((new, removal))
+    }
+
+    /// Replaces a captured text, or removes it if the replacement is blank, wherever it occurs:
+    /// in the other events, in everything the user wrote and in the session's name. Every step
+    /// this affects needs review again.
+    pub fn redact_text(
+        &mut self,
+        event: EventId,
+        which: CapturedText,
+        replacement: &str,
+    ) -> std::result::Result<Removal, RedactionRefused> {
+        let mut events = self.journal.events.iter();
+        let original = events
+            .find(|candidate| candidate.id == event)
+            .and_then(|event| event.text(which))
+            .ok_or(RedactionRefused::Nothing)?;
+        let redaction = TextRedaction::new(original, replacement)?;
+        let mut redacted_texts = Vec::new();
+        for event in &self.journal.events {
+            for which in CapturedText::ALL {
+                let Some(text) = event.text(which) else {
+                    continue;
+                };
+                let replacement = if redaction.covers(text) {
+                    redaction.replacement().map(str::to_owned)
+                } else if let Some(text) = redaction.apply(text) {
+                    Some(text)
+                } else {
+                    continue;
+                };
+                redacted_texts.push(RedactedText {
+                    event: event.id,
+                    which,
+                    replacement,
+                });
+            }
+        }
+        let affected: Vec<_> = redacted_texts.iter().map(|text| text.event).collect();
+        self.workflow
+            .redact(&affected, |text| redaction.apply(text));
+        let name = redaction.apply(&self.summary.name);
+        if let Some(name) = &name {
+            self.summary.name.clone_from(name);
+        }
+        Ok(self.remove(Removal {
+            redacted_texts,
+            name,
+            ..Removal::default()
+        }))
+    }
+
+    fn remove(&mut self, removal: Removal) -> Removal {
+        self.journal.remove(&removal);
+        let events = &removal.deleted_events;
         self.missing_assets.retain_mut(|missing| {
             missing.used_by.retain(|event| !events.contains(event));
             let mut listed = self.journal.assets.iter();
             !missing.used_by.is_empty() || listed.any(|asset| asset.id == missing.id)
         });
-        events
+        removal
     }
 }
 
@@ -233,7 +327,8 @@ impl SessionStore {
 
     /// Reads a session in full. If its recording ended unexpectedly, marks it as
     /// interrupted if the disk allows it; nothing else is changed, and nothing at all if
-    /// it is unreadable. If deleting a step was cut short, finishes that in the same way.
+    /// it is unreadable. If deleting or redacting was cut short, finishes that in the same
+    /// way.
     pub fn open(&self, id: SessionId) -> Result<Session> {
         let dir = self.dir(id);
         let (record, liveness) = read_record(&dir)?;
@@ -245,13 +340,17 @@ impl SessionStore {
         let mut journal = Journal::read(&dir, record.interruption.is_some())?;
         let WorkflowDocument {
             mut workflow,
-            deleted_events,
+            removal,
         } = document::read_workflow(&dir)?;
-        if !deleted_events.is_empty() {
-            journal.forget(&deleted_events);
-            // Best effort, because they are gone for the user either way. If this fails, it is
+        let mut last_asset = journal.last_asset();
+        let mut unfinished_removal = None;
+        if !removal.is_empty() {
+            let new = removal.redacted_images.iter().map(|image| image.new);
+            last_asset = new.fold(last_asset, AssetId::max);
+            journal.remove(&removal);
+            // It is gone for the user either way. If this fails, that is reported, and it is
             // tried again the next time.
-            let _ = self.finish_deletion(id);
+            unfinished_removal = self.finish_removal(id).err();
         }
         // An interrupted recording had no chance to save its steps. They are saved with the
         // first edit.
@@ -269,6 +368,8 @@ impl SessionStore {
             workflow,
             missing_assets: journal.missing_assets(&dir),
             journal,
+            unfinished_removal,
+            last_asset,
         })
     }
 
@@ -292,32 +393,34 @@ impl SessionStore {
     /// Replaces the authored steps. Recorded events are not affected. An exported
     /// session goes back to review.
     pub fn save_workflow(&self, id: SessionId, workflow: &Workflow) -> Result<()> {
-        self.delete_events(id, workflow, &[])
+        self.remove(id, workflow, Removal::default())
     }
 
-    /// Replaces the authored steps, as `save_workflow` does, and permanently removes the events
-    /// of steps that were deleted from them, with the images that no other event uses.
+    /// Replaces the authored steps, as `save_workflow` does, and permanently removes what was
+    /// deleted or redacted, with the images that no event uses any more.
     ///
-    /// The new workflow and the deletion take effect together, when the workflow is replaced.
-    /// The files are cleaned up after that. If this fails, repeat it with the same events; if
-    /// it is cut short, `open` or `finish_deletion` does the rest.
-    pub fn delete_events(
-        &self,
-        id: SessionId,
-        workflow: &Workflow,
-        events: &[EventId],
-    ) -> Result<()> {
+    /// The new workflow and the removal take effect together, when the workflow is replaced. By
+    /// then every redacted image is on disk. The originals are cleaned up after that. If this
+    /// fails, repeat it with the same removal; if it is cut short, `open` or `finish_removal`
+    /// does the rest.
+    pub fn remove(&self, id: SessionId, workflow: &Workflow, removal: Removal) -> Result<()> {
         let dir = self.dir(id);
         let (lock, mut record) = lock_record(&dir)?;
         // Refuses to replace a damaged or newer document.
-        let mut deleted_events = document::read_workflow(&dir)?.deleted_events;
-        deleted_events.extend(events);
-        deleted_events.sort();
-        deleted_events.dedup();
-        if !events.is_empty() {
+        let mut all = document::read_workflow(&dir)?.removal;
+        let is_removing = !removal.is_empty();
+        if is_removing {
             // Refuses to rewrite a damaged journal while nothing has changed yet.
-            Journal::read(&dir, record.interruption.is_some())?;
+            let mut journal = Journal::read(&dir, record.interruption.is_some())?;
+            journal.remove(&all);
+            write_redacted_images(&dir, journal.assets, &removal)?;
         }
+        if let Some(name) = &removal.name {
+            record.name.clone_from(name);
+        }
+        all.then(removal);
+        // It is in the session's own document.
+        all.name = None;
         if record.state == SessionState::Completed {
             record = record.after(SessionAction::Edit)?;
         }
@@ -326,20 +429,20 @@ impl SessionStore {
         record.write(&dir)?;
         let document = WorkflowDocument {
             workflow: workflow.clone(),
-            deleted_events,
+            removal: all,
         };
         document::write_workflow(&dir, &document)?;
-        if events.is_empty() {
+        if !is_removing {
             return Ok(());
         }
         clean_up(&dir, lock, &record, document)
     }
 
-    /// Removes what is left of deleted steps if removing it was cut short. Returns whether there
-    /// was anything.
-    pub fn finish_deletion(&self, id: SessionId) -> Result<bool> {
+    /// Removes what is left of deleted steps and of redacted originals if removing it was cut
+    /// short. Returns whether there was anything.
+    pub fn finish_removal(&self, id: SessionId) -> Result<bool> {
         let dir = self.dir(id);
-        if document::read_workflow(&dir)?.deleted_events.is_empty() {
+        if document::read_workflow(&dir)?.removal.is_empty() {
             return Ok(false);
         }
         let (lock, record) = lock_record(&dir)?;
@@ -425,8 +528,27 @@ fn lock_record(dir: &Path) -> Result<(File, SessionRecord)> {
     Ok((journal, record))
 }
 
-/// Removes the deleted events from the journal and the images only they use, then forgets about
-/// them. Everything that is needed to repeat this stays until the end, so it can be cut short
+/// Writes the covered copy of every image that is still to be redacted. `assets` are the ones
+/// listed so far. Nothing refers to the new files yet, and one that is left over from an attempt
+/// that was cut short is replaced.
+fn write_redacted_images(dir: &Path, mut assets: Vec<Asset>, removal: &Removal) -> Result<()> {
+    const DOING: &str = "save the redacted image";
+    for image in &removal.redacted_images {
+        // Not listed if an earlier attempt got further than this.
+        let Some(old) = assets.iter().find(|asset| asset.id == image.old) else {
+            continue;
+        };
+        let file = fs::read(dir.join(&old.path)).doing("read the image to redact")?;
+        let redacted = picture::redact(&file, &image.areas)
+            .ok_or_else(|| Error::Damaged(format!("{} is not a readable image", image.old)))?;
+        files::replace(&dir.join(ASSETS_DIR), &image.file_name(), &redacted).doing(DOING)?;
+        assets.push(image.asset());
+    }
+    Ok(())
+}
+
+/// Removes every image that is no longer used and rewrites the journal, then forgets about the
+/// removal. Everything that is needed to repeat this stays until the end, so it can be cut short
 /// anywhere.
 fn clean_up(
     dir: &Path,
@@ -434,26 +556,40 @@ fn clean_up(
     record: &SessionRecord,
     mut document: WorkflowDocument,
 ) -> Result<()> {
-    const DOING: &str = "delete the step's recorded events and images";
-    let events = std::mem::take(&mut document.deleted_events);
-    if events.is_empty() {
+    const DOING: &str = "remove private content from storage";
+    let removal = std::mem::take(&mut document.removal);
+    if removal.is_empty() {
         return Ok(());
     }
-    let journal = Journal::read(dir, record.interruption.is_some())?;
-    let assets = journal.assets_only_in(&events);
-    for asset in &assets {
-        files::remove(&dir.join(&asset.path)).doing(DOING)?;
-    }
-    if !assets.is_empty() {
-        match files::sync_dir(&dir.join(ASSETS_DIR)) {
-            // Then there are no images either.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            synced => synced.doing(DOING)?,
-        }
-    }
-    let _new_lock = journal::remove_records(dir, &events, &assets).doing(DOING)?;
+    let mut journal = Journal::read(dir, record.interruption.is_some())?;
+    journal.remove(&removal);
+    remove_unlisted_files(dir, &journal.assets).doing(DOING)?;
+    let _new_lock = journal::rewrite(dir, &removal, &journal.assets).doing(DOING)?;
     document::write_workflow(dir, &document)?;
     drop(old_lock);
+    Ok(())
+}
+
+/// Leaves only the listed images. Also removes what a crash left behind while an image was being
+/// saved, which could show the same as one that was just redacted.
+fn remove_unlisted_files(dir: &Path, listed: &[Asset]) -> io::Result<()> {
+    let assets = dir.join(ASSETS_DIR);
+    let files = match fs::read_dir(&assets) {
+        // Then there are no images either.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        files => files?,
+    };
+    let mut has_removed = false;
+    for file in files {
+        let path = file?.path();
+        if !listed.iter().any(|asset| dir.join(&asset.path) == path) {
+            files::remove(&path)?;
+            has_removed = true;
+        }
+    }
+    if has_removed {
+        files::sync_dir(&assets)?;
+    }
     Ok(())
 }
 

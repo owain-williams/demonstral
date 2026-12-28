@@ -299,7 +299,7 @@ mod tests {
 
     fn window() -> WindowContext {
         WindowContext {
-            app: "Fixture".into(),
+            app: Some("Fixture".into()),
             title: None,
         }
     }

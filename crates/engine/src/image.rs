@@ -25,6 +25,13 @@ impl Image {
             Self::Unavailable(_) => None,
         }
     }
+
+    pub(crate) fn screenshot_mut(&mut self) -> Option<&mut Screenshot> {
+        match self {
+            Self::Captured(screenshot) | Self::DidNotSettle(screenshot) => Some(screenshot),
+            Self::Unavailable(_) => None,
+        }
+    }
 }
 
 /// Why there is no image. Never says what was on screen.

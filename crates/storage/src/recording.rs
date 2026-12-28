@@ -15,6 +15,7 @@ use crate::{
     error::{Error, Result, While},
     files,
     journal::{Asset, JOURNAL_FILE, Journal, JournalWriter, Record},
+    picture,
 };
 
 /// The only way to add events to a session. Holds the session's lock, so there is at
@@ -77,6 +78,7 @@ impl Recording {
             at_ms,
             action,
             evidence,
+            redacted: Vec::new(),
         }));
         self.stop_on_failure(saved.doing("save an event"))?;
         Ok(id)
@@ -95,7 +97,13 @@ impl Recording {
                 file.sync_all()
             })
             .and_then(|()| files::sync_dir(&self.dir.join(ASSETS_DIR)))
-            .and_then(|()| self.journal.append(&Record::Asset(Asset { id, path })));
+            .and_then(|()| {
+                self.journal.append(&Record::Asset(Asset {
+                    id,
+                    path,
+                    redacted: false,
+                }))
+            });
         if saved.is_err() {
             // The journal does not mention it, so nothing would ever remove it.
             let _ = std::fs::remove_file(&file);
@@ -115,7 +123,8 @@ impl Recording {
         if let Some(id) = self.shots.get(&hash) {
             return Ok(*id);
         }
-        let encoded = encode(shot).map_err(std::io::Error::other);
+        let encoded =
+            picture::encode(shot.width, shot.height, &shot.pixels).map_err(std::io::Error::other);
         let png = self.stop_on_failure(encoded.doing("save an image"))?;
         let id = self.save_image(&png)?;
         self.shots.insert(hash, id);
@@ -194,21 +203,6 @@ impl Recording {
         }
         saved
     }
-}
-
-/// A PNG with nothing in it but the pixels and what is needed to show them.
-fn encode(shot: &Shot) -> std::result::Result<Vec<u8>, png::EncodingError> {
-    let mut file = Vec::new();
-    let mut encoder = png::Encoder::new(&mut file, shot.width, shot.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
-    // Pixels stay in memory until this is done.
-    encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder.write_header()?;
-    writer.write_image_data(&shot.pixels)?;
-    writer.finish()?;
-    Ok(file)
 }
 
 #[cfg(test)]

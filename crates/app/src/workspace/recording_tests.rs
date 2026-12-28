@@ -541,7 +541,7 @@ fn approve() -> Found {
             role: "AXButton".into(),
             label: Some(Label {
                 text: "Approve".into(),
-                source: LabelSource::Title,
+                source: Some(LabelSource::Title),
             }),
             bounds: Some(Bounds {
                 x: 20.,
@@ -627,7 +627,7 @@ fn a_click_becomes_one_saved_step(cx: &mut TestAppContext) {
     };
     let expected = Click {
         window: WindowContext {
-            app: "Notes".into(),
+            app: Some("Notes".into()),
             title,
         },
         target,

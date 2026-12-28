@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review, edit and permanently delete. **Recording has only been tested with a stand-in for macOS. Other interactions, redaction and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review, edit, redact and permanently delete. **Recording has only been tested with a stand-in for macOS. Other interactions and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -164,11 +164,23 @@ Opening a finished recording shows its steps on the left, the evidence of the se
 - **Approval gate:** a name and an instruction for a point where an agent has to stop and ask.
 - **Decision:** every step starts as "Needs review", and can be marked reviewed or excluded. Editing a reviewed step returns it to "Needs review".
 
-Edits are saved shortly after you stop typing, and when you leave the screen or quit. If saving fails, the screen says so and leaving asks first. Editing never changes the journal of recorded events; only deleting a step does.
+Edits are saved shortly after you stop typing, and when you leave the screen or quit. If saving fails, the screen says so and leaving asks first. Editing never changes the journal of recorded events; only deleting a step or redacting does.
 
-**Screenshots and labels can contain confidential information, including text you typed.** Demonstral does not detect it. It cannot remove part of an image or label yet; you can delete a step, or the whole demonstration.
+**Screenshots and labels can contain confidential information, including text you typed.** Demonstral cannot find all of it automatically, and does not try to. Check every image and text yourself, and redact what should not be there, or delete the step or the whole demonstration.
 
 In the step list, Up, Down, Home and End select a step. With the evidence focused, Up, Down, Page Up and Page Down scroll it.
+
+### Redacting
+
+**Images.** "Redact…" above an image lets you mark areas by dragging on it. Drag an area to move it, or a corner to resize it. With the keyboard, "Add area" adds one, the arrow keys move it, Shift with the arrow keys resizes it, and Delete removes it. Nothing is stored until you apply it: Cancel or Escape drops the areas, and the step cannot be marked reviewed or left while there are any.
+
+"Apply redaction…" asks first, because it is permanent. It makes a new image in which the areas are solid black, uses that in every step that had the old one, and deletes the old one. There is no blur. Other images can show the same information and have to be redacted one by one.
+
+**Text.** "Redact…" next to an app, window title or label removes that text, or replaces it with one of yours, which is then marked human-provided. This also asks first and is permanent. It applies wherever the text occurs in the demonstration: in every recorded event, in everything you wrote and in the name. Where something has to remain, "[removed]" takes its place. Upper and lower case have to match, and a text of up to three characters is replaced only as a word of its own, so "OK" does not change "BOOK". Text in images is not affected.
+
+Every step that either one affects returns to "Needs review", also if it was excluded. As with deleting, copies in backups and traces for disk forensics can remain.
+
+The new image is saved first. The change then takes effect when `workflow.json` is replaced, which lists what is left to do without the original text, until the old image is removed and the journal has been rewritten. If a crash comes before that point, the step still shows the original. If it comes after, the rest is done the next time the library or the session is opened, and if that fails, the session says that the original may still be there. If the recording ended with a record that was cut short, what was left of its content is dropped as well, because it could hold the same text.
 
 ### Deleting a step
 
@@ -186,7 +198,7 @@ Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sess
 |---|---|
 | `session.json` | Name, dates and state |
 | `workflow.json` | What you wrote and decided: the goal, and the text, approval gate and review decision of each step |
-| `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order. Rewritten only when a step is deleted |
+| `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order. Rewritten only when a step is deleted or something is redacted |
 | `assets/` | Captured images, named by asset ID |
 
 The apps you block are kept beside that folder, in `blocked-apps.json`, and apply to every demonstration. If that file cannot be read, no window can be chosen.

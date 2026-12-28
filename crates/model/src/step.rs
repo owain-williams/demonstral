@@ -135,6 +135,33 @@ impl Step {
         true
     }
 
+    /// Changes every text the user wrote about it for which `rewrite` returns another. Returns
+    /// whether there was one.
+    pub(crate) fn rewrite(&mut self, rewrite: &impl Fn(&str) -> Option<String>) -> bool {
+        self.edit(|authored| {
+            let gate = authored.approval_gate.as_mut();
+            let gate = gate
+                .into_iter()
+                .flat_map(|gate| [&mut gate.name, &mut gate.instruction]);
+            let optional = [
+                &mut authored.title,
+                &mut authored.rationale,
+                &mut authored.expected_outcome,
+                &mut authored.observed_outcome,
+            ];
+            let texts = optional.into_iter().flatten().chain(gate);
+            for text in texts.chain([&mut authored.instruction]) {
+                if let Some(new) = rewrite(text) {
+                    *text = new;
+                }
+            }
+        })
+    }
+
+    pub(crate) fn reopen(&mut self) {
+        self.decision = Decision::NeedsReview;
+    }
+
     pub(crate) fn decide(&mut self, decision: Decision) -> Result<bool, Vec<Missing>> {
         if decision == Decision::Reviewed {
             let missing = self.missing();
@@ -218,6 +245,50 @@ mod tests {
         assert_eq!(workflow.step(id).unwrap().decision(), Decision::Excluded);
         workflow.decide(id, Decision::NeedsReview).unwrap();
         assert_eq!(workflow.undecided().next().unwrap().id, id);
+    }
+
+    #[test]
+    fn redacting_reaches_every_text_and_reopens_every_affected_step() {
+        let (mut workflow, first) = workflow();
+        let by_event = workflow.add_step("Unrelated", vec![EventId(2)]);
+        let excluded = workflow.add_step("Type secret", vec![]);
+        let other = workflow.add_step("Unrelated", vec![EventId(3)]);
+        workflow.set_goal("Find secret");
+        workflow.edit_step(first, |step| {
+            let text = || Some(String::from("a secret b"));
+            *step = Authored {
+                title: text(),
+                instruction: "a secret b".into(),
+                rationale: text(),
+                expected_outcome: text(),
+                observed_outcome: text(),
+                approval_gate: Some(ApprovalGate {
+                    name: "secret".into(),
+                    instruction: "secret".into(),
+                }),
+            };
+        });
+        for id in [first, by_event, other] {
+            workflow.decide(id, Decision::Reviewed).unwrap();
+        }
+        workflow.decide(excluded, Decision::Excluded).unwrap();
+
+        workflow.redact(&[EventId(2)], |text| {
+            text.contains("secret").then(|| text.replace("secret", "X"))
+        });
+        assert!(!serde_json::to_string(&workflow).unwrap().contains("secret"));
+        assert_eq!(workflow.goal.as_deref(), Some("Find X"));
+        let gate = workflow
+            .step(first)
+            .unwrap()
+            .authored()
+            .approval_gate
+            .clone();
+        assert_eq!(gate.unwrap().name, "X");
+        // An excluded step as well: what was decided about it is no longer what it says.
+        let undecided: Vec<_> = workflow.undecided().map(|step| step.id).collect();
+        assert_eq!(undecided, [first, by_event, excluded]);
+        assert_eq!(workflow.step(other).unwrap().decision(), Decision::Reviewed);
     }
 
     #[test]

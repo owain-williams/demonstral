@@ -8,22 +8,25 @@ use std::{
 };
 
 use demonstral_engine::{Event, Interruption, SessionAction, SessionState};
-use demonstral_model::{EventId, Workflow};
+use demonstral_model::Workflow;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     SessionId,
     error::{Error, Result, While},
     files,
+    removal::Removal,
 };
 
 /// Version of the session folder: `session.json`, the journal and the asset layout.
 /// Version 2 added lifecycle records to the journal, and version 3 clicks and records of
-/// incomplete stretches, and version 4 screenshots of clicks.
-const SESSION_VERSION: u32 = 4;
+/// incomplete stretches, version 4 screenshots of clicks, and version 5 redacted texts and
+/// images.
+const SESSION_VERSION: u32 = 5;
 /// Version 2 added review decisions, outcomes, rationales and approval gates to steps, and
-/// version 3 the events that are being deleted.
-const WORKFLOW_VERSION: u32 = 3;
+/// version 3 the events that are being deleted, and version 4 the texts and images that are being
+/// redacted.
+const WORKFLOW_VERSION: u32 = 4;
 
 const SESSION_FILE: &str = "session.json";
 const WORKFLOW_FILE: &str = "workflow.json";
@@ -84,11 +87,10 @@ impl SessionRecord {
 pub struct WorkflowDocument {
     #[serde(flatten)]
     pub workflow: Workflow,
-    /// Events that belonged to deleted steps and may still be in the journal, as may their
-    /// images in the assets. They count as gone from the moment they are listed here. Empty
-    /// once they really are.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub deleted_events: Vec<EventId>,
+    /// What may still be in the journal and the assets. It counts as gone from the moment it is
+    /// listed here. Empty once it really is.
+    #[serde(flatten)]
+    pub removal: Removal,
 }
 
 pub fn read_workflow(dir: &Path) -> Result<WorkflowDocument> {
@@ -109,7 +111,7 @@ impl From<Workflow> for WorkflowDocument {
     fn from(workflow: Workflow) -> Self {
         Self {
             workflow,
-            deleted_events: Vec::new(),
+            removal: Removal::default(),
         }
     }
 }

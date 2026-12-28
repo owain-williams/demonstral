@@ -3,11 +3,13 @@
 use std::{io, ops::Range, sync::Arc};
 
 use demonstral_engine::{
-    Action, Event, Image, LabelSource, NoImage, Screenshot, SecureFieldCheck, Target, role_name,
+    Action, CapturedText, Event, Image, LabelSource, NoImage, Screenshot, SecureFieldCheck, Target,
+    role_name,
 };
+use demonstral_policy::{MaskedArea, mask};
 use demonstral_storage::Error;
 use gpui::RenderImage;
-use image::{Frame, ImageFormat};
+use image::{Frame, ImageFormat, RgbaImage};
 
 use crate::ui;
 
@@ -18,6 +20,8 @@ pub struct Fact {
     pub value: String,
     /// A time or coordinates, which the brand sets in its monospaced font.
     pub is_trace_data: bool,
+    /// Set if it is a captured text, which the user can remove.
+    pub captured: Option<CapturedText>,
 }
 
 impl Fact {
@@ -26,6 +30,29 @@ impl Fact {
             name,
             value: value.into(),
             is_trace_data: false,
+            captured: None,
+        }
+    }
+
+    /// A captured text, or what the user made of it. `describe` adds to the original only.
+    fn captured(
+        name: &'static str,
+        event: &Event,
+        which: CapturedText,
+        missing: &str,
+        describe: impl FnOnce(&str) -> String,
+    ) -> Self {
+        let is_redacted = event.redacted.contains(&which);
+        let text = event.text(which);
+        let value = match text {
+            Some(text) if is_redacted => format!("{text} (human-provided)"),
+            Some(text) => describe(text),
+            None if is_redacted => "Removed by you".into(),
+            None => missing.into(),
+        };
+        Self {
+            captured: text.filter(|text| !text.trim().is_empty()).map(|_| which),
+            ..Self::text(name, value)
         }
     }
 
@@ -34,6 +61,7 @@ impl Fact {
             name,
             value,
             is_trace_data: true,
+            captured: None,
         }
     }
 }
@@ -42,22 +70,23 @@ impl Fact {
 pub fn facts(event: &Event) -> Vec<Fact> {
     let time = Fact::trace_data("Recorded at", ui::format_moment(event.at_ms));
     let click = match &event.action {
-        Action::Checkpoint { label } => {
-            let label = label.as_deref().unwrap_or("No label");
+        Action::Checkpoint { .. } => {
+            let label = CapturedText::Label;
             return vec![
                 Fact::text("Action", "Checkpoint"),
                 time,
-                Fact::text("Label", label),
+                Fact::captured("Label", event, label, "No label", str::to_owned),
             ];
         }
         Action::Click(click) => click,
     };
-    let title = click.window.title.as_deref().unwrap_or("Untitled window");
+    let app = CapturedText::App;
+    let title = CapturedText::WindowTitle;
     let mut facts = vec![
         Fact::text("Action", "Click"),
         time,
-        Fact::text("App", &*click.window.app),
-        Fact::text("Window", title),
+        Fact::captured("App", event, app, "Not available", str::to_owned),
+        Fact::captured("Window", event, title, "Untitled window", str::to_owned),
     ];
     match &click.target {
         Target::Accessibility {
@@ -66,16 +95,19 @@ pub fn facts(event: &Event) -> Vec<Fact> {
             bounds,
         } => {
             facts.push(Fact::text("Target", role_name(role)));
-            facts.push(match label {
-                Some(label) => {
-                    let source = match label.source {
-                        LabelSource::Title => "title",
-                        LabelSource::Description => "description",
-                    };
-                    Fact::text("Label", format!("“{}” (from its {source})", label.text))
-                }
-                None => Fact::text("Label", "Not available"),
-            });
+            let source = match label.as_ref().and_then(|label| label.source) {
+                Some(LabelSource::Title) => " (from its title)",
+                Some(LabelSource::Description) => " (from its description)",
+                None => "",
+            };
+            let which = CapturedText::Label;
+            facts.push(Fact::captured(
+                "Label",
+                event,
+                which,
+                "Not available",
+                |text| format!("“{text}”{source}"),
+            ));
             facts.push(match bounds {
                 Some(bounds) => Fact::trace_data(
                     "Position",
@@ -215,6 +247,21 @@ pub fn decode(
     Ok(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
 }
 
+/// The same image with these areas in solid black. The error completes "The image cannot be
+/// shown: …".
+pub fn covered(
+    image: &RenderImage,
+    areas: &[MaskedArea],
+) -> Result<Arc<RenderImage>, &'static str> {
+    const PROBLEM: &str = "the redacted copy could not be made";
+    let size = image.size(0);
+    let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+    let mut pixels = image.as_bytes(0).ok_or(PROBLEM)?.to_vec();
+    mask(&mut pixels, width, areas);
+    let pixels = RgbaImage::from_raw(width, height, pixels).ok_or(PROBLEM)?;
+    Ok(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
+}
+
 #[cfg(test)]
 mod tests {
     use demonstral_engine::{
@@ -231,7 +278,7 @@ mod tests {
             at_ms: 4210,
             action: Action::Click(Box::new(Click {
                 window: WindowContext {
-                    app: "Fixture".into(),
+                    app: Some("Fixture".into()),
                     title: Some("Fixture Controls".into()),
                 },
                 target,
@@ -239,6 +286,7 @@ mod tests {
                 after: none,
             })),
             evidence: Vec::new(),
+            redacted: Vec::new(),
         }
     }
 
@@ -264,7 +312,7 @@ mod tests {
             role: "AXButton".into(),
             label: Some(Label {
                 text: "Approve".into(),
-                source: LabelSource::Title,
+                source: Some(LabelSource::Title),
             }),
             bounds: None,
         }));
@@ -280,6 +328,28 @@ mod tests {
         ];
         let facts: Vec<_> = facts.iter().map(|fact| (fact.name, &*fact.value)).collect();
         assert_eq!(facts, expected);
+    }
+
+    #[test]
+    fn what_the_user_removed_or_replaced_is_told_apart_from_what_was_captured() {
+        let mut event = event(Target::Accessibility {
+            role: "AXButton".into(),
+            label: Some(Label {
+                text: "Approve".into(),
+                source: Some(LabelSource::Title),
+            }),
+            bounds: None,
+        });
+        event.redact_text(CapturedText::Label, Some("Submit".into()));
+        event.redact_text(CapturedText::App, None);
+        let facts = facts(&event);
+        let fact = |name| facts.iter().find(|fact| fact.name == name).unwrap();
+        assert_eq!(fact("Label").value, "Submit (human-provided)");
+        assert_eq!(fact("Label").captured, Some(CapturedText::Label));
+        assert_eq!(fact("App").value, "Removed by you");
+        assert_eq!(fact("App").captured, None);
+        assert_eq!(fact("Window").captured, Some(CapturedText::WindowTitle));
+        assert_eq!(fact("Target").captured, None);
     }
 
     #[test]
