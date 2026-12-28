@@ -2,7 +2,8 @@
 
 use std::{any::Any, sync::Arc};
 
-use demonstral_platform::{AppWindow, Frame, Outline, Permission};
+use demonstral_platform::{AppWindow, Frame, Guard, Outline, Permission};
+use demonstral_policy::Surroundings;
 use demonstral_storage::{BlockedAppsStore, SessionStore};
 
 #[derive(Clone)]
@@ -12,8 +13,11 @@ pub struct Services {
     pub system: Arc<dyn System>,
 }
 
-/// What setting up a recording needs from macOS. There is deliberately nothing here that
-/// observes input or reads a window's pixels.
+/// Checks once whether a selected window is safely in use. Can take a moment.
+pub type Check = Box<dyn FnMut() -> Surroundings + Send>;
+
+/// What setting up and guarding a recording needs from macOS. There is deliberately nothing
+/// here that observes input or reads a window's pixels.
 pub trait System: Send + Sync {
     fn is_granted(&self, permission: Permission) -> bool;
     /// May show a macOS prompt.
@@ -22,6 +26,8 @@ pub trait System: Send + Sync {
     fn windows(&self) -> Vec<AppWindow>;
     /// Outlines an area of the screen until the result is dropped. Main thread only.
     fn outline(&self, frame: Frame, color: [f64; 3]) -> Option<Box<dyn Any>>;
+    /// Prepares to guard a recording of this window.
+    fn guard(&self, window: &AppWindow) -> Check;
 }
 
 pub struct Mac;
@@ -42,6 +48,11 @@ impl System for Mac {
     fn outline(&self, frame: Frame, color: [f64; 3]) -> Option<Box<dyn Any>> {
         Some(Box::new(Outline::new(frame, color)?))
     }
+
+    fn guard(&self, window: &AppWindow) -> Check {
+        let mut guard = Guard::new(window.id, window.pid);
+        Box::new(move || guard.surroundings())
+    }
 }
 
 #[cfg(test)]
@@ -57,14 +68,27 @@ pub mod fake {
 
     /// Reports whatever a test puts in it, and remembers what it was asked to do.
     #[derive(Default)]
-    pub struct FakeMac(Mutex<State>);
+    pub struct FakeMac(Arc<Mutex<State>>);
 
-    #[derive(Default)]
     pub struct State {
         pub granted: Vec<Permission>,
         pub requested: Vec<Permission>,
         pub windows: Vec<AppWindow>,
         pub outlines: Arc<Mutex<Vec<Frame>>>,
+        /// What the guard finds.
+        pub surroundings: Surroundings,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            Self {
+                granted: Vec::new(),
+                requested: Vec::new(),
+                windows: Vec::new(),
+                outlines: Arc::default(),
+                surroundings: Surroundings::SAFE,
+            }
+        }
     }
 
     impl FakeMac {
@@ -103,6 +127,11 @@ pub mod fake {
             let outlines = self.state().outlines.clone();
             outlines.lock().unwrap().push(frame);
             Some(Box::new(Shown(outlines, frame)))
+        }
+
+        fn guard(&self, _: &AppWindow) -> Check {
+            let state = self.0.clone();
+            Box::new(move || state.lock().unwrap().surroundings)
         }
     }
 

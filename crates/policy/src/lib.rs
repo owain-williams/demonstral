@@ -5,8 +5,10 @@
 #![forbid(unsafe_code)]
 
 mod exclusion;
+mod surroundings;
 
 pub use exclusion::{App, BUILT_IN, BlockedApp, BlockedApps, BuiltIn, Exclusion};
+pub use surroundings::{Focus, Surroundings, SuspendReason};
 
 /// Who a window belongs to, relative to the source scope the user selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

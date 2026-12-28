@@ -11,7 +11,7 @@ use objc2_core_graphics::{
 };
 
 /// Smaller windows are invisible helpers, not something a user could mean to pick.
-const SMALLEST: f64 = 40.0;
+pub const SMALLEST: f64 = 40.0;
 
 /// A window as the window server lists it.
 #[derive(Clone, Debug)]
@@ -30,6 +30,12 @@ pub struct Window {
 /// Windows now on screen, front to back.
 pub fn on_screen_windows() -> Vec<Window> {
     list(CGWindowListOption::OptionOnScreenOnly)
+}
+
+/// Whether a window still exists, even if it is not on screen.
+pub fn exists(id: u32, pid: i32) -> bool {
+    let windows = list(CGWindowListOption::OptionAll);
+    windows.iter().any(|w| (w.id, w.pid) == (id, pid))
 }
 
 fn list(which: CGWindowListOption) -> Vec<Window> {

@@ -13,7 +13,7 @@ Which macOS APIs Demonstral will use for capture, what was tried on a real Mac, 
 
 ## How to run the probe
 
-The probe is a Cargo example in `crates/platform/examples/probe`. Its bindings are dev-dependencies, so neither reaches `Demonstral.app`.
+The probe is a Cargo example in `crates/platform/examples/probe`. It shares window and accessibility lookups with the app; the event tap and screenshot code are only in the probe, so they do not reach `Demonstral.app`.
 
 ```sh
 ./scripts/fixture
@@ -47,7 +47,7 @@ Bindings are the `objc2` family at 0.3.2 (`objc2` itself at 0.6), which GPUI alr
 
 `AXValue` and `AXSelectedText` hold what a field contains and must never be read. Static text usually keeps its wording in `AXValue`, so it will have no label.
 
-There is no public call from a window ID to its accessibility element. The probe matches windows by exact frame and requires exactly one match. The private `_AXUIElementGetWindow` is not used.
+There is no public call from a window ID to its accessibility element. Demonstral and the probe match windows by exact frame and require exactly one match. The private `_AXUIElementGetWindow` is not used.
 
 Setup asks for a permission with `CGRequestScreenCaptureAccess`, `AXIsProcessTrustedWithOptions` or `CGRequestListenEventAccess`, only when the user presses Open Settings, and then opens an `x-apple.systempreferences:` page. Apple does not document those page addresses. Neither step has been run on a real Mac yet (RS-02).
 
@@ -77,6 +77,18 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 | 16 | Without Accessibility, new windows are reported as "ownership undetermined" and not captured | Real Mac † |
 | 17 | Revoking each permission while running is noticed, and does not disturb system input. The Screen Recording check may keep returning its old answer until restart, which is why the probe also stops on error -3801 at its next screenshot, on `APIDisabled` and on a disabled tap | Not yet verified |
 | 18 | Scale and position are right on Retina displays and on displays with negative origins | Not yet verified |
+
+## The guard during a recording
+
+`Guard` in `crates/platform/src/guard.rs` applies the choices above to a running recording. It checks permissions, whether the window exists, the active window, focus and secure input, with a pause of 100 ms between checks. `crates/policy/src/surroundings.rs` decides which results suspend. **No run with Accessibility granted has been made, so none of this is verified on a real Mac**; see AS-01 to AS-13 in the checklist.
+
+- **It polls.** A change is noticed at the next check, so later capture code must not rely on the last result alone: check again before accepting an interaction or image.
+- **A slow app:** Demonstral waits at most 0.25 seconds for each accessibility reply. If no check finishes for a second, recording suspends and needs an explicit Resume.
+- **Menus, sheets and popups:** all count as unknown ownership. The guard looks for an open menu of the app, or a window of the app at least 40 points wide and high in front of the selected one. A browser's suggestion list or find bar may therefore suspend too. Tying them to their window comes later.
+- **Secure fields without accessibility data:** an app that does not report which control has focus is not treated as unsafe. Only system secure input can then reveal a password field.
+- **Screen Recording:** only the permission check is used, which may lag behind (17). Error -3801 can be used once screenshots exist.
+- **A closed window** that macOS keeps in its window list is recognised by its accessibility element having become invalid.
+- **Panels of other apps** that take the keyboard without becoming the active app, such as Spotlight, are not noticed unless they turn on secure input.
 
 ## Sandboxing
 

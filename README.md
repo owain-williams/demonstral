@@ -70,11 +70,11 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 | Crate | Responsibility |
 |---|---|
 | `crates/model` | Editable workflow (goal and steps so far) and stable IDs |
-| `crates/policy` | Which apps and windows may be recorded |
+| `crates/policy` | Which apps and windows may be recorded, and when a recording must be suspended |
 | `crates/engine` | Session state machine, what a recording accepts at any moment, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
 | `crates/exporter` | Deterministic, portable workflow bundles |
-| `crates/platform` | macOS adapter: permissions, the window list and the outline. The only place for capture code, of which there is none yet |
+| `crates/platform` | macOS adapter: permissions, the window list, the outline and the guard that watches the chosen window. The only place for capture code, of which there is none yet |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
 
@@ -94,7 +94,25 @@ Start recording opens a small panel that stays above other apps. It shows the st
 
 Pause and stop take effect in memory at once, and are then saved in the background. Anything observed before a pause or stop but delivered after it is dropped, even if recording has resumed by then. All that is kept of a pause is when it started and ended, and a generic reason.
 
-Closing the panel, closing the main window or quitting stops the recording and saves it for review. If saving fails, the recording ends as interrupted, the panel says why, and what was already saved can still be opened. Demonstral does not notice yet when the chosen window closes or a permission is turned off during a recording.
+Closing the panel, closing the main window or quitting stops the recording and saves it for review. If saving fails, the recording ends as interrupted, the panel says why, and what was already saved can still be opened.
+
+### Automatic suspension
+
+About ten times a second during a recording, Demonstral checks whether the chosen window is safely in use. If not, it suspends the recording at once and the panel says why:
+
+| Reason | How recording goes on |
+|---|---|
+| Another window is active, including Demonstral's own main window | By itself, on returning to the chosen window |
+| It is unclear whose window is active. For now this includes every menu, sheet and dialog | By itself, once only the chosen window is in use |
+| A macOS permission was turned off | Press Resume, once it is on again |
+| The chosen window closed | It cannot; press Stop |
+| A secure field has focus | Press Resume, once it does not |
+| An app turned on secure keyboard entry | Press Resume, once it is off |
+| The checks failed, or none finished for a second | Press Resume, once they work |
+
+Resume is refused, with the reason, while the cause remains. A manual pause never ends by itself, and pressing Pause while suspended prevents an automatic resume. A recording starts out suspended, until the chosen window is active. All that is kept of a suspension is when it started and ended, and the kind of reason.
+
+The checks read permission status, the window list, which app is active, which of its windows and controls has focus, and whether that control is a secure field. They never read what a field contains or observe input. **They have only been tested with a stand-in for macOS**; [`docs/capture-trial.md`](docs/capture-trial.md#the-guard-during-a-recording) lists their limits.
 
 ## Where sessions are kept
 

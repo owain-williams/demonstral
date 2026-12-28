@@ -2,14 +2,17 @@
 //!
 //! No capture is implemented yet, so a recording keeps only its timing. The adapter says
 //! so explicitly, so that the app never implies otherwise. What is here serves the setup
-//! screen: it reads permission
-//! status and the window list, and draws an outline. None of it observes input or reads
-//! a window's pixels.
+//! screen, which reads permission status and the window list and draws an outline, and the
+//! guard, which reports whether the selected window is safely in use. None of it observes
+//! input or reads a window's pixels.
 
+pub mod accessibility;
+mod guard;
 mod outline;
 mod permissions;
 mod windows;
 
+pub use guard::{Guard, secure_input};
 pub use outline::Outline;
 pub use permissions::{Permission, is_granted, request};
 pub use windows::{AppWindow, Frame, Window, app_windows, on_screen_windows};
@@ -56,6 +59,14 @@ mod tests {
             is_granted(permission);
         }
         app_windows();
+        assert_eq!(own_event_taps(), 0);
+    }
+
+    #[test]
+    fn the_guard_starts_no_input_observer_and_notices_a_missing_window() {
+        // This process has no windows at all.
+        let mut guard = Guard::new(1, std::process::id() as i32);
+        assert!(!guard.surroundings().window_exists);
         assert_eq!(own_event_taps(), 0);
     }
 
