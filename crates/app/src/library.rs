@@ -1,11 +1,15 @@
 //! The library: the first screen, listing saved demonstrations.
 
 use demonstral_platform::{CaptureSupport, capture_support};
-use gpui::{Context, FontWeight, Role, Window, WindowAppearance, div, img, prelude::*, px, text};
+use demonstral_storage::{Result, SessionEntry, SessionId, SessionStore};
+use gpui::{
+    AnyElement, Context, EventEmitter, FontWeight, PromptButton, PromptLevel, Role, SharedString,
+    Task, Window, div, prelude::*, px, text,
+};
 
 use crate::{
-    assets,
     theme::{self, TOKENS},
+    ui,
 };
 
 const WORKFLOW: [(&str, &str); 3] = [
@@ -23,47 +27,191 @@ const WORKFLOW: [(&str, &str); 3] = [
     ),
 ];
 
-pub struct Library {
-    appearance: WindowAppearance,
-}
-
-impl Library {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // GPUI reports appearance changes but does not redraw for them.
-        cx.observe_window_appearance(window, |library, window, cx| {
-            library.appearance = window.appearance();
-            cx.notify();
-        })
-        .detach();
-        Self {
-            appearance: window.appearance(),
+/// Tells the user whether this build can record.
+pub fn recording_availability() -> &'static str {
+    match capture_support() {
+        CaptureSupport::NotImplemented => {
+            "Recording is not available in this build. It is still being developed."
         }
     }
 }
 
-impl Render for Library {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let appearance = self.appearance;
-        let colors = theme::palette(appearance);
-        let fonts = &TOKENS.font;
-        let sizes = &TOKENS.type_size;
+pub enum LibraryEvent {
+    New,
+    Open(SessionId),
+}
 
-        let header = div()
-            .flex_none()
-            .px(px(32.))
+pub struct Library {
+    store: SessionStore,
+    /// `None` until the first load finishes.
+    sessions: Option<Result<Vec<SessionEntry>>>,
+    delete_problem: Option<SharedString>,
+    /// Replacing this cancels an earlier load.
+    _load: Task<()>,
+}
+
+impl EventEmitter<LibraryEvent> for Library {}
+
+impl Library {
+    pub fn new(store: SessionStore, cx: &mut Context<Self>) -> Self {
+        let mut library = Self {
+            store,
+            sessions: None,
+            delete_problem: None,
+            _load: Task::ready(()),
+        };
+        library.reload(cx);
+        library
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let load = cx.background_spawn(async move { store.list() });
+        self._load = cx.spawn(async move |this, cx| {
+            let sessions = load.await;
+            this.update(cx, |this, cx| {
+                this.sessions = Some(sessions);
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    fn confirm_delete(
+        &mut self,
+        id: SessionId,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const DELETE: usize = 1;
+        // macOS presses the first button for Return, so that is the harmless one.
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Delete {title}?"),
+            Some(
+                "This removes its steps, events and screenshots from Demonstral, and cannot be \
+                 undone. Copies in backups are not affected.",
+            ),
+            &[PromptButton::cancel("Cancel"), PromptButton::new("Delete")],
+            cx,
+        );
+        let store = self.store.clone();
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(DELETE) {
+                return;
+            }
+            let deleted = cx.background_spawn(async move { store.delete(id) }).await;
+            this.update(cx, |this, cx| {
+                this.delete_problem = deleted.err().map(|error| error.to_string().into());
+                this.reload(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn row(&self, index: usize, entry: &SessionEntry, cx: &Context<Self>) -> AnyElement {
+        let colors = theme::colors(cx);
+        let id = entry.id;
+        let (name, state, problem): (SharedString, _, _) = match &entry.summary {
+            Ok(summary) => (
+                summary.name.clone().into(),
+                ui::state_label(summary.state),
+                None,
+            ),
+            Err(error) => (
+                "Unreadable demonstration".into(),
+                "Can't be opened",
+                Some(error.to_string()),
+            ),
+        };
+        // What the delete prompt calls it.
+        let title = match &entry.summary {
+            Ok(_) => format!("“{name}”"),
+            Err(_) => "this unreadable demonstration".into(),
+        };
+        let can_open = problem.is_none();
+        let details = format!(
+            "{} · {}",
+            ui::format_time(entry.modified),
+            ui::format_size(entry.size)
+        );
+
+        div()
+            .id(("session", index))
+            .role(Role::ListItem)
+            .aria_label(name.clone())
+            .flex()
+            .items_center()
+            .gap(px(16.))
             .py(px(16.))
-            .border_b_1()
+            .border_t_1()
             .border_color(colors.border)
             .child(
-                // The lockup artboard is 568 x 128; its minimum width is 140 px.
-                img(assets::lockup(appearance))
-                    .id("logo")
-                    .role(Role::Image)
-                    .aria_label("Demonstral")
-                    .w(px(177.5))
-                    .h(px(40.)),
-            );
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(TOKENS.type_size.body_large))
+                            .font_weight(FontWeight::BOLD)
+                            .child(text!(id = "name", name.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x(px(12.))
+                            .child(text!(id = "state", state))
+                            .child(
+                                div()
+                                    .font_family(TOKENS.font.mono.family.clone())
+                                    .text_color(colors.muted)
+                                    .child(text!(id = "details", details)),
+                            ),
+                    )
+                    .children(problem.map(|problem| {
+                        div()
+                            .text_color(colors.muted)
+                            .child(text!(id = "problem", problem))
+                    })),
+            )
+            .when(can_open, |row| {
+                row.child(
+                    ui::secondary_button(
+                        "open",
+                        "Open",
+                        cx,
+                        cx.listener(move |_, _, _, cx| cx.emit(LibraryEvent::Open(id))),
+                    )
+                    .aria_label(format!("Open {name}"))
+                    .debug_selector(move || format!("open-{index}")),
+                )
+            })
+            .child(
+                ui::secondary_button(
+                    "delete",
+                    "Delete…",
+                    cx,
+                    cx.listener({
+                        let title = title.clone();
+                        move |this, _, window, cx| this.confirm_delete(id, &title, window, cx)
+                    }),
+                )
+                .aria_label(format!("Delete {title}"))
+                .debug_selector(move || format!("delete-{index}")),
+            )
+            .into_any_element()
+    }
 
+    fn empty_state(&self, cx: &Context<Self>) -> AnyElement {
+        let colors = theme::colors(cx);
         let steps = WORKFLOW
             .iter()
             .enumerate()
@@ -78,7 +226,7 @@ impl Render for Library {
                         div()
                             .flex_none()
                             .w(px(24.))
-                            .font_family(fonts.mono.family.clone())
+                            .font_family(TOKENS.font.mono.family.clone())
                             .text_color(colors.muted)
                             .child(text!(id = ("number", index), (index + 1).to_string())),
                     )
@@ -97,33 +245,16 @@ impl Render for Library {
                             .child(text!(id = ("description", index), *description)),
                     )
             });
-
-        let availability = match capture_support() {
-            CaptureSupport::NotImplemented => {
-                "Recording is not available in this build. It is still being developed."
-            }
-        };
-
-        let empty_state = div()
+        div()
             .flex()
             .flex_col()
             .max_w(px(640.))
-            .child(
-                div()
-                    .id("empty-heading")
-                    .role(Role::Heading)
-                    .aria_level(2)
-                    .aria_label("No demonstrations yet")
-                    .font_family(fonts.display.family.clone())
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(sizes.subhead))
-                    .child("No demonstrations yet"),
-            )
+            .child(ui::heading("empty-heading", 2, "No demonstrations yet"))
             .child(
                 div()
                     .mt(px(8.))
                     .mb(px(24.))
-                    .text_size(px(sizes.body_large))
+                    .text_size(px(TOKENS.type_size.body_large))
                     .text_color(colors.muted)
                     .child(text!(
                         "Show a task once and keep it as steps you can review and hand to an \
@@ -136,88 +267,62 @@ impl Render for Library {
                     .pt(px(16.))
                     .border_t_1()
                     .border_color(colors.border)
-                    .child(text!(availability)),
-            );
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(colors.background)
-            .text_color(colors.foreground)
-            .font_family(fonts.body.family.clone())
-            .text_size(px(sizes.body))
-            .child(header)
-            .child(
-                div()
-                    .id("content")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(32.))
-                    .py(px(32.))
-                    .child(
-                        div()
-                            .id("title")
-                            .role(Role::Heading)
-                            .aria_level(1)
-                            .aria_label("Library")
-                            .mb(px(32.))
-                            .font_family(fonts.display.family.clone())
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(sizes.heading))
-                            .child("Library"),
-                    )
-                    .child(empty_state),
+                    .child(text!(recording_availability())),
             )
+            .into_any_element()
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use std::sync::Arc;
-
-    use gpui::{HeadlessAppContext, Rgba, size};
-    use gpui_platform_apple::AppleTextSystem;
-
-    use super::*;
-    use crate::assets::{BrandAssets, fonts};
-
-    /// Renders the library off screen in both appearances. Needs a Metal device but
-    /// no macOS permission. Set `DEMONSTRAL_RENDER_DIR` to keep the images.
-    #[test]
-    #[ignore = "needs a Metal GPU, which CI runners may not provide"]
-    fn renders_in_light_and_dark() {
-        let mut cx = HeadlessAppContext::with_platform(
-            Arc::new(AppleTextSystem::new()),
-            Arc::new(BrandAssets),
-            gpui_platform::current_headless_renderer,
-        );
-        cx.update(|cx| cx.text_system().add_fonts(fonts()).unwrap());
-
-        for (name, appearance) in [
-            ("light", WindowAppearance::Light),
-            ("dark", WindowAppearance::Dark),
-        ] {
-            let window = cx
-                .open_window(size(px(960.), px(640.)), |_, cx| {
-                    cx.new(|_| Library { appearance })
-                })
-                .unwrap();
-            // The logo is decoded in the background, then drawn on the next frame.
-            cx.run_until_parked();
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                .unwrap();
-            let image = cx.capture_screenshot(window.into()).unwrap();
-            if let Some(dir) = std::env::var_os("DEMONSTRAL_RENDER_DIR") {
-                let path = std::path::Path::new(&dir).join(format!("library-{name}.png"));
-                image.save(path).unwrap();
+impl Render for Library {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match &self.sessions {
+            None => div().into_any_element(),
+            Some(Err(error)) => {
+                ui::notice("problem", "Can't show the library", error.to_string(), cx)
+                    .into_any_element()
             }
-            let corner = image.get_pixel(image.width() - 1, image.height() - 1).0;
-            let expected: Rgba = theme::palette(appearance).background;
-            for (actual, expected) in corner.into_iter().zip([expected.r, expected.g, expected.b]) {
-                assert!((f32::from(actual) / 255. - expected).abs() < 0.01);
-            }
-        }
+            Some(Ok(sessions)) if sessions.is_empty() => self.empty_state(cx),
+            Some(Ok(sessions)) => div()
+                .id("sessions")
+                .role(Role::List)
+                .aria_label("Demonstrations")
+                .children(
+                    sessions
+                        .iter()
+                        .enumerate()
+                        .map(|(index, entry)| self.row(index, entry, cx)),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(32.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(ui::heading("title", 1, "Library"))
+                    .child(
+                        ui::primary_button(
+                            "new",
+                            "New demonstration",
+                            cx,
+                            cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::New)),
+                        )
+                        .aria_keyshortcuts("Command+N")
+                        .debug_selector(|| "new".into()),
+                    ),
+            )
+            .children(
+                self.delete_problem
+                    .clone()
+                    .map(|problem| ui::notice("delete-problem", "Not deleted", problem, cx)),
+            )
+            .child(content)
     }
 }

@@ -1,0 +1,412 @@
+use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, thread, time::Duration};
+
+use demonstral_engine::{Action, PauseReason, SuspendReason};
+use demonstral_model::{AssetId, EventId};
+
+use super::*;
+
+pub fn ready_session(store: &SessionStore) -> SessionId {
+    let id = store.create("Synthetic", "").unwrap();
+    store.transition(id, SessionAction::MakeReady).unwrap();
+    id
+}
+
+fn checkpoint(label: &str) -> Action {
+    Action::Checkpoint {
+        label: Some(label.into()),
+    }
+}
+
+/// Every file in a directory, with its content.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(snapshot(&path));
+        } else {
+            files.insert(path.clone(), fs::read(&path).unwrap());
+        }
+    }
+    files
+}
+
+fn names(store: &SessionStore) -> Vec<String> {
+    let entries = store.list().unwrap();
+    entries
+        .into_iter()
+        .map(|entry| entry.summary.unwrap().name)
+        .collect()
+}
+
+#[test]
+fn sessions_live_in_application_support() {
+    assert_eq!(
+        sessions_dir(Path::new("/Users/example")),
+        Path::new("/Users/example/Library/Application Support/Demonstral/Sessions")
+    );
+}
+
+#[test]
+fn a_session_needs_a_name_but_no_goal() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path().join("Sessions"));
+    assert!(store.list().unwrap().is_empty());
+    assert!(matches!(
+        store.create("  ", "goal"),
+        Err(Error::NameRequired)
+    ));
+    assert!(!root.path().join("Sessions").exists());
+
+    let without = store.create(" Book a slot ", " ").unwrap();
+    let with = store.create("Other", "Find a free slot").unwrap();
+
+    // A new store stands in for a restarted app.
+    let store = SessionStore::new(root.path().join("Sessions"));
+    let session = store.open(without).unwrap();
+    assert_eq!(session.summary.name, "Book a slot");
+    assert_eq!(session.summary.state, SessionState::Draft);
+    assert_eq!(session.workflow.goal, None);
+    assert!(session.workflow.steps().is_empty());
+    assert_eq!(
+        store.open(with).unwrap().workflow.goal.as_deref(),
+        Some("Find a free slot")
+    );
+}
+
+#[test]
+fn everything_is_owner_only() {
+    let root = tempfile::tempdir().unwrap();
+    let app_dir = root.path().join("Demonstral");
+    let store = SessionStore::new(app_dir.join("Sessions"));
+    let id = ready_session(&store);
+    let mut recording = store.start_recording(id).unwrap();
+    recording.save_image(b"png").unwrap();
+    recording.finish().unwrap();
+
+    let mut pending = vec![app_dir];
+    let mut checked = 0;
+    while let Some(path) = pending.pop() {
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o077, 0, "{path:?}");
+        checked += 1;
+        if metadata.is_dir() {
+            pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        }
+    }
+    assert_eq!(checked, 8);
+}
+
+#[test]
+fn the_most_recently_modified_session_comes_first() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let first = store.create("First", "").unwrap();
+    thread::sleep(Duration::from_millis(5));
+    store.create("Second", "").unwrap();
+    fs::write(root.path().join(".DS_Store"), "").unwrap();
+    assert_eq!(names(&store), ["Second", "First"]);
+
+    thread::sleep(Duration::from_millis(5));
+    store.save_workflow(first, &Workflow::default()).unwrap();
+    assert_eq!(names(&store), ["First", "Second"]);
+
+    let entry = &store.list().unwrap()[0];
+    let on_disk: usize = snapshot(&store.dir(first)).values().map(Vec::len).sum();
+    assert_eq!(entry.size, on_disk as u64);
+}
+
+#[test]
+fn deleting_removes_the_folder_and_nothing_else() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let gone = store.create("Gone", "").unwrap();
+    let kept = store.create("Kept", "").unwrap();
+    let before = snapshot(&store.dir(kept));
+
+    store.delete(gone).unwrap();
+    assert!(!store.dir(gone).exists());
+    assert_eq!(snapshot(&store.dir(kept)), before);
+    assert_eq!(names(&store), ["Kept"]);
+}
+
+#[test]
+fn events_and_steps_are_stored_separately() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = ready_session(&store);
+    let mut recording = store.start_recording(id).unwrap();
+    let image = recording.save_image(b"png").unwrap();
+    let event = recording
+        .append(1200, checkpoint("Price shown"), vec![image])
+        .unwrap();
+    recording.finish().unwrap();
+    let journal = fs::read(store.dir(id).join(JOURNAL_FILE)).unwrap();
+
+    let mut session = store.open(id).unwrap();
+    session.workflow.add_step("Check the price", vec![event]);
+    store.save_workflow(id, &session.workflow).unwrap();
+
+    let reopened = store.open(id).unwrap();
+    assert_eq!(reopened.workflow, session.workflow);
+    assert_eq!(reopened.journal.events[0].at_ms, 1200);
+    assert_eq!(reopened.journal.assets[0].path, "assets/asset-001.png");
+    assert_eq!(reopened.summary.state, SessionState::Review);
+    assert_eq!(fs::read(store.dir(id).join(JOURNAL_FILE)).unwrap(), journal);
+}
+
+#[test]
+fn editing_an_exported_session_returns_it_to_review() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = ready_session(&store);
+    store.start_recording(id).unwrap().finish().unwrap();
+    store.transition(id, SessionAction::Export).unwrap();
+    assert_eq!(
+        store.open(id).unwrap().summary.state,
+        SessionState::Completed
+    );
+    store.save_workflow(id, &Workflow::default()).unwrap();
+    assert_eq!(store.open(id).unwrap().summary.state, SessionState::Review);
+}
+
+const ACTIONS: [SessionAction; 11] = [
+    SessionAction::MakeReady,
+    SessionAction::BackToDraft,
+    SessionAction::Start,
+    SessionAction::Pause,
+    SessionAction::Suspend(SuspendReason::SecureField),
+    SessionAction::Resume,
+    SessionAction::Stop,
+    SessionAction::FinishStopping,
+    SessionAction::Interrupt(Interruption::UnexpectedExit),
+    SessionAction::Export,
+    SessionAction::Edit,
+];
+
+#[test]
+fn rejected_transitions_leave_an_idle_session_untouched() {
+    use SessionAction as A;
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+
+    let draft = store.create("Draft", "").unwrap();
+    let ready = ready_session(&store);
+    let review = ready_session(&store);
+    store.start_recording(review).unwrap().finish().unwrap();
+    let completed = ready_session(&store);
+    store.start_recording(completed).unwrap().finish().unwrap();
+    store.transition(completed, A::Export).unwrap();
+    let interrupted = ready_session(&store);
+    drop(store.start_recording(interrupted).unwrap());
+    store.open(interrupted).unwrap();
+
+    for (id, state) in [
+        (draft, SessionState::Draft),
+        (ready, SessionState::Ready),
+        (review, SessionState::Review),
+        (completed, SessionState::Completed),
+        (interrupted, SessionState::Interrupted),
+    ] {
+        assert_eq!(store.open(id).unwrap().summary.state, state);
+        let before = snapshot(root.path());
+        for action in ACTIONS {
+            if state.after(action).is_err() {
+                let result = store.transition(id, action);
+                assert!(matches!(result, Err(Error::InvalidTransition(_))));
+                assert_eq!(snapshot(root.path()), before, "{state:?} + {action:?}");
+            }
+        }
+        if state != SessionState::Ready {
+            assert!(store.start_recording(id).is_err());
+            assert_eq!(snapshot(root.path()), before);
+        }
+    }
+    // Starting is allowed from Ready, but only through `start_recording`.
+    assert!(store.transition(ready, A::Start).is_err());
+    assert_eq!(
+        store.open(ready).unwrap().summary.state,
+        SessionState::Ready
+    );
+}
+
+#[test]
+fn rejected_transitions_leave_an_active_session_untouched() {
+    use SessionAction as A;
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let suspend = A::Suspend(SuspendReason::SecureField);
+    for (path, state) in [
+        (vec![], SessionState::Recording),
+        (vec![A::Pause], SessionState::Paused(PauseReason::Manual)),
+        (
+            vec![suspend],
+            SessionState::Paused(PauseReason::Suspended(SuspendReason::SecureField)),
+        ),
+        (vec![A::Stop], SessionState::Stopping),
+    ] {
+        let mut recording = store.start_recording(ready_session(&store)).unwrap();
+        for action in path {
+            recording.transition(action).unwrap();
+        }
+        assert_eq!(recording.state(), state);
+        let before = snapshot(root.path());
+        for action in ACTIONS {
+            if state.after(action).is_err() {
+                let result = recording.transition(action);
+                assert!(matches!(result, Err(Error::InvalidTransition(_))));
+                assert_eq!(recording.state(), state);
+            }
+        }
+        if state != SessionState::Recording {
+            assert!(recording.append(1, checkpoint("late"), vec![]).is_err());
+            assert!(recording.save_image(b"late").is_err());
+        }
+        assert_eq!(snapshot(root.path()), before, "{state:?}");
+    }
+}
+
+#[test]
+fn a_live_recording_is_left_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = ready_session(&store);
+    let mut recording = store.start_recording(id).unwrap();
+
+    let listed = store.list().unwrap().remove(0).summary.unwrap();
+    assert_eq!(listed.state, SessionState::Recording);
+    assert!(matches!(store.open(id), Err(Error::InUse)));
+    assert!(matches!(store.delete(id), Err(Error::InUse)));
+    assert!(matches!(store.start_recording(id), Err(Error::InUse)));
+    let edit = store.save_workflow(id, &Workflow::default());
+    assert!(matches!(edit, Err(Error::InUse)));
+
+    recording
+        .append(1, checkpoint("still here"), vec![])
+        .unwrap();
+    recording.finish().unwrap();
+    assert_eq!(store.open(id).unwrap().journal.events.len(), 1);
+}
+
+#[test]
+fn an_abandoned_recording_is_interrupted_and_stays_so() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = ready_session(&store);
+    drop(store.start_recording(id).unwrap());
+
+    // Listing reports it without writing.
+    let before = snapshot(root.path());
+    let listed = store.list().unwrap().remove(0).summary.unwrap();
+    assert_eq!(listed.state, SessionState::Interrupted);
+    assert_eq!(snapshot(root.path()), before);
+
+    store.open(id).unwrap();
+    store.transition(id, SessionAction::Export).unwrap();
+    let summary = store.open(id).unwrap().summary;
+    assert_eq!(summary.state, SessionState::Completed);
+    assert_eq!(summary.interruption, Some(Interruption::UnexpectedExit));
+}
+
+#[test]
+fn unreadable_sessions_are_explained_and_left_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let good = store.create("Good", "").unwrap();
+    // Interrupted sessions, because those are the ones opening would normally update.
+    let damage = |file: &str, from: &str, to: &str| {
+        let id = ready_session(&store);
+        let mut recording = store.start_recording(id).unwrap();
+        recording.append(1, checkpoint("a"), vec![]).unwrap();
+        recording.append(2, checkpoint("b"), vec![]).unwrap();
+        drop(recording);
+        let path = store.dir(id).join(file);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from));
+        fs::write(path, text.replacen(from, to, 1)).unwrap();
+        id
+    };
+    let newer = r#""schemaVersion": 99"#;
+    let current = r#""schemaVersion": 1"#;
+    let cases = [
+        (damage("session.json", "{", ""), "session.json", true),
+        (
+            damage("session.json", current, newer),
+            "newer version",
+            true,
+        ),
+        (damage("workflow.json", "[", "7"), "workflow.json", false),
+        (
+            damage("workflow.json", current, newer),
+            "newer version",
+            false,
+        ),
+        (
+            damage(JOURNAL_FILE, "event-001", "event-1"),
+            "line 1",
+            false,
+        ),
+    ];
+    let before = snapshot(root.path());
+
+    for (id, explanation, known_from_list) in &cases {
+        let error = store.open(*id).unwrap_err();
+        assert!(error.to_string().contains(explanation), "{error}");
+        let entries = store.list().unwrap();
+        assert_eq!(entries.len(), cases.len() + 1);
+        let entry = entries.iter().find(|entry| entry.id == *id).unwrap();
+        assert_eq!(entry.summary.is_err(), *known_from_list, "{explanation}");
+        assert!(entry.modified > SystemTime::UNIX_EPOCH);
+        assert!(entry.size > 0);
+    }
+    assert_eq!(snapshot(root.path()), before);
+    assert_eq!(store.open(good).unwrap().summary.name, "Good");
+
+    // A damaged session can still be removed on request.
+    store.delete(cases[0].0).unwrap();
+    assert!(!store.dir(cases[0].0).exists());
+}
+
+#[test]
+fn a_folder_without_its_files_is_reported() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = store.create("Emptied", "").unwrap();
+    fs::remove_file(store.dir(id).join("session.json")).unwrap();
+    let error = store.list().unwrap().remove(0).summary.unwrap_err();
+    assert!(error.to_string().contains("session.json is missing"));
+}
+
+#[test]
+fn missing_assets_are_reported() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = ready_session(&store);
+    let mut recording = store.start_recording(id).unwrap();
+    let lost = recording.save_image(b"one").unwrap();
+    let kept = recording.save_image(b"two").unwrap();
+    recording
+        .append(1, checkpoint("a"), vec![lost, kept])
+        .unwrap();
+    recording
+        .append(2, checkpoint("b"), vec![AssetId(9)])
+        .unwrap();
+    recording.finish().unwrap();
+    fs::remove_file(store.dir(id).join("assets/asset-001.png")).unwrap();
+
+    let session = store.open(id).unwrap();
+    assert_eq!(
+        session.missing_assets,
+        [
+            MissingAsset {
+                id: lost,
+                used_by: vec![EventId(1)]
+            },
+            MissingAsset {
+                id: AssetId(9),
+                used_by: vec![EventId(2)]
+            },
+        ]
+    );
+    assert_eq!(session.journal.events.len(), 2);
+}

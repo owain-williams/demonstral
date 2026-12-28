@@ -9,8 +9,10 @@ rust-version = "1.101"
 publish = false
 
 [workspace.dependencies]
+demonstral-engine = { path = "crates/engine" }
 demonstral-model = { path = "crates/model" }
 demonstral-platform = { path = "crates/platform" }
+demonstral-storage = { path = "crates/storage" }
 # GPUI is pre-1.0 and breaks between releases, so its crates are pinned exactly
 # and must be upgraded together.
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
@@ -18,8 +20,12 @@ gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 # needs the `metal` compiler, which ships with full Xcode only.
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
 gpui_platform_apple = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
+unicode-segmentation = "1"
+uuid = { version = "1", features = ["v4"] }
 
 [workspace.lints.clippy]
 dbg_macro = "warn"

@@ -14,13 +14,19 @@ name = "demonstral"
 path = "src/main.rs"
 
 [dependencies]
+demonstral-engine.workspace = true
 demonstral-platform.workspace = true
+demonstral-storage.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
+demonstral-model.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["test-support"] }
 gpui_platform_apple.workspace = true
+tempfile.workspace = true

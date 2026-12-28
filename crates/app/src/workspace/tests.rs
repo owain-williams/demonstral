@@ -1,0 +1,268 @@
+use std::{fs, path::Path, sync::Arc};
+
+use demonstral_engine::{Action, SessionAction};
+use demonstral_model::Workflow;
+use gpui::{
+    HeadlessAppContext, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Rgba, TestAppContext,
+    VisualTestContext, WindowAppearance, size,
+};
+use gpui_platform_apple::AppleTextSystem;
+
+use super::*;
+use crate::assets::{BrandAssets, fonts};
+
+/// Opens the app's window on the given sessions folder, as starting the app does.
+fn start<'a>(
+    root: &Path,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    // Sessions are read and written on real files.
+    cx.executor().allow_parking();
+    cx.update(crate::bind_keys);
+    let store = SessionStore::new(root);
+    let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(store, window, cx));
+    cx.run_until_parked();
+    (workspace, cx)
+}
+
+fn click(selector: &'static str, cx: &mut VisualTestContext) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is not on screen"));
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// Presses and releases a key, which is what activates a focused button.
+fn press(key: &'static str, cx: &mut VisualTestContext) {
+    let keystroke = Keystroke::parse(key).unwrap();
+    cx.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke });
+    cx.run_until_parked();
+}
+
+fn screen(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> &'static str {
+    workspace.read_with(cx, |workspace, _| match workspace.screen {
+        Screen::Library(_) => "library",
+        Screen::New(_) => "new",
+        Screen::Session(_) => "session",
+    })
+}
+
+fn names(root: &Path) -> Vec<String> {
+    let entries = SessionStore::new(root).list().unwrap();
+    entries
+        .into_iter()
+        .map(|entry| entry.summary.unwrap().name)
+        .collect()
+}
+
+#[gpui::test]
+fn a_draft_can_be_created_reopened_and_deleted_after_a_restart(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let (workspace, window) = start(root.path(), cx);
+    click("new", window);
+    assert_eq!(screen(&workspace, window), "new");
+
+    // A name is required.
+    click("create", window);
+    assert_eq!(screen(&workspace, window), "new");
+    assert!(names(root.path()).is_empty());
+
+    // The name field has focus again, so typing goes there.
+    window.simulate_input("Book a slot");
+    click("create", window);
+    assert_eq!(screen(&workspace, window), "session");
+    assert_eq!(names(root.path()), ["Book a slot"]);
+
+    let mut restarted = cx.new_app();
+    let (workspace, window) = start(root.path(), &mut restarted);
+    click("open-0", window);
+    assert_eq!(screen(&workspace, window), "session");
+    click("back", window);
+
+    click("delete-0", window);
+    assert_eq!(window.pending_prompt().unwrap().0, "Delete “Book a slot”?");
+    window.simulate_prompt_answer("Cancel");
+    window.run_until_parked();
+    assert_eq!(names(root.path()), ["Book a slot"]);
+
+    click("delete-0", window);
+    window.simulate_prompt_answer("Delete");
+    window.run_until_parked();
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    assert!(window.debug_bounds("delete-0").is_none());
+}
+
+#[gpui::test]
+fn the_library_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let (workspace, cx) = start(root.path(), cx);
+    press("cmd-n", cx);
+    cx.simulate_input("Fist");
+    press("left", cx);
+    press("left", cx);
+    cx.simulate_input("r");
+    press("tab", cx);
+    cx.simulate_input("A goal");
+    press("enter", cx);
+    assert_eq!(screen(&workspace, cx), "session");
+    let store = SessionStore::new(root.path());
+    let id = store.list().unwrap()[0].id;
+    let session = store.open(id).unwrap();
+    assert_eq!(session.summary.name, "First");
+    assert_eq!(session.workflow.goal.as_deref(), Some("A goal"));
+
+    press("escape", cx);
+    assert_eq!(screen(&workspace, cx), "library");
+    // New, Open, Delete.
+    press("tab", cx);
+    press("tab", cx);
+    press("enter", cx);
+    assert_eq!(screen(&workspace, cx), "session");
+    press("tab", cx);
+    press("space", cx);
+    assert_eq!(screen(&workspace, cx), "library");
+    // Backwards from the first control wraps round to the last.
+    press("tab", cx);
+    press("shift-tab", cx);
+    press("enter", cx);
+    assert!(cx.has_pending_prompt());
+}
+
+#[gpui::test]
+fn a_damaged_session_does_not_block_the_others(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let damaged = store.create("Damaged", "").unwrap();
+    let good = store.create("Good", "").unwrap();
+    fs::write(
+        root.path().join(damaged.to_string()).join("session.json"),
+        "{",
+    )
+    .unwrap();
+    // Reads fine in the library, but not when opened.
+    let half = store.create("Half", "").unwrap();
+    fs::write(
+        root.path().join(half.to_string()).join("workflow.json"),
+        "{",
+    )
+    .unwrap();
+
+    let position = |id| store.list().unwrap().iter().position(|e| e.id == id);
+    let selector = |id| match position(id) {
+        Some(0) => "open-0",
+        Some(1) => "open-1",
+        _ => "open-2",
+    };
+    let (workspace, cx) = start(root.path(), cx);
+    assert!(cx.debug_bounds(selector(damaged)).is_none());
+    for (id, opens) in [(half, false), (good, true)] {
+        click(selector(id), cx);
+        workspace.read_with(cx, |workspace, cx| {
+            let Screen::Session(view) = &workspace.screen else {
+                panic!("not opened");
+            };
+            assert_eq!(view.read(cx).opened(), Some(opens));
+        });
+        click("back", cx);
+    }
+}
+
+/// Renders every screen off screen in both appearances. Needs a Metal device but no
+/// macOS permission. Set `DEMONSTRAL_RENDER_DIR` to keep the images.
+#[test]
+#[ignore = "needs a Metal GPU, which CI runners may not provide"]
+fn renders_in_light_and_dark() {
+    let empty = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let recorded = |name: &str| {
+        let id = store.create(name, "Find a free 30-minute slot").unwrap();
+        store.transition(id, SessionAction::MakeReady).unwrap();
+        (id, store.start_recording(id).unwrap())
+    };
+    let damaged = store.create("Damaged", "").unwrap();
+    fs::write(
+        root.path().join(damaged.to_string()).join("session.json"),
+        "{",
+    )
+    .unwrap();
+    let draft = store.create("Order office supplies", "").unwrap();
+    let (reviewed, recording) = recorded(
+        "Reschedule an appointment for a customer who can no longer attend at the time they \
+         first chose",
+    );
+    recording.finish().unwrap();
+    let mut workflow = Workflow::new(Some("Move the appointment to a free slot".into()));
+    workflow.add_step("Open the appointment", vec![]);
+    workflow.add_step("Choose another date", vec![]);
+    store.save_workflow(reviewed, &workflow).unwrap();
+    let (interrupted, mut recording) = recorded("Book a dog park");
+    let image = recording.save_image(b"png").unwrap();
+    let action = Action::Checkpoint { label: None };
+    recording.append(10, action, vec![image]).unwrap();
+    drop(recording);
+    let assets = root.path().join(interrupted.to_string()).join("assets");
+    fs::remove_file(assets.join("asset-001.png")).unwrap();
+
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(AppleTextSystem::new()),
+        Arc::new(BrandAssets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.update(|cx| cx.text_system().add_fonts(fonts()).unwrap());
+
+    type Show = fn(&mut Workspace, SessionId, &mut Window, &mut Context<Workspace>);
+    let session: Show = |workspace, id, window, cx| workspace.show_session(id, window, cx);
+    let screens: [(&str, &Path, SessionId, Show); 7] = [
+        ("empty", empty.path(), draft, |_, _, _, _| {}),
+        ("library", root.path(), draft, |_, _, _, _| {}),
+        ("new", root.path(), draft, |workspace, _, window, cx| {
+            workspace.show_new(window, cx);
+        }),
+        ("draft", root.path(), draft, session),
+        ("reviewed", root.path(), reviewed, session),
+        ("interrupted", root.path(), interrupted, session),
+        ("damaged", root.path(), damaged, session),
+    ];
+    for (name, root, id, show) in screens {
+        for (suffix, appearance) in [
+            ("light", WindowAppearance::Light),
+            ("dark", WindowAppearance::Dark),
+        ] {
+            let window = cx
+                .open_window(size(px(960.), px(640.)), |window, cx| {
+                    cx.new(|cx| {
+                        let mut workspace = Workspace::new(SessionStore::new(root), window, cx);
+                        show(&mut workspace, id, window, cx);
+                        workspace
+                    })
+                })
+                .unwrap();
+            // The logo and sessions load in the background, then draw on the next frame.
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                cx.set_global(CurrentAppearance(appearance));
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            let image = cx.capture_screenshot(window.into()).unwrap();
+            if let Some(dir) = std::env::var_os("DEMONSTRAL_RENDER_DIR") {
+                image
+                    .save(Path::new(&dir).join(format!("{name}-{suffix}.png")))
+                    .unwrap();
+            }
+            let corner = image.get_pixel(image.width() - 1, image.height() - 1).0;
+            let expected: Rgba = theme::palette(appearance).background;
+            for (actual, expected) in corner.into_iter().zip([expected.r, expected.g, expected.b]) {
+                assert!((f32::from(actual) / 255. - expected).abs() < 0.01);
+            }
+        }
+    }
+}

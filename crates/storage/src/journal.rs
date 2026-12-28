@@ -1,0 +1,279 @@
+//! The capture journal, `journal.jsonl`: one JSON record per line, in order.
+//!
+//! A record counts as saved once its whole line, including the newline, is on disk.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Component, Path},
+};
+
+use demonstral_engine::Event;
+use demonstral_model::{AssetId, EventId};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result, While};
+
+pub const JOURNAL_FILE: &str = "journal.jsonl";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "record", rename_all = "camelCase")]
+pub enum Record {
+    Event(Event),
+    Asset(Asset),
+}
+
+/// A captured file, saved before the journal mentions it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asset {
+    pub id: AssetId,
+    /// Relative to the session folder.
+    pub path: String,
+}
+
+/// Everything read back from a journal.
+#[derive(Debug, Default)]
+pub struct Journal {
+    pub events: Vec<Event>,
+    pub assets: Vec<Asset>,
+    /// The last record was cut short, so it was ignored.
+    pub ignored_last_record: bool,
+}
+
+impl Journal {
+    /// Reads the journal without changing it. `may_be_cut_short` says whether recording
+    /// ended unexpectedly; otherwise an incomplete last record is damage.
+    pub fn read(dir: &Path, may_be_cut_short: bool) -> Result<Self> {
+        let bytes = match fs::read(dir.join(JOURNAL_FILE)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::Damaged(format!("{JOURNAL_FILE} is missing")));
+            }
+            result => result.doing("read the recorded events")?,
+        };
+        let mut journal = Self::default();
+        let mut lines = bytes
+            .split_inclusive(|byte| *byte == b'\n')
+            .enumerate()
+            .peekable();
+        while let Some((index, line)) = lines.next() {
+            let is_last = lines.peek().is_none();
+            let record = line
+                .strip_suffix(b"\n")
+                .and_then(|line| serde_json::from_slice(line).ok());
+            match record {
+                Some(record) => journal.accept(record, index + 1)?,
+                None if is_last && may_be_cut_short => journal.ignored_last_record = true,
+                None => return Err(damaged(index + 1, "is not readable")),
+            }
+        }
+        Ok(journal)
+    }
+
+    fn accept(&mut self, record: Record, line: usize) -> Result<()> {
+        match record {
+            Record::Event(event) => {
+                if self.events.last().is_some_and(|last| last.id >= event.id) {
+                    return Err(damaged(line, "is out of order"));
+                }
+                self.events.push(event);
+            }
+            Record::Asset(asset) => {
+                if self.assets.last().is_some_and(|last| last.id >= asset.id) {
+                    return Err(damaged(line, "is out of order"));
+                }
+                // Never follow a path out of the session folder.
+                let is_inside = !asset.path.is_empty()
+                    && Path::new(&asset.path)
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_)));
+                if !is_inside {
+                    return Err(damaged(line, "refers to a file outside the session"));
+                }
+                self.assets.push(asset);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every asset that is referred to but not on disk.
+    pub fn missing_assets(&self, dir: &Path) -> Vec<MissingAsset> {
+        let is_present = |id| {
+            self.assets
+                .binary_search_by_key(&id, |asset| asset.id)
+                .is_ok_and(|index| {
+                    fs::symlink_metadata(dir.join(&self.assets[index].path))
+                        .is_ok_and(|metadata| metadata.is_file())
+                })
+        };
+        let referenced = self.events.iter().flat_map(|event| &event.evidence);
+        let mut ids: Vec<_> = self
+            .assets
+            .iter()
+            .map(|asset| &asset.id)
+            .chain(referenced)
+            .copied()
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids.retain(|id| !is_present(*id));
+        ids.into_iter()
+            .map(|id| MissingAsset {
+                id,
+                used_by: self
+                    .events
+                    .iter()
+                    .filter(|event| event.evidence.contains(&id))
+                    .map(|event| event.id)
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct MissingAsset {
+    pub id: AssetId,
+    pub used_by: Vec<EventId>,
+}
+
+fn damaged(line: usize, problem: &str) -> Error {
+    Error::Damaged(format!("line {line} of {JOURNAL_FILE} {problem}"))
+}
+
+/// Where journal lines are written. A trait only so that tests can fill the disk.
+pub trait Sink: Send {
+    /// Writes and syncs. On failure, part of `bytes` may have been written.
+    fn write_durably(&mut self, bytes: &[u8]) -> io::Result<()>;
+    fn truncate(&mut self, length: u64) -> io::Result<()>;
+}
+
+impl Sink for File {
+    fn write_durably(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.write_all(bytes)?;
+        self.sync_data()
+    }
+
+    fn truncate(&mut self, length: u64) -> io::Result<()> {
+        self.set_len(length)?;
+        self.sync_data()
+    }
+}
+
+/// Appends records to a journal.
+pub struct JournalWriter {
+    sink: Box<dyn Sink>,
+    /// Length of the records that are known to be saved.
+    length: u64,
+}
+
+impl JournalWriter {
+    /// Opens a journal for appending and locks it. The system releases the lock when
+    /// the process ends for any reason, so a held lock means a live recording.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .append(true)
+            .open(dir.join(JOURNAL_FILE))
+            .doing("open the recorded events")?;
+        lock(&file)?;
+        let length = file.metadata().doing("open the recorded events")?.len();
+        Ok(Self {
+            sink: Box::new(file),
+            length,
+        })
+    }
+
+    /// Returns once the record is durable.
+    pub fn append(&mut self, record: &Record) -> io::Result<()> {
+        let mut line = serde_json::to_vec(record)?;
+        line.push(b'\n');
+        if let Err(error) = self.sink.write_durably(&line) {
+            // If this fails too, the cut-short record is ignored when reading.
+            let _ = self.sink.truncate(self.length);
+            return Err(error);
+        }
+        self.length += line.len() as u64;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn wrap(&mut self, wrap: impl FnOnce(Box<dyn Sink>) -> Box<dyn Sink>) {
+        let sink = std::mem::replace(&mut self.sink, Box::new(NoSink));
+        self.sink = wrap(sink);
+    }
+}
+
+#[cfg(test)]
+struct NoSink;
+
+#[cfg(test)]
+impl Sink for NoSink {
+    fn write_durably(&mut self, _: &[u8]) -> io::Result<()> {
+        unreachable!()
+    }
+
+    fn truncate(&mut self, _: u64) -> io::Result<()> {
+        unreachable!()
+    }
+}
+
+/// Locks a journal, or fails with `InUse` if a recording holds it.
+pub fn lock(file: &File) -> Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(fs::TryLockError::WouldBlock) => Err(Error::InUse),
+        Err(fs::TryLockError::Error(error)) => Err(error).doing("lock the recorded events"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: &str = r#"{"record":"event","id":"event-001","atMs":5,"action":{"kind":"checkpoint","label":null},"evidence":[]}"#;
+
+    fn read(text: &str, may_be_cut_short: bool) -> Result<Journal> {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(JOURNAL_FILE), text).unwrap();
+        Journal::read(dir.path(), may_be_cut_short)
+    }
+
+    fn problem(text: &str, may_be_cut_short: bool) -> String {
+        read(text, may_be_cut_short).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_cut_short_last_record_is_ignored_only_after_an_interruption() {
+        // Whole JSON without its newline was never reported as saved either.
+        let two = ONE.replace("001", "002");
+        for tail in [&two[..20], &two, "\0\0\0\n"] {
+            let text = format!("{ONE}\n{tail}");
+            let journal = read(&text, true).unwrap();
+            assert_eq!(journal.events.len(), 1);
+            assert!(journal.ignored_last_record);
+            assert!(problem(&text, false).contains("line 2"));
+        }
+    }
+
+    #[test]
+    fn damage_before_the_last_record_is_never_ignored() {
+        assert!(problem(&format!("{{\n{ONE}\n"), true).contains("line 1"));
+        assert!(problem(&format!("{ONE}\n{ONE}\n"), true).contains("out of order"));
+    }
+
+    #[test]
+    fn asset_paths_cannot_leave_the_session() {
+        for path in ["/etc/passwd", "../other/asset.png", "assets/../../x", ""] {
+            let line = format!(r#"{{"record":"asset","id":"asset-001","path":"{path}"}}"#);
+            assert!(
+                problem(&format!("{line}\n"), true).contains("outside"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_messages_do_not_quote_the_journal() {
+        let text = ONE.replace("5", r#""my secret""#);
+        assert!(!problem(&format!("{text}\n"), false).contains("secret"));
+    }
+}
