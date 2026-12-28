@@ -4,7 +4,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 use demonstral_model::{StepId, Workflow};
-use demonstral_storage::{Result, Session, SessionId, SessionStore};
+use demonstral_storage::{Result, Saved, Session, SessionId, SessionStore};
 
 pub struct Saver {
     store: SessionStore,
@@ -36,8 +36,8 @@ impl Saver {
     }
 
     /// Writes what is waiting, after any write under way. If that fails, it keeps waiting.
-    /// Returns whether there was anything to write. Call it away from the UI thread.
-    pub fn save(&self) -> Result<bool> {
+    /// Returns `None` if there was nothing to write. Call it away from the UI thread.
+    pub fn save(&self) -> Result<Option<Saved>> {
         self.write(&self.writing())
     }
 
@@ -52,9 +52,9 @@ impl Saver {
         Ok(session)
     }
 
-    fn write(&self, deleted: &[StepId]) -> Result<bool> {
+    fn write(&self, deleted: &[StepId]) -> Result<Option<Saved>> {
         let Some(mut workflow) = self.waiting().take() else {
-            return Ok(false);
+            return Ok(None);
         };
         for step in deleted {
             workflow.remove_step(*step);
@@ -64,7 +64,7 @@ impl Saver {
             // Unless there is a later version by now.
             self.waiting().get_or_insert(workflow);
         }
-        saved.map(|()| true)
+        saved.map(Some)
     }
 
     fn writing(&self) -> MutexGuard<'_, Vec<StepId>> {

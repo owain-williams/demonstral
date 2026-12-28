@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ASSETS_DIR,
     document::{self, SessionRecord, to_ms},
-    error::{Result, While},
+    error::{Error, Result, While},
     files,
     journal::Journal,
     read_contents,
@@ -50,12 +50,22 @@ impl Deletion {
 
     /// Returns once the deletion can no longer be lost. After an error it has not happened.
     pub fn commit(&self, dir: &Path) -> Result<()> {
-        let written = document::write(dir, DELETION_FILE, DELETION_VERSION, self);
-        if written.is_err() {
-            // It can be in place already if only syncing the folder failed.
+        // An earlier one, of which only files are left to remove.
+        let earlier = pending(dir)?;
+        let written = self.write(dir);
+        // It can be in place already if only syncing the folder failed.
+        if written.is_err()
+            && let Ok(Some(current)) = pending(dir)
+            && current.step == self.step
+            && !earlier.is_some_and(|earlier| earlier.write(dir).is_ok())
+        {
             let _ = fs::remove_file(dir.join(DELETION_FILE));
         }
         written.doing("delete the step")
+    }
+
+    fn write(&self, dir: &Path) -> io::Result<()> {
+        document::write(dir, DELETION_FILE, DELETION_VERSION, self)
     }
 
     /// The same, however often it is repeated.
@@ -84,9 +94,12 @@ pub fn pending(dir: &Path) -> Result<Option<Deletion>> {
 
 /// Finishes a deletion that was cut short, if any. Needs the exclusive lock. Changes nothing
 /// if the session cannot be read.
-pub fn finish(dir: &Path) -> Result<()> {
+///
+/// After an error the documents may still mention the step. Otherwise they do not, and the
+/// session can be changed; what is returned is why some files could not be removed yet.
+pub fn finish(dir: &Path) -> Result<Option<Error>> {
     let Some(deletion) = pending(dir)? else {
-        return Ok(());
+        return Ok(None);
     };
     let mut record = SessionRecord::read(dir)?;
     let (mut workflow, mut journal) = read_contents(dir, &record)?;
@@ -98,10 +111,10 @@ pub fn finish(dir: &Path) -> Result<()> {
     // Before the journal, because steps that were never saved are made from its events.
     document::write_workflow(dir, &workflow)?;
     journal.replace(dir).doing(DOING)?;
-    remove_unlisted_assets(dir, &journal).doing(DOING)?;
-    files::remove(&dir.join(DELETION_FILE))
-        .and_then(|()| files::sync_dir(dir))
-        .doing(DOING)
+    let removed = remove_unlisted_assets(dir, &journal)
+        .and_then(|()| files::remove(&dir.join(DELETION_FILE)))
+        .and_then(|()| files::sync_dir(dir));
+    Ok(removed.doing(DOING).err())
 }
 
 /// Removes everything from the assets folder that the journal does not list. Besides the
@@ -136,7 +149,7 @@ mod tests {
     use demonstral_model::AssetId;
 
     use super::*;
-    use crate::{Error, Session, SessionId, SessionStore, files::crash, tests::ready_session};
+    use crate::{Session, SessionId, SessionStore, files::crash, tests::ready_session};
 
     /// In the label, the instruction and the image of the second step.
     const SECRET: &str = "synthetic-secret";
@@ -371,6 +384,47 @@ mod tests {
         let workflow = store.open(id).unwrap().workflow;
         store.save_workflow(id, &workflow).unwrap();
         assert!(!contains_secret(&dir) && !dir.join(DELETION_FILE).exists());
+    }
+
+    #[test]
+    fn edits_and_deletions_are_saved_while_files_cannot_be_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(root.path());
+        let id = record(&store, Ending::Finished);
+        let dir = store.dir(id);
+        set_mode(&dir.join("assets"), 0o500);
+        let mut workflow = store.delete_step(id, DELETED).unwrap().workflow;
+
+        workflow.set_goal("Written meanwhile");
+        let saved = store.save_workflow(id, &workflow).unwrap();
+        assert!(matches!(saved.cleanup_problem, Some(Error::Io(..))));
+        let session = store.open(id).unwrap();
+        assert_eq!(session.workflow, workflow);
+        assert!(session.cleanup_problem.is_some());
+
+        // It would return to review whenever it is opened, so it cannot be exported yet.
+        assert!(store.transition(id, SessionAction::Export).is_err());
+        assert_eq!(store.open(id).unwrap().summary.state, SessionState::Review);
+
+        // A deletion that fails does not make it forget the files of the earlier one.
+        set_mode(&dir, 0o500);
+        assert!(store.delete_step(id, StepId(3)).is_err());
+        set_mode(&dir, 0o700);
+        assert!(dir.join(DELETION_FILE).exists());
+
+        let session = store.delete_step(id, StepId(3)).unwrap();
+        assert!(session.cleanup_problem.is_some());
+        assert_eq!(ids(&session), (vec![1], vec![1], vec![1]));
+        assert!(contains_secret(&dir));
+
+        set_mode(&dir.join("assets"), 0o700);
+        let saved = store.save_workflow(id, &session.workflow).unwrap();
+        assert!(saved.cleanup_problem.is_none());
+        assert!(!contains_secret(&dir) && !dir.join(DELETION_FILE).exists());
+        assert_eq!(fs::read_dir(dir.join("assets")).unwrap().count(), 1);
+        store.transition(id, SessionAction::Export).unwrap();
+        let state = store.open(id).unwrap().summary.state;
+        assert_eq!(state, SessionState::Completed);
     }
 
     #[test]

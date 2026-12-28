@@ -714,8 +714,14 @@ fn a_step_that_could_not_be_deleted_stays_and_says_so(cx: &mut TestAppContext) {
     assert!(!is_shown("not-deleted", cx) && !is_shown("step-2", cx));
     assert!(is_shown("explain", cx));
     assert_eq!(images(&fixture), 3);
-    set_mode(fixture.dir().join("assets"), 0o700);
+    // Edits are saved all the same, and the notice stays.
     write("field-title", "Approve", cx);
+    wait_for_save(cx);
+    assert!(!is_shown("save-again", cx) && is_shown("explain", cx));
+    let title = fixture.step(1).authored().title.clone();
+    assert_eq!(title.as_deref(), Some("Approve"));
+    set_mode(fixture.dir().join("assets"), 0o700);
+    write("field-title", "Approve it", cx);
     wait_for_save(cx);
     assert!(!is_shown("explain", cx));
     assert_eq!(images(&fixture), 2);

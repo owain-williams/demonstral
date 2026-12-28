@@ -25,9 +25,7 @@ mod recording;
 
 use std::{
     cmp::Reverse,
-    fmt,
-    fs::{self, File},
-    io,
+    fmt, fs, io,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -41,6 +39,7 @@ use deletion::{DELETION_FILE, Deletion};
 use document::{SessionRecord, from_ms, to_ms};
 use error::While;
 use journal::JOURNAL_FILE;
+use lock::Lock;
 
 pub use blocked_apps::BlockedAppsStore;
 pub use error::{Error, Result};
@@ -134,6 +133,13 @@ pub struct Session {
     pub cleanup_problem: Option<Error>,
 }
 
+/// What came of saving the authored steps.
+#[derive(Debug)]
+pub struct Saved {
+    /// As in `Session`. The steps themselves are saved.
+    pub cleanup_problem: Option<Error>,
+}
+
 /// The sessions in one directory. Every method reads or writes files, so call it away
 /// from the UI thread.
 #[derive(Clone, Debug)]
@@ -222,7 +228,7 @@ impl SessionStore {
         let _lock = if dir.join(DELETION_FILE).exists() {
             let lock = lock::exclusive(&dir)?;
             // Best effort: a full disk must not hide what is left.
-            cleanup_problem = deletion::finish(&dir).err();
+            cleanup_problem = deletion::finish(&dir).unwrap_or_else(Some);
             lock
         } else {
             lock::shared(&dir)?
@@ -256,7 +262,11 @@ impl SessionStore {
     /// allowed changes nothing. Recording itself goes through `start_recording`.
     pub fn transition(&self, id: SessionId, action: SessionAction) -> Result<()> {
         let dir = self.dir(id);
-        let (_lock, record) = lock_record(&dir)?;
+        let (_lock, record, cleanup_problem) = lock_record(&dir)?;
+        // An unfinished deletion returns an exported session to review.
+        if let Some(problem) = cleanup_problem {
+            return Err(problem);
+        }
         let next = record.after(action)?;
         if next.state.is_active() {
             return Err(Error::WrongTime(record.state));
@@ -266,9 +276,9 @@ impl SessionStore {
 
     /// Replaces the authored steps. Recorded events are not affected. An exported
     /// session goes back to review.
-    pub fn save_workflow(&self, id: SessionId, workflow: &Workflow) -> Result<()> {
+    pub fn save_workflow(&self, id: SessionId, workflow: &Workflow) -> Result<Saved> {
         let dir = self.dir(id);
-        let (_lock, mut record) = lock_record(&dir)?;
+        let (_lock, mut record, cleanup_problem) = lock_record(&dir)?;
         // Refuses to replace a damaged or newer document.
         document::read_workflow(&dir)?;
         if record.state == SessionState::Completed {
@@ -277,7 +287,8 @@ impl SessionStore {
         record.modified_at_ms = to_ms(SystemTime::now());
         // First, so that a changed session can never still be marked as exported.
         record.write(&dir)?;
-        document::write_workflow(&dir, workflow)
+        document::write_workflow(&dir, workflow)?;
+        Ok(Saved { cleanup_problem })
     }
 
     /// Starts recording a session that is ready.
@@ -305,12 +316,11 @@ impl SessionStore {
     /// such step.
     pub fn delete_step(&self, id: SessionId, step: StepId) -> Result<Session> {
         let dir = self.dir(id);
-        let (_lock, mut record) = lock_record(&dir)?;
+        let (_lock, mut record, mut cleanup_problem) = lock_record(&dir)?;
         if matches!(record.state, SessionState::Draft | SessionState::Ready) {
             return Err(Error::WrongTime(record.state));
         }
         let (mut workflow, mut journal) = read_contents(&dir, &record)?;
-        let mut cleanup_problem = None;
         if let Some(deletion) = Deletion::new(&workflow, step) {
             // Saves an interruption that was only just noticed. It also raises the format
             // version, so that no version of Demonstral that ignores deletions opens this.
@@ -318,7 +328,7 @@ impl SessionStore {
             deletion.commit(&dir)?;
             deletion.apply(&mut workflow, &mut journal);
             deletion.apply_to_record(&mut record);
-            cleanup_problem = deletion::finish(&dir).err();
+            cleanup_problem = deletion::finish(&dir).unwrap_or_else(Some);
         }
         Ok(session(&dir, &record, workflow, journal, cleanup_problem))
     }
@@ -351,17 +361,17 @@ fn read_record(dir: &Path) -> Result<SessionRecord> {
 }
 
 /// Locks a session that is not being recorded, finishes what was cut short, then reads its
-/// record. Hold the file until every change is written, so that no recording can start in
-/// between.
-fn lock_record(dir: &Path) -> Result<(File, SessionRecord)> {
+/// record. Hold the lock until every change is written, so that no recording can start in
+/// between. Also returns why files of a deleted step are still there, if they are.
+fn lock_record(dir: &Path) -> Result<(Lock, SessionRecord, Option<Error>)> {
     let lock = lock::exclusive(dir)?;
-    deletion::finish(dir)?;
+    let cleanup_problem = deletion::finish(dir)?;
     let mut record = SessionRecord::read(dir)?;
     if record.state.is_active() {
         // A live recording would hold the lock.
         record = interrupted(dir, &record)?;
     }
-    Ok((lock, record))
+    Ok((lock, record, cleanup_problem))
 }
 
 /// Reads what was authored and what was recorded, as the files have it.

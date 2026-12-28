@@ -1,6 +1,6 @@
 //! Writing a session while it is being recorded.
 
-use std::{collections::HashMap, fs::File, io::Write, path::PathBuf};
+use std::{collections::HashMap, io::Write, path::PathBuf};
 
 use demonstral_engine::{
     Action, Change, Event, EventSequence, Incomplete, Interruption, Lifecycle, SessionAction,
@@ -15,7 +15,7 @@ use crate::{
     error::{Error, Result, While},
     files,
     journal::{Asset, JOURNAL_FILE, Journal, JournalWriter, Record},
-    lock,
+    lock::{self, Lock},
 };
 
 /// The only way to add events to a session. Holds the session's lock, so there is at
@@ -32,7 +32,7 @@ pub struct Recording {
     last_asset: u64,
     /// The assets saved from shots, by a hash of their size and pixels.
     shots: HashMap<[u8; 32], AssetId>,
-    _lock: File,
+    _lock: Lock,
 }
 
 impl Recording {

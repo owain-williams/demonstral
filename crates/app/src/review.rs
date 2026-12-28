@@ -350,14 +350,14 @@ impl Review {
             let saved = save.await;
             this.update(cx, |this, cx| {
                 match saved {
-                    Ok(has_written) => {
-                        if has_written {
+                    Ok(written) => {
+                        if let Some(written) = written {
                             // Storage does the same.
                             if this.session.summary.state == SessionState::Completed {
                                 this.session.summary.state = SessionState::Review;
                             }
                             this.session.modified = std::time::SystemTime::now();
-                            this.session.cleanup_problem = None;
+                            this.session.cleanup_problem = written.cleanup_problem;
                         }
                         // Otherwise there were more edits meanwhile, and another save follows.
                         if !this.saver.is_waiting() && !this.is_deleting() {
