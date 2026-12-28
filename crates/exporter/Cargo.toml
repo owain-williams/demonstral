@@ -25,3 +25,4 @@ zip.workspace = true
 [dev-dependencies]
 demonstral-policy.workspace = true
 png.workspace = true
+swash.workspace = true

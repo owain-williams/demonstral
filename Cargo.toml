@@ -32,6 +32,8 @@ rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+# The version GPUI uses. Only draws the text in the screens of the sample bundle.
+swash = "0.2"
 tempfile = "3"
 unicode-segmentation = "1"
 uuid = { version = "1", features = ["v4"] }

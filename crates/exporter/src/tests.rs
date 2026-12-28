@@ -1849,3 +1849,31 @@ fn a_combined_step_around_another_counts_as_a_changed_order() {
 
 #[path = "format_tests.rs"]
 mod formats;
+
+/// The bundle that `examples/pilot_sample.rs` made. If this fails because the format has changed,
+/// make it again as `docs/pilot/sample/README.md` says.
+#[test]
+fn the_sample_of_the_pilot_kit_is_sound_and_labelled_as_a_sample() {
+    let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/pilot/sample/bundle");
+    assert_sound(&bundle);
+    let goal = json(&bundle, "workflow.json")["goal"]["text"].clone();
+    let label = "SAMPLE, NOT A PILOT RESULT";
+    assert!(goal.as_str().unwrap().starts_with(label), "{goal}");
+    assert!(markdown(&bundle).starts_with(&format!("# {label}")));
+}
+
+/// A comparison is fair only if the agent is asked the same.
+#[test]
+fn the_prompts_of_the_pilot_kit_differ_only_in_what_the_files_are() {
+    let question = |name: &str| {
+        let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/pilot");
+        let text = fs::read_to_string(kit.join(name)).unwrap();
+        let (_, prompt) = text.split_once("\n---\n\n").unwrap();
+        let (material, question) = prompt.split_once("\n\n").unwrap();
+        assert!(material.starts_with("The folder `material`"));
+        question.to_owned()
+    };
+    let question_about_bundle = question("prompt-bundle.md");
+    assert!(question_about_bundle.contains("**Stops:**"));
+    assert_eq!(question_about_bundle, question("prompt-screenshots.md"));
+}

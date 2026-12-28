@@ -282,6 +282,18 @@ Start the fixture with `./scripts/fixture`, then follow [How to run the probe](c
 | CT-14 | On a display left of or above the main one, window points and target bounds are still correct | not yet verified | | | | |
 | CT-15 | CT-02, CT-03, CT-07 and CT-08 give the same results on macOS 14 | not yet verified | | | | |
 
+## Pilot kit
+
+Follow the [pilot kit](pilot/README.md). These items are about whether its instructions work. The scores belong on its scoring sheets.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| PK-01 | Scenario 1 can be set up, recorded, reviewed and exported as written, and the page still has the four questions | not yet verified | | | | |
+| PK-02 | Scenario 2 can be set up, recorded, reviewed and exported as written. It needs several windows, scrolls and drags to be recorded | not yet verified | | | | |
+| PK-03 | Scenario 3 can be set up, recorded, reviewed and exported as written, and nothing of the page after the review page is in the export | not yet verified | | | | |
+| PK-04 | The commands for the two sets print "Bundle: same" and "Screenshots: same" for a real export | not yet verified | | | | |
+| PK-05 | Two people who mark the practice answer separately both get the marks of the worked example | not yet verified | | | | |
+
 ## Notes
 
 None yet.

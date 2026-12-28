@@ -65,6 +65,10 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 
 [`docs/capture-trial.md`](docs/capture-trial.md) explains how to run it, what it found and which APIs capture will use.
 
+## Pilots
+
+[`docs/pilot`](docs/pilot/README.md) has what a person needs to try three exported workflows on an AI agent, and to compare each with its screenshots alone: scenarios with answer keys, two fixed prompts, a scoring sheet and a sample bundle. **No pilot has been run yet, and the sample is made up.**
+
 ## Layout
 
 | Crate | Responsibility |
