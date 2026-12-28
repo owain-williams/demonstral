@@ -1131,8 +1131,73 @@ fn what_was_written_is_read_back() {
     staging.write("manifest.json", b"{}").unwrap();
     assert_eq!(verify(), "workflow.md was not written correctly");
     staging.write("workflow.md", b"ours").unwrap();
+    // On some disks macOS keeps attributes of a file next to it.
+    staging.write("._workflow.md", b"").unwrap();
+    staging.write("._screenshots", b"").unwrap();
+    staging.verify(std::slice::from_ref(&entry), b"{}").unwrap();
+    staging.write("screenshots/._x.png", b"").unwrap();
+    assert_eq!(
+        verify(),
+        "screenshots/._x.png does not belong in the bundle"
+    );
+    fs::remove_file(staging.path().join("screenshots/._x.png")).unwrap();
     staging.write("screenshots/x.png", b"").unwrap();
     assert_eq!(verify(), "screenshots/x.png does not belong in the bundle");
+}
+
+#[test]
+fn an_earlier_bundle_with_attribute_files_of_macos_can_be_replaced() {
+    let (fixture, _) = earlier_bundle();
+    let bundle = fixture.root.path().join("bundle");
+    for name in [
+        "._workflow.md",
+        "._screenshots",
+        "._.DS_Store",
+        "screenshots/._step-001-before.png",
+    ] {
+        fs::write(bundle.join(name), "x").unwrap();
+    }
+    // Next to nothing that Demonstral made.
+    fs::write(bundle.join("._notes.txt"), "mine").unwrap();
+    assert!(matches!(
+        fixture.replace("bundle"),
+        Err(Error::DestinationExists(Occupied::OtherFiles))
+    ));
+    fs::remove_file(bundle.join("._notes.txt")).unwrap();
+    fixture.replace("bundle").unwrap();
+    assert_sound(&bundle);
+    assert_eq!(fixture.beside(), ["bundle"]);
+}
+
+/// Set `DEMONSTRAL_EXFAT_DIR` to an empty folder on an exFAT disk.
+#[test]
+#[ignore = "needs an exFAT disk"]
+fn exports_to_a_disk_without_extended_attributes() {
+    let fixture = five_steps();
+    fixture.finish_review();
+    let dir = PathBuf::from(std::env::var_os("DEMONSTRAL_EXFAT_DIR").unwrap());
+    let destination = dir.join("bundle");
+    let preview = fixture.preview().unwrap();
+    let export =
+        |existing| preview.export(&fixture.store, &destination, existing, time(), &|| false);
+    export(Existing::Keep).unwrap().marked.unwrap();
+    let status = Command::new("xattr")
+        .args(["-w", "com.example.test", "x"])
+        .arg(destination.join("workflow.md"))
+        .status();
+    assert!(status.unwrap().success());
+    assert!(destination.join("._workflow.md").exists());
+    let found = inspect(&destination, fixture.id).unwrap();
+    assert_eq!(found, Destination::SameWorkflow);
+    // Not every disk can swap two folders. Either way one whole bundle is there.
+    match export(Existing::Replace) {
+        Ok(_) | Err(Error::CannotReplace) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(destination.join("manifest.json").exists());
+    let names = fs::read_dir(&dir).unwrap();
+    let mut names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    assert!(!names.any(|name| name.contains("demonstral-export")));
 }
 
 #[test]

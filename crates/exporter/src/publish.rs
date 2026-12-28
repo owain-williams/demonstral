@@ -19,7 +19,7 @@ use crate::{
     Error, Existing, Result,
     check::Problem,
     contract::FileEntry,
-    destination::{Destination, Occupied, inspect},
+    destination::{Destination, Occupied, inspect, sidecar_of},
     files::sha256,
 };
 
@@ -51,6 +51,11 @@ impl Staging {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
     /// Reads everything back, and compares it with what should be there.
     pub fn verify(&self, files: &[FileEntry], manifest: &[u8]) -> Result<()> {
         let hash = sha256(manifest);
@@ -65,9 +70,15 @@ impl Staging {
         }
         for folder in ["", "screenshots/"] {
             for entry in fs::read_dir(self.dir.path().join(folder))? {
-                let name = entry?.file_name();
-                let path = format!("{folder}{}", name.to_string_lossy());
-                if !expected.contains(&path) {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let path = format!("{folder}{name}");
+                // macOS makes these by itself, next to a file that is expected.
+                let is_sidecar = entry.file_type()?.is_file()
+                    && sidecar_of(&name)
+                        .is_some_and(|owner| expected.contains(&format!("{folder}{owner}")));
+                if !expected.contains(&path) && !is_sidecar {
                     return Err(Problem::new(path, "does not belong in the bundle").into());
                 }
             }

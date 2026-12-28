@@ -98,11 +98,18 @@ fn has_only_ours(bundle: &Path) -> io::Result<bool> {
             let entry = entry?;
             let kind = entry.file_type()?;
             let name = entry.file_name();
-            let is_ours = name.to_str().is_some_and(|name| match name {
-                "screenshots" => folder.is_empty() && kind.is_dir(),
-                // Finder leaves this in folders that it has shown.
-                ".DS_Store" => kind.is_file(),
-                name => kind.is_file() && is_ours(name),
+            let is_ours = name.to_str().is_some_and(|name| {
+                let is_known = |name: &str| match name {
+                    "screenshots" => folder.is_empty(),
+                    // Finder leaves this in folders that it has shown.
+                    ".DS_Store" => true,
+                    name => is_ours(name),
+                };
+                match sidecar_of(name) {
+                    Some(name) => kind.is_file() && is_known(name),
+                    None if name == "screenshots" => kind.is_dir() && is_known(name),
+                    None => kind.is_file() && is_known(name),
+                }
             });
             if !is_ours {
                 return Ok(false);
@@ -110,6 +117,12 @@ fn has_only_ours(bundle: &Path) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// The name of the file or folder that this one belongs to, if it is one of those in which macOS
+/// keeps extended attributes on disks that have no other place for them, such as exFAT.
+pub fn sidecar_of(name: &str) -> Option<&str> {
+    name.strip_prefix("._")
 }
 
 fn is_screenshot(name: &str) -> bool {
