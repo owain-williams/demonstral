@@ -240,7 +240,7 @@ fn observed(event: &Event) -> Vec<String> {
             };
             let bounds = match bounds {
                 Some(bounds) => format!(
-                    "{:.0} × {:.0} points at {:.0}, {:.0} in the window",
+                    "{:.0} × {:.0} points at {:.0}, {:.0} from the window's top left",
                     bounds.width, bounds.height, bounds.x, bounds.y
                 ),
                 None => "position unavailable".into(),
@@ -255,8 +255,8 @@ fn observed(event: &Event) -> Vec<String> {
             secure_field_check: SecureFieldCheck::Unavailable,
         } => {
             lines.push(format!(
-                "Fallback evidence: point {:.0}, {:.0} in the window. This does not identify \
-                 the control.",
+                "Fallback evidence: point {:.0}, {:.0} from the window's top left. This does \
+                 not identify the control.",
                 at.x, at.y
             ));
             lines.push("Secure-field check unavailable".into());

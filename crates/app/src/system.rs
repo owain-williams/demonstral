@@ -96,7 +96,7 @@ impl System for Mac {
                 surroundings
             })
         };
-        let camera = demonstral_platform::Camera::new(window.id, window.pid);
+        let mut camera = demonstral_platform::Camera::new(window.id, window.pid);
         Watch {
             check: check(),
             camera: Camera {
@@ -225,6 +225,7 @@ pub mod fake {
                     origin: ScreenPoint { x: 1., y: 50. },
                     scale: 2.,
                 },
+                window: ScreenPoint { x: 1., y: 50. },
                 pixels: [shows, 0, 0, 255].repeat(8),
             })
         }

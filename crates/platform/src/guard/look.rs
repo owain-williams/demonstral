@@ -1,4 +1,4 @@
-//! What was clicked in the selected window.
+//! What was clicked in the selected window, or in a menu, sheet or dialog tied to it.
 //!
 //! Reads the role, label and bounds of that one control. Of the elements around it, it reads
 //! only the role and subrole, on the way up to the window. It never goes down the tree.
@@ -8,18 +8,24 @@ use demonstral_policy::{Focus, Surroundings};
 use objc2_application_services::AXError;
 use objc2_core_foundation::{CGPoint, CGRect};
 
-use super::{FURNITURE, Guard, Mac, Source, Watch};
+use super::{
+    FURNITURE, Guard, Mac, Source, Watch, in_front,
+    tie::{NoPath, Step},
+};
 use crate::{
     Window,
     accessibility::{Attribute, Element, Secure},
 };
 
-/// Most steps from a control up to its window. Web pages nest deeply.
-const MAX_ANCESTORS: usize = 100;
-
 /// Roles that stand for an area rather than for a control. A label on one of the first
 /// describes the whole window or page.
-const PAGES: [&str; 4] = ["AXApplication", "AXWindow", "AXSheet", "AXWebArea"];
+const PAGES: [&str; 5] = [
+    "AXApplication",
+    "AXMenu",
+    "AXSheet",
+    "AXWebArea",
+    "AXWindow",
+];
 const AREAS: [&str; 5] = [
     "AXGroup",
     "AXLayoutArea",
@@ -31,13 +37,14 @@ const AREAS: [&str; 5] = [
 /// The result of looking at a click.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Found {
-    /// It was not in the selected window.
+    /// It was neither in the selected window nor in anything tied to it.
     Elsewhere,
     /// Nothing may be captured, for the reason that these surroundings give.
     Unsafe(Surroundings),
     /// It could not be established that recording it is safe.
     Unchecked,
-    /// It was in the selected window, and not in a secure field as far as that can be told.
+    /// It was in the selected window or something tied to it, and not in a secure field as far
+    /// as that can be told.
     Click {
         /// The window's title.
         title: Option<String>,
@@ -49,13 +56,8 @@ pub enum Found {
 pub(super) trait Controls: Source {
     /// The app that owns whatever is in front at a point.
     fn app_at(&self, point: CGPoint) -> Result<i32, AXError>;
-    /// The selected app's control at a point.
-    fn control_at(&self, point: CGPoint) -> Result<Self::Element, AXError>;
-    fn parent(&self, element: &Self::Element) -> Result<Self::Element, AXError>;
     fn secure(&self, element: &Self::Element) -> Secure;
-    fn role(&self, element: &Self::Element) -> Result<String, AXError>;
     fn label(&self, element: &Self::Element, source: LabelSource) -> Result<String, AXError>;
-    fn frame(&self, element: &Self::Element) -> Option<CGRect>;
 }
 
 impl Controls for Mac {
@@ -63,20 +65,8 @@ impl Controls for Mac {
         Element::system_wide().at(point)?.pid()
     }
 
-    fn control_at(&self, point: CGPoint) -> Result<Element, AXError> {
-        self.0.at(point)
-    }
-
-    fn parent(&self, element: &Element) -> Result<Element, AXError> {
-        element.element(Attribute::Parent)
-    }
-
     fn secure(&self, element: &Element) -> Secure {
         element.secure()
-    }
-
-    fn role(&self, element: &Element) -> Result<String, AXError> {
-        element.text(Attribute::Role)
     }
 
     fn label(&self, element: &Element, source: LabelSource) -> Result<String, AXError> {
@@ -84,10 +74,6 @@ impl Controls for Mac {
             LabelSource::Title => Attribute::Title,
             LabelSource::Description => Attribute::Description,
         })
-    }
-
-    fn frame(&self, element: &Element) -> Option<CGRect> {
-        element.frame()
     }
 }
 
@@ -101,20 +87,23 @@ impl Guard {
 
 impl<S: Controls> Watch<S> {
     fn look(&mut self, point: CGPoint, receiver: Option<u32>) -> Found {
-        if receiver.is_some_and(|window| window != self.id) {
-            return Found::Elsewhere;
-        }
         let windows = self.source.on_screen_windows();
-        let Some(window) = self
-            .selected(&windows)
-            .filter(|window| contains(window.frame, point))
-        else {
+        let Some(selected) = self.selected(&windows) else {
+            return Found::Elsewhere;
+        };
+        let frame = selected.frame;
+        let title = selected.title.clone();
+        let pressed = match receiver {
+            Some(id) => windows.iter().find(|window| window.id == id),
+            None => topmost(&windows, point),
+        };
+        let Some(pressed) = pressed.filter(|window| {
+            contains(window.frame, point)
+                && (window.id == self.id || self.may_be_tied(&windows, window))
+        }) else {
             return Found::Elsewhere;
         };
         if receiver.is_none() {
-            if topmost(&windows, point).map(|top| top.id) != Some(self.id) {
-                return Found::Elsewhere;
-            }
             // The list cannot tell whether the Dock is in the way.
             match self.source.app_at(point) {
                 Ok(pid) if pid == self.pid => {}
@@ -123,7 +112,9 @@ impl<S: Controls> Watch<S> {
             }
         }
 
-        // First, because the click may be about to change what is there.
+        // First, because the click may be about to change what is there. A menu closes soon
+        // after it, so everything is looked up before the checks, which can take longer. None
+        // of it is kept if they fail.
         let control = match self.source.control_at(point) {
             Ok(control) => Some(control),
             Err(AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented) => None,
@@ -135,69 +126,109 @@ impl<S: Controls> Watch<S> {
             }
             Err(_) => return Found::Unchecked,
         };
+        self.identify(frame);
+        let target = match control {
+            Some(control) => self.target(control, point, pressed, receiver.is_some(), frame),
+            // Nothing says that this place in a menu, sheet or dialog belongs to the window.
+            None if pressed.id != self.id => Err(Found::Unchecked),
+            None => Ok(None),
+        };
         let surroundings = self.check();
         if surroundings.risk().is_some() {
             return Found::Unsafe(surroundings);
         }
-
-        let target = match control {
-            Some(control) => {
-                if let Some(refused) = self.refuse(&control) {
-                    return refused;
-                }
-                match self.describe(&control, window.frame) {
-                    Ok(target) => target,
-                    Err(_) => return Found::Unchecked,
-                }
-            }
-            None => None,
-        };
-        Found::Click {
-            title: window
-                .title
-                .clone()
-                .filter(|title| !title.trim().is_empty()),
-            target: target.unwrap_or(Target::Fallback {
-                at: Point {
-                    x: point.x - window.frame.origin.x,
-                    y: point.y - window.frame.origin.y,
-                },
-                secure_field_check: SecureFieldCheck::Unavailable,
-            }),
+        match target {
+            Ok(target) => Found::Click {
+                title: title.filter(|title| !title.trim().is_empty()),
+                target: target.unwrap_or(Target::Fallback {
+                    at: Point {
+                        x: point.x - frame.origin.x,
+                        y: point.y - frame.origin.y,
+                    },
+                    secure_field_check: SecureFieldCheck::Unavailable,
+                }),
+            },
+            Err(refused) => refused,
         }
     }
 
-    /// Follows a control up to its window. Returns why it may not be recorded, or `None` if
-    /// it is in the selected window and neither it nor anything around it is secure.
-    fn refuse(&self, control: &S::Element) -> Option<Found> {
-        let mut current = control.clone();
-        for _ in 0..MAX_ANCESTORS {
-            match self.source.secure(&current) {
+    /// Whether a window could be a menu, sheet or dialog of the selected one.
+    fn may_be_tied(&self, windows: &[Window], window: &Window) -> bool {
+        window.pid == self.pid
+            && in_front(windows, self.id)
+                .is_some_and(|front| front.iter().any(|front| front.id == window.id))
+    }
+
+    /// Describes what was pressed in the window `pressed`, given what is at that point now.
+    /// `None` if only the place is known, and an error if it may not be recorded.
+    fn target(
+        &self,
+        control: S::Element,
+        point: CGPoint,
+        pressed: &Window,
+        is_certain: bool,
+        window: CGRect,
+    ) -> Result<Option<Target>, Found> {
+        let path = match self.path(&control) {
+            Ok(path) => path,
+            Err(NoPath::Elsewhere) => return Err(Found::Elsewhere),
+            Err(NoPath::Unknown) => return Err(Found::Unchecked),
+        };
+        // Neither it nor anything around it may be secure.
+        let around = path.iter().map(|step| &step.element).chain(&self.window);
+        for element in around {
+            match self.source.secure(element) {
                 Secure::No => {}
                 Secure::Yes => {
-                    return Some(Found::Unsafe(Surroundings {
+                    return Err(Found::Unsafe(Surroundings {
                         focus: Focus::Secure,
                         ..Surroundings::SAFE
                     }));
                 }
-                Secure::Unknown => return Some(Found::Unchecked),
-            }
-            if self.window.as_ref() == Some(&current) {
-                return None;
-            }
-            if self
-                .source
-                .role(&current)
-                .is_ok_and(|role| ["AXWindow", "AXSheet"].contains(&&*role))
-            {
-                return Some(Found::Elsewhere);
-            }
-            match self.source.parent(&current) {
-                Ok(parent) => current = parent,
-                Err(_) => break,
+                Secure::Unknown => return Err(Found::Unchecked),
             }
         }
-        Some(Found::Unchecked)
+        let surface = self.surface(&path);
+        if surface.is_none() && path.iter().any(|step| step.is_surface) {
+            // Another process shows it.
+            return Err(Found::Unchecked);
+        }
+        // Pressing a control can open a menu at once, which is then what is found there. What
+        // was pressed is the control that the menu belongs to.
+        let mut surfaces = path.iter().enumerate().filter(|(_, step)| step.is_surface);
+        let first = if pressed.id == self.id {
+            surfaces.next_back().map_or(0, |(index, _)| index + 1)
+        } else {
+            let mut first = 0;
+            loop {
+                let Some((index, step)) = surfaces.next() else {
+                    return Err(Found::Unchecked);
+                };
+                if self.is_at(&step.element, pressed.frame) {
+                    break;
+                }
+                first = index + 1;
+            }
+            first
+        };
+        let is_at_point = |step: &Step<S::Element>| {
+            let frame = self.source.frame(&step.element);
+            frame.is_some_and(|frame| contains(frame, point))
+        };
+        if !is_certain
+            && let Some(index) = surface
+            && self.source.role(&path[index].element).as_deref() == Ok("AXMenu")
+            && path.get(index + 1).is_some_and(is_at_point)
+        {
+            // Either the menu was pressed, or the control below it that had yet to open it.
+            return Err(Found::Unchecked);
+        }
+        let described = match path.get(first) {
+            // Found directly, so it is there.
+            Some(step) if first == 0 || is_at_point(step) => self.describe(&step.element, window),
+            _ => Ok(None),
+        };
+        described.map_err(|_| Found::Unchecked)
     }
 
     /// `None` if this is not a control but the area around one that Accessibility does not
@@ -245,7 +276,7 @@ fn present(text: Result<String, AXError>) -> Result<Option<String>, AXError> {
     }
 }
 
-fn contains(frame: CGRect, point: CGPoint) -> bool {
+pub(super) fn contains(frame: CGRect, point: CGPoint) -> bool {
     let (x, y) = (point.x - frame.origin.x, point.y - frame.origin.y);
     x >= 0.0 && y >= 0.0 && x < frame.size.width && y < frame.size.height
 }
@@ -471,5 +502,127 @@ mod tests {
             panic!("not refused");
         };
         assert_eq!(surroundings.risk(), Some(SuspendReason::SecureField));
+    }
+
+    /// The menu of the control, element 50, which opens over it and beyond the window. It has
+    /// one item.
+    fn with_menu(control: Control) -> Watch<Fake> {
+        let watch = ready(control);
+        watch
+            .source
+            .open(2, "AXMenu", 50, (90.0, 130.0, 120.0, 500.0));
+        let item = window(3, APP, 0, (95.0, 135.0, 110.0, 490.0)).frame;
+        watch.source.add(3, "AXMenuItem", 2, item);
+        watch
+    }
+
+    #[test]
+    fn a_click_in_a_menu_beyond_the_window_is_described_relative_to_the_window() {
+        let below = CGPoint { x: 96.0, y: 600.0 };
+        for receiver in [Some(2), None] {
+            let Found::Click { target, .. } = with_menu(button()).look(below, receiver) else {
+                panic!("not recorded");
+            };
+            let Target::Accessibility { role, bounds, .. } = target else {
+                panic!("{target:?}");
+            };
+            assert_eq!(role, "AXMenuItem");
+            let expected = Bounds {
+                x: -5.0,
+                y: 35.0,
+                width: 110.0,
+                height: 490.0,
+            };
+            assert_eq!(bounds, Some(expected));
+        }
+    }
+
+    #[test]
+    fn an_unknown_control_in_a_sheet_or_menu_is_a_fallback() {
+        let watch = |role, at| {
+            let watch = ready(button());
+            watch.source.open(2, role, 1, at);
+            watch
+        };
+        for role in ["AXSheet", "AXMenu"] {
+            let mut watch = watch(role, (200.0, 400.0, 300.0, 200.0));
+            let at = CGPoint { x: 220.0, y: 580.0 };
+            let expected = Target::Fallback {
+                at: Point { x: 120.0, y: 480.0 },
+                secure_field_check: SecureFieldCheck::Unavailable,
+            };
+            let found = watch.look(at, Some(2));
+            assert!(matches!(found, Found::Click { target, .. } if target == expected));
+        }
+    }
+
+    #[test]
+    fn pressing_a_control_that_opens_a_menu_is_a_click_on_the_control() {
+        // The menu is there by the time of the lookup, but macOS says what was pressed.
+        let Found::Click { target, .. } = with_menu(button()).look(AT, HERE) else {
+            panic!("not recorded");
+        };
+        assert!(
+            matches!(&target, Target::Accessibility { role, .. } if role == "AXButton"),
+            "{target:?}"
+        );
+        // In the menu.
+        let Found::Click { target, .. } = with_menu(button()).look(AT, Some(2)) else {
+            panic!("not recorded");
+        };
+        assert!(matches!(target, Target::Accessibility { role, .. } if role == "AXMenuItem"));
+        // If macOS does not say, it could be either.
+        assert_eq!(with_menu(button()).look(AT, None), Found::Unchecked);
+    }
+
+    #[test]
+    fn a_menu_opened_in_a_sheet_belongs_to_the_control_in_the_sheet() {
+        let mut watch = ready(button());
+        watch
+            .source
+            .open(2, "AXSheet", 1, (100.0, 100.0, 300.0, 200.0));
+        let popup = window(3, APP, 0, (120.0, 140.0, 80.0, 30.0)).frame;
+        watch.source.add(3, "AXPopUpButton", 2, popup);
+        watch
+            .source
+            .open(4, "AXMenu", 3, (120.0, 140.0, 80.0, 90.0));
+        for (receiver, expected) in [(2, "AXPopUpButton"), (4, "AXMenu")] {
+            let Found::Click { target, .. } = watch.look(AT, Some(receiver)) else {
+                panic!("not recorded");
+            };
+            match target {
+                Target::Accessibility { role, .. } => assert_eq!(role, expected),
+                // The menu itself is no control.
+                Target::Fallback { .. } => assert_eq!(expected, "AXMenu"),
+            }
+        }
+        // It was pressed in the window, behind the sheet.
+        let Found::Click { target, .. } = watch.look(AT, HERE) else {
+            panic!("not recorded");
+        };
+        assert!(matches!(target, Target::Fallback { .. }));
+    }
+
+    #[test]
+    fn a_click_in_what_is_not_tied_suspends_and_gives_nothing_away() {
+        // A window of the app in front, and a prompt of another process in a sheet.
+        let mut unrelated = ready(button());
+        let front = (150.0, 120.0, 300.0, 200.0);
+        unrelated.source.open(2, "AXWindow", 1, front);
+        unrelated
+            .source
+            .change(2, |window| window.parent = Err(AXError::NoValue));
+        let mut prompt = ready(button());
+        prompt.source.open(2, "AXSheet", 1, front);
+        prompt.source.change(2, |sheet| sheet.pid = OTHER);
+        for watch in [&mut unrelated, &mut prompt] {
+            for receiver in [Some(2), None] {
+                let at = CGPoint { x: 300.0, y: 200.0 };
+                let Found::Unsafe(surroundings) = watch.look(at, receiver) else {
+                    panic!("not refused");
+                };
+                assert_eq!(surroundings.risk(), Some(SuspendReason::UnknownWindow));
+            }
+        }
     }
 }

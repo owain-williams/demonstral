@@ -23,6 +23,8 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls" --seconds
 
 It prints permission status, a screenshot size, mouse events in the chosen window, the role and label of each clicked control, and any new fixture window with whether it is tied to the chosen one.
 
+If something covers the chosen window that cannot be tied to it, the screenshot is unavailable, as in the app. Bring the window to the front first.
+
 It only accepts windows of the fixture app. It never asks for a permission, subscribes to keyboard events, or reads the clipboard or field contents. It saves nothing. If a permission is missing, it says so, skips the checks that need it and tries nothing else in their place. It exits with an error if mouse events were unavailable.
 
 **Permissions:** macOS gives them to the app that started the probe, usually your terminal. Add that app under System Settings > Privacy & Security in **Accessibility**, **Screen & System Audio Recording** and **Input Monitoring**, then quit and reopen it. Every command in that terminal then has the same access, so turn the permissions off again after the trial.
@@ -79,6 +81,7 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 | 18 | At scale 2, a 540x612 point window gives a 1080x1224 pixel image with the origin from the window list. Taking one took 109 to 123 ms | Real Mac, main display only, now at 3840x2160 shown as 1920x1080 |
 | 19 | Two screenshots of an unchanged window half a second apart are identical, and two of Fixture Motion are not | Real Mac, using a small program that is not in the repository |
 | 20 | Scale and position are right on displays with negative origins | Not yet verified |
+| 21 | Four fixture windows captured one by one from a single request, while another app's window covered them all, took 146 ms at scale 2. Put together, each had its expected size, and the number of blank pixels was the uncovered area plus the rounded corners. No menu or sheet was open | Real Mac, using a temporary test that is not in the repository |
 
 ## The guard during a recording
 
@@ -86,11 +89,25 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 
 - **It polls.** A change is noticed at the next check, so later capture code must not rely on the last result alone: check again before accepting an interaction or image.
 - **A slow app:** Demonstral waits at most 0.25 seconds for each accessibility reply. If no check finishes for a second, recording suspends and needs an explicit Resume.
-- **Menus, sheets and popups:** all count as unknown ownership. The guard looks for an open menu of any app, or any window at least 40 points wide and high that overlaps the selected one from in front. The owner does not matter, because a system dialog can appear without its app becoming active. Only Demonstral's own windows, the Dock and the menu bar are ignored. A browser's suggestion list or find bar, a notification, or a tool that floats above other windows may therefore suspend too. Tying them to their window comes later.
+- **Menus, sheets and popups:** the guard looks for an open menu of any app, or any window at least 40 points wide and high that overlaps the selected one from in front. The owner does not matter, because a system dialog can appear without its app becoming active. Only Demonstral's own windows, the Dock and the menu bar are ignored. Each one found must be tied to the window as described below, or recording suspends. A browser's suggestion list or find bar, a notification, or a tool that floats above other windows may therefore suspend too.
 - **Secure fields without accessibility data:** an app that cannot report which control has focus cannot be recorded: the check counts as failed, so recording suspends and Resume is refused. If the app reports a control but not that it is secure, only system secure input can reveal a password field.
 - **Screen Recording:** the permission check may lag behind (17), so error -3801 from a screenshot suspends too.
 - **A closed window** that macOS keeps in its window list is recognised by its accessibility element having become invalid. The element is looked up from the first check on, even while another app is active. If the window closes before it could be identified, the guard looks for its frame among the windows the app still reports; a window on another desktop may be missing there and be called closed until it is back on screen.
 - **Panels of other apps** that take the keyboard without becoming the active app, such as Spotlight, are noticed only if they overlap the selected window, are at the menu level or turn on secure input.
+
+## Menus, sheets and dialogs during a recording
+
+`crates/platform/src/guard/tie.rs` decides what is tied to the selected window. **Tested only with a stand-in for macOS**; see MS-01 to MS-14 in the checklist. A window in front is tied only if all of this holds:
+
+1. The window list says that it belongs to the selected app's process.
+2. Lookups at up to five places in it, where nothing covers it, each find an element of that same process. This rules out security prompts, which other processes show, also inside a sheet. It rules out other remote content too, such as Open and Save panels and web pages in a sheet.
+3. Following `AXParent` from the first of them passes an `AXMenu`, `AXSheet` or `AXWindow` and ends at the selected window.
+4. That element's frame matches the window's within 10 points on each side. This is a guess at the margin of a menu; if it is too small, menus suspend.
+
+- **Menus of the menu bar** have no window among their parents, so they suspend.
+- **Opening:** the window list can show something before Accessibility does, or while it still moves. If the only doubt is about the selected app's own windows, the guard looks again for up to 0.25 seconds before it suspends. Screenshots and clicks are refused in that time.
+- **A press that opens a menu:** the menu can be there before the lookup. The event's window field tells what was pressed, and then the control above the menu is described. Without that field, a press where the menu and its control overlap is marked incomplete.
+- **Images:** each window is captured alone and put together in memory, at its place on screen. No area of the screen is ever captured, so another window cannot appear, and gaps are transparent. The list of windows must be the same before and after. This was chosen over the display filter (7), which works on one display only.
 
 ## Clicks during a recording
 
@@ -109,7 +126,7 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 
 `Camera` in `crates/platform/src/screenshot.rs` takes them, `crates/app/src/sampling.rs` decides when, and `crates/engine/src/frames.rs` decides which are evidence. The camera ran on a real Mac through the probe (18, 19). **A whole recording with screenshots has not**, because that needs Accessibility and Input Monitoring; see SS-01 to SS-10 in the checklist.
 
-- **Position:** the window's frame is read before and after each screenshot. If it changed, or its size is not what ScreenCaptureKit reports, there is no image.
+- **Position:** the frames of the window and of what is tied to it are read before and after each screenshot. The window's own corner is stored beside the image's, because targets are relative to the window. If it changed, or its size is not what ScreenCaptureKit reports, there is no image.
 - **Time:** the time at which macOS took the image within the call is not known, so both ends are stored. Each rule uses the end that could break it.
 - **Presses:** a press counts from the time in the event, if that is plausible, not from when it was delivered. The header says only "roughly, nanoseconds since startup".
 - **Presses not looked up yet:** no click is given its image from after while one is waiting, and only 250 ms after the image was taken.
@@ -156,6 +173,6 @@ No fallback captures more than the user selected, or switches to another API.
 | Accessibility as a whole is unavailable, so secure fields cannot be checked (14) | Suspend; take no screenshot |
 | Secure field focused, or system secure input on (10, 12) | Suspend; discard the interaction and capture no popup |
 | Ownership of a new window is unknown, or two windows share a frame (15) | Suspend; capture nothing from it |
-| A context menu cannot be tied to its window (15) | Treat it as unknown ownership: suspend |
+| A menu, sheet or dialog cannot be tied to its window (15) | Treat it as unknown ownership: suspend |
 | A revocation check is slow or returns an old answer (17) | Suspend on the first API error, and require an explicit Resume |
 | Scale or display position is wrong (18, 20) | Mark the highlight or image unavailable on that display |

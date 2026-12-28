@@ -276,6 +276,7 @@ mod tests {
                     origin: ScreenPoint { x: 0.0, y: 0.0 },
                     scale: 1.0,
                 },
+                window: ScreenPoint { x: 0.0, y: 0.0 },
                 pixels: vec![shows; 4],
             },
             taken_from_ms: from,
