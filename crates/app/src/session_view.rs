@@ -1,0 +1,264 @@
+//! One opened demonstration.
+
+use demonstral_engine::{Interruption, SessionState};
+use demonstral_storage::{MissingAsset, Result, Session, SessionId, SessionStore};
+use gpui::{AnyElement, Context, Div, EventEmitter, Role, Task, Window, div, prelude::*, px, text};
+
+use crate::{
+    library::recording_availability,
+    theme::{self, TOKENS},
+    ui,
+};
+
+pub enum SessionViewEvent {
+    Closed,
+}
+
+pub struct SessionView {
+    /// `None` until loading finishes.
+    session: Option<Result<Session>>,
+    _load: Task<()>,
+}
+
+impl EventEmitter<SessionViewEvent> for SessionView {}
+
+impl SessionView {
+    pub fn new(store: SessionStore, id: SessionId, cx: &mut Context<Self>) -> Self {
+        let load = cx.background_spawn(async move { store.open(id) });
+        Self {
+            session: None,
+            _load: cx.spawn(async move |this, cx| {
+                let session = load.await;
+                this.update(cx, |this, cx| {
+                    this.session = Some(session);
+                    cx.notify();
+                })
+                .ok();
+            }),
+        }
+    }
+
+    fn session(&self, session: &Session, cx: &Context<Self>) -> Div {
+        let colors = theme::colors(cx);
+        let details = format!(
+            "{} · {}",
+            ui::format_time(session.modified),
+            ui::format_size(session.size)
+        );
+        let goal = session.workflow.goal.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(24.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(ui::heading("title", 1, session.summary.name.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x(px(12.))
+                            .child(text!(ui::state_label(session.summary.state)))
+                            .child(
+                                div()
+                                    .font_family(TOKENS.font.mono.family.clone())
+                                    .text_color(colors.muted)
+                                    .child(text!(details)),
+                            ),
+                    ),
+            )
+            .children(
+                problems(session)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (lead, message))| {
+                        ui::notice(("problem", index), lead, message, cx)
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(ui::heading("goal", 2, "Goal"))
+                    .child(match goal {
+                        Some(goal) => div().child(text!(goal)),
+                        None => div()
+                            .text_color(colors.muted)
+                            .child(text!("Not specified yet.")),
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(ui::heading("steps", 2, "Steps"))
+                    .child(steps(session, cx)),
+            )
+    }
+}
+
+fn steps(session: &Session, cx: &Context<SessionView>) -> AnyElement {
+    let colors = theme::colors(cx);
+    let steps = session.workflow.steps();
+    if steps.is_empty() {
+        return div()
+            .max_w(px(640.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(
+                no_steps(session.summary.state, session.journal.events.len())
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, line)| {
+                        div()
+                            .when(index > 0, |line| line.text_color(colors.muted))
+                            .child(text!(id = ("empty", index), line))
+                    }),
+            )
+            .into_any_element();
+    }
+    div()
+        .id("step-list")
+        .role(Role::List)
+        .aria_label("Steps")
+        .children(steps.iter().enumerate().map(|(index, step)| {
+            div()
+                .id(("step", index))
+                .role(Role::ListItem)
+                .flex()
+                .gap(px(16.))
+                .py(px(12.))
+                .border_t_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(TOKENS.font.mono.family.clone())
+                        .text_color(colors.muted)
+                        .child(text!(id = "id", step.id.to_string())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text!(id = "instruction", step.instruction.clone())),
+                )
+        }))
+        .into_any_element()
+}
+
+/// What to say when there are no steps, and what to do about it.
+fn no_steps(state: SessionState, events: usize) -> [String; 2] {
+    if events > 0 {
+        return [
+            "No steps yet.".into(),
+            format!(
+                "{} saved, but not turned into steps.",
+                ui::count(events, "recorded event is", "recorded events are")
+            ),
+        ];
+    }
+    match state {
+        SessionState::Draft | SessionState::Ready => [
+            "No steps yet. They appear here once you record the task.".into(),
+            recording_availability().into(),
+        ],
+        _ => [
+            "This recording has no steps.".into(),
+            "Nothing was recorded, so there is nothing to review or export. Create a new \
+             demonstration to try again."
+                .into(),
+        ],
+    }
+}
+
+/// Everything about the recording that is incomplete, as a heading and an explanation.
+fn problems(session: &Session) -> Vec<(&'static str, String)> {
+    let mut problems = Vec::new();
+    if let Some(cause) = session.summary.interruption {
+        let cause = match cause {
+            Interruption::UnexpectedExit => "Demonstral closed before the recording was stopped.",
+            Interruption::StorageFailure => {
+                "The recording stopped because it could not be saved. Check that the disk has \
+                 free space."
+            }
+        };
+        let mut message = format!(
+            "{cause} Everything saved up to that point is here. Recording cannot be continued."
+        );
+        if session.journal.ignored_last_record {
+            message.push_str(" The last entry was only partly written and has been left out.");
+        }
+        problems.push(("Recording interrupted", message));
+    }
+    if !session.missing_assets.is_empty() {
+        let list: Vec<_> = session
+            .missing_assets
+            .iter()
+            .map(describe_missing)
+            .collect();
+        problems.push((
+            "Screenshots missing",
+            format!("Not found on disk: {}.", list.join("; ")),
+        ));
+    }
+    problems
+}
+
+fn describe_missing(asset: &MissingAsset) -> String {
+    if asset.used_by.is_empty() {
+        return format!("{} (not used by any event)", asset.id);
+    }
+    let events: Vec<_> = asset.used_by.iter().map(ToString::to_string).collect();
+    format!("{} (used by {})", asset.id, events.join(", "))
+}
+
+impl Render for SessionView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match &self.session {
+            None => div(),
+            Some(Ok(session)) => self.session(session, cx),
+            Some(Err(error)) => div()
+                .flex()
+                .flex_col()
+                .gap(px(24.))
+                .child(ui::heading("title", 1, "Can't open this demonstration"))
+                .child(ui::notice(
+                    "problem",
+                    "Nothing has been changed",
+                    error.to_string(),
+                    cx,
+                )),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(24.))
+            .child(
+                ui::secondary_button(
+                    "back",
+                    "Back to library",
+                    cx,
+                    cx.listener(|_, _, _, cx| cx.emit(SessionViewEvent::Closed)),
+                )
+                .aria_keyshortcuts("Escape")
+                .debug_selector(|| "back".into()),
+            )
+            .child(content.w_full())
+    }
+}
+
+#[cfg(test)]
+impl SessionView {
+    /// Whether the session could be opened, once loading has finished.
+    pub fn opened(&self) -> Option<bool> {
+        self.session.as_ref().map(|session| session.is_ok())
+    }
+}

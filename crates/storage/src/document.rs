@@ -1,0 +1,152 @@
+//! The two editable JSON documents in a session folder: `session.json` and
+//! `workflow.json`. Each starts with its own schema version.
+
+use std::{
+    fs, io,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use demonstral_engine::{Interruption, SessionAction, SessionState};
+use demonstral_model::Workflow;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{
+    SessionId,
+    error::{Error, Result, While},
+    files,
+};
+
+/// Version of the session folder: `session.json`, the journal and the asset layout.
+const SESSION_VERSION: u32 = 1;
+const WORKFLOW_VERSION: u32 = 1;
+
+const SESSION_FILE: &str = "session.json";
+const WORKFLOW_FILE: &str = "workflow.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecord {
+    pub id: SessionId,
+    pub name: String,
+    created_at_ms: u64,
+    pub modified_at_ms: u64,
+    pub state: SessionState,
+    /// Set once if recording ended unexpectedly, and kept through review and export.
+    pub interruption: Option<Interruption>,
+}
+
+impl SessionRecord {
+    pub fn new(name: String) -> Self {
+        let now = to_ms(SystemTime::now());
+        Self {
+            id: SessionId::random(),
+            name,
+            created_at_ms: now,
+            modified_at_ms: now,
+            state: SessionState::Draft,
+            interruption: None,
+        }
+    }
+
+    /// The record after `action`, not yet saved.
+    pub fn after(&self, action: SessionAction) -> Result<Self> {
+        let mut next = self.clone();
+        next.state = self.state.after(action)?;
+        next.modified_at_ms = to_ms(SystemTime::now());
+        if let SessionAction::Interrupt(cause) = action {
+            next.interruption = Some(cause);
+        }
+        Ok(next)
+    }
+
+    pub fn read(dir: &Path) -> Result<Self> {
+        let record: Self = read(dir, SESSION_FILE, SESSION_VERSION)?;
+        if dir.file_name() != Some(record.id.to_string().as_ref()) {
+            return Err(Error::Damaged(format!(
+                "{SESSION_FILE} belongs to another session"
+            )));
+        }
+        Ok(record)
+    }
+
+    pub fn write(&self, dir: &Path) -> Result<()> {
+        write(dir, SESSION_FILE, SESSION_VERSION, self).doing("save the session")
+    }
+}
+
+pub fn read_workflow(dir: &Path) -> Result<Workflow> {
+    let workflow: Workflow = read(dir, WORKFLOW_FILE, WORKFLOW_VERSION)?;
+    if !workflow.has_consistent_ids() {
+        return Err(Error::Damaged(format!(
+            "{WORKFLOW_FILE} has conflicting step IDs"
+        )));
+    }
+    Ok(workflow)
+}
+
+pub fn write_workflow(dir: &Path, workflow: &Workflow) -> Result<()> {
+    write(dir, WORKFLOW_FILE, WORKFLOW_VERSION, workflow).doing("save the steps")
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Versioned<T> {
+    schema_version: u32,
+    #[serde(flatten)]
+    content: T,
+}
+
+fn read<T: DeserializeOwned>(dir: &Path, name: &str, supported: u32) -> Result<T> {
+    let bytes = match fs::read(dir.join(name)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(Error::Damaged(format!("{name} is missing")));
+        }
+        result => result.doing("read the session")?,
+    };
+    // The version comes first: a newer document need not have the shape we expect.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Version {
+        schema_version: u32,
+    }
+    let Version { schema_version } =
+        serde_json::from_slice(&bytes).map_err(|error| unreadable(name, &error))?;
+    if schema_version > supported {
+        return Err(Error::NewerVersion {
+            found: schema_version,
+            supported,
+        });
+    }
+    if schema_version == 0 {
+        return Err(Error::Damaged(format!("{name} has no valid version")));
+    }
+    let document: Versioned<T> =
+        serde_json::from_slice(&bytes).map_err(|error| unreadable(name, &error))?;
+    Ok(document.content)
+}
+
+fn write<T: Serialize>(dir: &Path, name: &str, version: u32, content: &T) -> io::Result<()> {
+    let mut json = serde_json::to_vec_pretty(&Versioned {
+        schema_version: version,
+        content,
+    })?;
+    json.push(b'\n');
+    files::replace(dir, name, &json)
+}
+
+/// Gives only the position: serde's own message can quote the user's text.
+fn unreadable(name: &str, error: &serde_json::Error) -> Error {
+    Error::Damaged(format!("{name} is not readable at line {}", error.line()))
+}
+
+pub fn to_ms(time: SystemTime) -> u64 {
+    let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX)
+}
+
+pub fn from_ms(ms: u64) -> SystemTime {
+    UNIX_EPOCH
+        .checked_add(Duration::from_millis(ms))
+        .unwrap_or(UNIX_EPOCH)
+}

@@ -27,6 +27,20 @@ Build with `./scripts/bundle`, then open `target/release/Demonstral.app` from Fi
 | SH-08 | VoiceOver reads the logo, headings and text in order | not yet verified | | | | |
 | SH-09 | The app opens on macOS 14, the declared minimum | not yet verified | | | | |
 
+## Library and sessions
+
+Sessions are kept in `~/Library/Application Support/Demonstral/Sessions`.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| LB-01 | New demonstration needs a name but not a goal, and the draft is still listed after quitting and reopening | not yet verified | | | | |
+| LB-02 | The most recently changed demonstration is first, with the right name, local time, state and size | not yet verified | | | | |
+| LB-03 | Delete asks first; Return and Escape do not delete; confirming removes the session's folder | not yet verified | | | | |
+| LB-04 | Everything works using only the keyboard, with visible focus: Tab, Shift-Tab, Return, Space, Escape and Command-N | not yet verified | | | | |
+| LB-05 | Text fields accept accents, emoji, dictation and an input method such as Japanese, and long text scrolls | not yet verified | | | | |
+| LB-06 | After putting `{` in one session's `session.json`, that session is explained and the others still open | not yet verified | | | | |
+| LB-07 | VoiceOver reads the list, buttons, text fields and the delete prompt | not yet verified | | | | |
+
 ## Fixture app
 
 Build and launch with `./scripts/fixture`. The controls are described in [`fixture/README.md`](../fixture/README.md).

@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use gpui::{Rgba, WindowAppearance, rgb};
+use gpui::{App, Global, Rgba, WindowAppearance, rgb};
 use serde::{Deserialize, Deserializer, de::Error};
 
 pub static TOKENS: LazyLock<Tokens> = LazyLock::new(|| {
@@ -16,6 +16,7 @@ pub struct Tokens {
     color: Colors,
     pub font: Fonts,
     pub type_size: TypeSizes,
+    pub radius: Radii,
 }
 
 #[derive(Deserialize)]
@@ -25,15 +26,25 @@ struct Colors {
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Palette {
     #[serde(deserialize_with = "hex_color")]
     pub background: Rgba,
+    #[serde(deserialize_with = "hex_color")]
+    pub surface: Rgba,
     #[serde(deserialize_with = "hex_color")]
     pub foreground: Rgba,
     #[serde(deserialize_with = "hex_color")]
     pub muted: Rgba,
     #[serde(deserialize_with = "hex_color")]
     pub border: Rgba,
+    #[serde(deserialize_with = "hex_color")]
+    pub primary: Rgba,
+    #[serde(deserialize_with = "hex_color")]
+    pub primary_foreground: Rgba,
+    /// Links, selection and keyboard focus.
+    #[serde(deserialize_with = "hex_color")]
+    pub link: Rgba,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +66,23 @@ pub struct TypeSizes {
     pub body_large: f32,
     pub subhead: f32,
     pub heading: f32,
+}
+
+#[derive(Deserialize)]
+pub struct Radii {
+    pub control: f32,
+    pub panel: f32,
+}
+
+/// The appearance every screen draws with, kept up to date by `Workspace`.
+#[derive(Clone, Copy)]
+pub struct CurrentAppearance(pub WindowAppearance);
+
+impl Global for CurrentAppearance {}
+
+/// The palette for the current appearance.
+pub fn colors(cx: &App) -> &'static Palette {
+    palette(cx.global::<CurrentAppearance>().0)
 }
 
 pub fn is_dark(appearance: WindowAppearance) -> bool {

@@ -1032,12 +1032,18 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 name = "demonstral-app"
 version = "0.1.0"
 dependencies = [
+ "demonstral-engine",
+ "demonstral-model",
  "demonstral-platform",
+ "demonstral-storage",
  "gpui",
  "gpui_platform",
  "gpui_platform_apple",
+ "jiff",
  "serde",
  "serde_json",
+ "tempfile",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -1050,6 +1056,10 @@ dependencies = [
 [[package]]
 name = "demonstral-engine"
 version = "0.1.0"
+dependencies = [
+ "demonstral-model",
+ "serde",
+]
 
 [[package]]
 name = "demonstral-exporter"
@@ -1061,6 +1071,10 @@ dependencies = [
 [[package]]
 name = "demonstral-model"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "demonstral-platform"
@@ -1083,6 +1097,14 @@ version = "0.1.0"
 [[package]]
 name = "demonstral-storage"
 version = "0.1.0"
+dependencies = [
+ "demonstral-engine",
+ "demonstral-model",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
 
 [[package]]
 name = "deranged"

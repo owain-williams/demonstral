@@ -2,30 +2,45 @@
 
 mod assets;
 mod library;
+mod new_demonstration;
+mod session_view;
+mod text_input;
 mod theme;
+mod ui;
+mod workspace;
 
 use gpui::{
     App, Bounds, KeyBinding, Menu, MenuItem, QuitMode, TitlebarOptions, WindowBounds,
     WindowOptions, actions, prelude::*, px, size,
 };
 
-use crate::{assets::BrandAssets, library::Library};
+use demonstral_storage::{SessionStore, sessions_dir};
+
+use crate::{assets::BrandAssets, workspace::Workspace};
 
 actions!(demonstral, [Quit]);
 
 fn main() {
+    let Some(home) = std::env::home_dir() else {
+        eprintln!("Demonstral could not find your home folder, where it keeps recordings.");
+        std::process::exit(1);
+    };
+    let store = SessionStore::new(sessions_dir(&home));
+
     gpui_platform::application()
         .with_assets(BrandAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             cx.text_system()
                 .add_fonts(assets::fonts())
                 .expect("the bundled fonts are checked by a test");
 
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            bind_keys(cx);
             cx.set_menus([
-                Menu::new("Demonstral").items([MenuItem::action("Quit Demonstral", Quit)])
+                Menu::new("Demonstral").items([MenuItem::action("Quit Demonstral", Quit)]),
+                Menu::new("File").items([MenuItem::action("New Demonstration", workspace::New)]),
             ]);
 
             let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
@@ -39,7 +54,7 @@ fn main() {
                     }),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| Library::new(window, cx)),
+                move |window, cx| cx.new(|cx| Workspace::new(store, window, cx)),
             );
             cx.spawn(async move |cx| {
                 if let Err(error) = opening.await {
@@ -50,4 +65,10 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+fn bind_keys(cx: &mut App) {
+    cx.bind_keys(workspace::key_bindings());
+    cx.bind_keys(text_input::key_bindings());
+    cx.bind_keys(new_demonstration::key_bindings());
 }

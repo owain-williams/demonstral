@@ -1,0 +1,276 @@
+//! Writing a session while it is being recorded.
+
+use std::{io::Write, path::PathBuf};
+
+use demonstral_engine::{Action, Event, EventSequence, Interruption, SessionAction, SessionState};
+use demonstral_model::{AssetId, EventId};
+
+use crate::{
+    ASSETS_DIR,
+    document::SessionRecord,
+    error::{Error, Result, While},
+    files,
+    journal::{Asset, JOURNAL_FILE, JournalWriter, Record},
+};
+
+/// The only way to add events to a session. Holds the session's lock, so there is at
+/// most one per session across all processes.
+///
+/// Every method syncs to disk, so call it away from input callbacks and the UI thread.
+/// If saving fails, the recording ends as interrupted and accepts nothing more.
+/// Dropping it without `finish` also leaves the session interrupted.
+pub struct Recording {
+    dir: PathBuf,
+    record: SessionRecord,
+    journal: JournalWriter,
+    events: EventSequence,
+    last_asset: u64,
+}
+
+impl Recording {
+    /// Takes the lock before the session is marked as recording, so anyone who sees an
+    /// active session can tell from the lock whether it is live.
+    pub(crate) fn start(dir: PathBuf) -> Result<Self> {
+        let journal = JournalWriter::open(&dir)?;
+        let record = SessionRecord::read(&dir)?.after(SessionAction::Start)?;
+        // Event IDs start at 1, so adding to earlier records would make them unreadable.
+        if !journal.is_empty() {
+            return Err(Error::Damaged(format!(
+                "{JOURNAL_FILE} already has recorded events"
+            )));
+        }
+        record.write(&dir)?;
+        Ok(Self {
+            dir,
+            record,
+            journal,
+            events: EventSequence::default(),
+            last_asset: 0,
+        })
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.record.state
+    }
+
+    /// Saves an event and returns its ID once it is durable. `at_ms` is monotonic time
+    /// since the recording started.
+    pub fn append(
+        &mut self,
+        at_ms: u64,
+        action: Action,
+        evidence: Vec<AssetId>,
+    ) -> Result<EventId> {
+        self.require_recording()?;
+        let id = self.events.next_id();
+        let saved = self.journal.append(&Record::Event(Event {
+            id,
+            at_ms,
+            action,
+            evidence,
+        }));
+        self.stop_on_failure(saved.doing("save an event"))?;
+        Ok(id)
+    }
+
+    /// Saves a PNG and returns its ID, for use as an event's evidence.
+    pub fn save_image(&mut self, png: &[u8]) -> Result<AssetId> {
+        self.require_recording()?;
+        self.last_asset += 1;
+        let id = AssetId(self.last_asset);
+        let path = format!("{ASSETS_DIR}/{id}.png");
+        let file = self.dir.join(&path);
+        let saved = files::create_private_file(&file)
+            .and_then(|mut file| {
+                file.write_all(png)?;
+                file.sync_all()
+            })
+            .and_then(|()| files::sync_dir(&self.dir.join(ASSETS_DIR)))
+            .and_then(|()| self.journal.append(&Record::Asset(Asset { id, path })));
+        if saved.is_err() {
+            // The journal does not mention it, so nothing would ever remove it.
+            let _ = std::fs::remove_file(&file);
+        }
+        self.stop_on_failure(saved.doing("save an image"))?;
+        Ok(id)
+    }
+
+    /// Pauses, suspends or resumes. An action that is not allowed changes nothing.
+    pub fn transition(&mut self, action: SessionAction) -> Result<()> {
+        let next = self.record.after(action)?;
+        let saved = next.write(&self.dir);
+        self.stop_on_failure(saved)?;
+        self.record = next;
+        Ok(())
+    }
+
+    /// Stops recording and leaves the session ready for review.
+    pub fn finish(mut self) -> Result<()> {
+        if self.record.state != SessionState::Stopping {
+            self.transition(SessionAction::Stop)?;
+        }
+        self.transition(SessionAction::FinishStopping)
+    }
+
+    fn require_recording(&self) -> Result<()> {
+        match self.record.state {
+            SessionState::Recording => Ok(()),
+            state => Err(Error::WrongTime(state)),
+        }
+    }
+
+    fn stop_on_failure(&mut self, saved: Result<()>) -> Result<()> {
+        if saved.is_err()
+            && let Ok(interrupted) = self
+                .record
+                .after(SessionAction::Interrupt(Interruption::StorageFailure))
+        {
+            // The disk may refuse this as well. The session is then found to be
+            // interrupted when it is next read, because nobody holds its lock.
+            let _ = interrupted.write(&self.dir);
+            self.record = interrupted;
+        }
+        saved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::{self, Permissions},
+        io,
+        os::unix::fs::PermissionsExt,
+    };
+
+    use super::*;
+    use crate::{SessionStore, journal::Sink, tests::ready_session};
+
+    /// A disk with room for `free` more bytes.
+    struct FullDisk {
+        sink: Box<dyn Sink>,
+        free: usize,
+        can_truncate: bool,
+    }
+
+    impl Sink for FullDisk {
+        fn write_durably(&mut self, bytes: &[u8]) -> io::Result<()> {
+            let fits = bytes.len().min(self.free);
+            self.free -= fits;
+            self.sink.write_durably(&bytes[..fits])?;
+            if fits < bytes.len() {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        }
+
+        fn truncate(&mut self, length: u64) -> io::Result<()> {
+            if !self.can_truncate {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            self.sink.truncate(length)
+        }
+    }
+
+    fn checkpoint() -> Action {
+        Action::Checkpoint { label: None }
+    }
+
+    #[test]
+    fn a_full_disk_stops_the_recording_and_keeps_what_was_saved() {
+        for can_truncate in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let store = SessionStore::new(root.path());
+            let id = ready_session(&store);
+            let mut recording = store.start_recording(id).unwrap();
+            recording.journal.wrap(|sink| {
+                Box::new(FullDisk {
+                    sink,
+                    free: 1000,
+                    can_truncate,
+                })
+            });
+
+            let mut saved = Vec::new();
+            let error = loop {
+                match recording.append(saved.len() as u64, checkpoint(), vec![]) {
+                    Ok(event) => saved.push(event),
+                    Err(error) => break error,
+                }
+            };
+            assert!(
+                matches!(&error, Error::Io(_, e) if e.kind() == io::ErrorKind::StorageFull),
+                "{error:?}"
+            );
+            assert!(saved.len() > 1);
+            assert_eq!(recording.state(), SessionState::Interrupted);
+            // Nothing more is accepted, even if space has been freed since.
+            let stopped = Error::WrongTime(SessionState::Interrupted).to_string();
+            let append = recording.append(99, checkpoint(), vec![]);
+            assert_eq!(append.unwrap_err().to_string(), stopped);
+            assert_eq!(
+                recording.save_image(b"png").unwrap_err().to_string(),
+                stopped
+            );
+            assert!(recording.transition(SessionAction::Resume).is_err());
+            drop(recording);
+
+            let session = store.open(id).unwrap();
+            let events: Vec<_> = session.journal.events.iter().map(|e| e.id).collect();
+            assert_eq!(events, saved);
+            assert_eq!(session.journal.ignored_last_record, !can_truncate);
+            assert_eq!(session.summary.state, SessionState::Interrupted);
+            assert_eq!(
+                session.summary.interruption,
+                Some(Interruption::StorageFailure)
+            );
+        }
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_written_stops_the_recording() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(root.path());
+        let id = ready_session(&store);
+        let mut recording = store.start_recording(id).unwrap();
+        let event = recording.append(1, checkpoint(), vec![]).unwrap();
+
+        let assets = recording.dir.join(ASSETS_DIR);
+        fs::set_permissions(&assets, Permissions::from_mode(0o500)).unwrap();
+        assert!(matches!(recording.save_image(b"png"), Err(Error::Io(..))));
+        fs::set_permissions(&assets, Permissions::from_mode(0o700)).unwrap();
+
+        assert!(recording.append(2, checkpoint(), vec![]).is_err());
+        drop(recording);
+        let session = store.open(id).unwrap();
+        assert_eq!(session.journal.events[0].id, event);
+        assert_eq!(session.summary.state, SessionState::Interrupted);
+    }
+
+    #[test]
+    fn a_state_change_that_cannot_be_saved_stops_the_recording() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(root.path());
+        let id = ready_session(&store);
+        let mut recording = store.start_recording(id).unwrap();
+        recording.append(1, checkpoint(), vec![]).unwrap();
+
+        let dir = recording.dir.clone();
+        fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
+        assert!(recording.transition(SessionAction::Pause).is_err());
+        assert!(recording.append(2, checkpoint(), vec![]).is_err());
+        drop(recording);
+
+        // Not even the interruption could be written, but it is recognised and the saved
+        // event is readable, both while the folder is still unwritable and afterwards.
+        for (mode, saved_state) in [
+            (0o500, SessionState::Recording),
+            (0o700, SessionState::Interrupted),
+        ] {
+            fs::set_permissions(&dir, Permissions::from_mode(mode)).unwrap();
+            let session = store.open(id).unwrap();
+            assert_eq!(session.journal.events.len(), 1);
+            assert_eq!(session.summary.state, SessionState::Interrupted);
+            assert_eq!(SessionRecord::read(&dir).unwrap().state, saved_state);
+        }
+    }
+}
