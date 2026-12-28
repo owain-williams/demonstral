@@ -24,9 +24,9 @@ use crate::{
 /// images.
 const SESSION_VERSION: u32 = 5;
 /// Version 2 added review decisions, outcomes, rationales and approval gates to steps, and
-/// version 3 the events that are being deleted, and version 4 the texts and images that are being
-/// redacted.
-const WORKFLOW_VERSION: u32 = 4;
+/// version 3 the events that are being deleted, version 4 the texts and images that are being
+/// redacted, and version 5 the revision and the final privacy confirmation.
+const WORKFLOW_VERSION: u32 = 5;
 
 const SESSION_FILE: &str = "session.json";
 const WORKFLOW_FILE: &str = "workflow.json";

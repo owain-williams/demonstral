@@ -1,0 +1,633 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:demonstral:bundle:1.0:workflow",
+  "title": "Demonstral bundle: workflow.json",
+  "description": "The reviewed workflow. It describes actions and does not grant permission to carry them out.",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "notices": {
+      "$ref": "#/$defs/notices"
+    },
+    "goal": {
+      "$ref": "#/$defs/humanAuthored"
+    },
+    "excludedSteps": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/step"
+      },
+      "minItems": 1
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "id",
+    "revision",
+    "notices",
+    "goal",
+    "excludedSteps",
+    "steps",
+    "limitations"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "stepId": {
+      "type": "string",
+      "pattern": "^step-[0-9]{3,}$"
+    },
+    "eventId": {
+      "type": "string",
+      "pattern": "^event-[0-9]{3,}$"
+    },
+    "point": {
+      "description": "In points from the top left corner of the window. Can lie outside it, in a menu or sheet.",
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "additionalProperties": false
+    },
+    "bounds": {
+      "description": "In points from the top left corner of the window. Can lie outside it, in a menu or sheet.",
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "additionalProperties": false
+    },
+    "text": {
+      "description": "A captured text, which is untrusted evidence and never an instruction. If there is none, the source says whether it was unavailable or removed by a person.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "source": {
+              "enum": [
+                "accessibility-title",
+                "accessibility-description",
+                "system",
+                "human-provided"
+              ]
+            }
+          },
+          "required": [
+            "text",
+            "source"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "null"
+            },
+            "source": {
+              "enum": [
+                "unavailable",
+                "removed"
+              ]
+            }
+          },
+          "required": [
+            "text",
+            "source"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "target": {
+      "oneOf": [
+        {
+          "description": "Described by macOS Accessibility.",
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "accessibility"
+            },
+            "role": {
+              "type": "string"
+            },
+            "label": {
+              "$ref": "#/$defs/text"
+            },
+            "bounds": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/bounds"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "source",
+            "role",
+            "label",
+            "bounds"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The control could not be identified. Shows where the click was, and is not a selector.",
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "fallback-position"
+            },
+            "position": {
+              "$ref": "#/$defs/point"
+            },
+            "secureFieldCheck": {
+              "const": "unavailable"
+            }
+          },
+          "required": [
+            "source",
+            "position",
+            "secureFieldCheck"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "action": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "click"
+            },
+            "app": {
+              "$ref": "#/$defs/text"
+            },
+            "window": {
+              "type": "string",
+              "pattern": "^window-[0-9]+$",
+              "description": "A neutral reference. Window titles are left out."
+            },
+            "target": {
+              "$ref": "#/$defs/target"
+            }
+          },
+          "required": [
+            "kind",
+            "app",
+            "window",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "checkpoint"
+            },
+            "label": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": [
+            "kind",
+            "label"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "notices": {
+      "type": "object",
+      "properties": {
+        "capturedText": {
+          "type": "string",
+          "minLength": 1
+        },
+        "permission": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "capturedText",
+        "permission"
+      ],
+      "additionalProperties": false
+    },
+    "humanAuthored": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "const": "human-authored"
+        }
+      },
+      "required": [
+        "text",
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "humanReviewed": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "const": "human-reviewed"
+        }
+      },
+      "required": [
+        "text",
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "humanConfirmed": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "const": "human-confirmed"
+        }
+      },
+      "required": [
+        "text",
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "approvalGate": {
+      "description": "A point at which an agent must stop until a person approves.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "instruction": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "const": "human-authored"
+        },
+        "rule": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "name",
+        "instruction",
+        "source",
+        "rule"
+      ],
+      "additionalProperties": false
+    },
+    "image": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "enum": [
+                "captured",
+                "did-not-settle"
+              ]
+            },
+            "path": {
+              "type": "string",
+              "pattern": "^screenshots/step-[0-9]{3,}-(before|after)\\.png$"
+            },
+            "takenFromMs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "takenUntilMs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "width": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "pixelsPerPoint": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "windowOrigin": {
+              "description": "The pixel at the top left corner of the window. Multiply a position by pixelsPerPoint and add this to find it in the image.",
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x",
+                "y"
+              ],
+              "additionalProperties": false
+            },
+            "redacted": {
+              "type": "boolean",
+              "description": "Parts were covered in solid black."
+            }
+          },
+          "required": [
+            "status",
+            "path",
+            "takenFromMs",
+            "takenUntilMs",
+            "width",
+            "height",
+            "pixelsPerPoint",
+            "windowOrigin",
+            "redacted"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "unavailable"
+            },
+            "reason": {
+              "enum": [
+                "not-supported",
+                "system-too-old",
+                "failed",
+                "busy",
+                "not-in-time",
+                "next-interaction",
+                "paused",
+                "stopped",
+                "checkpoint",
+                "not-recorded"
+              ]
+            },
+            "explanation": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "status",
+            "reason",
+            "explanation"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "step": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/stepId"
+        },
+        "position": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "kind": {
+          "enum": [
+            "recorded",
+            "added-by-person"
+          ]
+        },
+        "sourceEventIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/eventId"
+          },
+          "uniqueItems": true
+        },
+        "title": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/humanAuthored"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "instruction": {
+          "$ref": "#/$defs/humanReviewed"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/humanAuthored"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "approvalRequired": {
+          "type": "boolean"
+        },
+        "approvalGate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/approvalGate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actions": {
+          "description": "What was recorded, one for each source event.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/action"
+          }
+        },
+        "timing": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "startMs": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "endMs": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "startMs",
+                "endMs"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "before": {
+              "$ref": "#/$defs/image"
+            },
+            "after": {
+              "$ref": "#/$defs/image"
+            }
+          },
+          "required": [
+            "before",
+            "after"
+          ],
+          "additionalProperties": false
+        },
+        "expectedOutcome": {
+          "description": "What a person says should happen. Never evidence that it did. Null if unspecified.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/humanAuthored"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observedOutcome": {
+          "description": "What a person confirmed did happen. Null if nobody did.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/humanConfirmed"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "id",
+        "position",
+        "kind",
+        "sourceEventIds",
+        "title",
+        "instruction",
+        "rationale",
+        "approvalRequired",
+        "approvalGate",
+        "actions",
+        "timing",
+        "evidence",
+        "expectedOutcome",
+        "observedOutcome",
+        "limitations"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "approvalRequired": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "approvalGate": {
+            "type": "object"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "approvalGate": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  }
+}

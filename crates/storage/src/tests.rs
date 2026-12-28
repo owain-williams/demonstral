@@ -391,7 +391,7 @@ fn unreadable_sessions_are_explained_and_left_unchanged() {
     };
     let newer = r#""schemaVersion": 99"#;
     let session = r#""schemaVersion": 5"#;
-    let workflow = r#""schemaVersion": 4"#;
+    let workflow = r#""schemaVersion": 5"#;
     let cases = [
         (damage("session.json", "{", ""), "session.json", true),
         (
@@ -1205,4 +1205,54 @@ fn a_record_that_was_cut_short_does_not_keep_what_was_removed() {
             assert_eq!(session.journal.events.len(), 2);
         }
     }
+}
+
+#[test]
+fn only_what_was_exported_is_marked_as_completed() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_private_image(&store, true);
+    let state = || store.open(id).unwrap().summary.state;
+    let exported = store.open(id).unwrap().workflow;
+    let mut later = exported.clone();
+    later.set_goal("Another goal");
+    store.save_workflow(id, &later).unwrap();
+    let refused = store.mark_exported(id, &exported);
+    assert!(matches!(refused, Err(Error::ChangedSinceExport)));
+    assert_eq!(state(), SessionState::Review);
+    // The second time it is completed already.
+    for _ in 0..2 {
+        store.mark_exported(id, &later).unwrap();
+        assert_eq!(state(), SessionState::Completed);
+    }
+    store.save_workflow(id, &later).unwrap();
+    assert_eq!(state(), SessionState::Review);
+}
+
+#[test]
+fn a_clean_image_has_the_pixels_and_nothing_else() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = ready_session(&store);
+    let pixels = [9, 8, 7, 255].repeat(6);
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(&mut file, 3, 2);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder
+        .add_text_chunk("Comment".into(), SECRET.into())
+        .unwrap();
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&pixels).unwrap();
+    writer.finish().unwrap();
+    file.extend(SECRET.as_bytes());
+    let mut recording = store.start_recording(id).unwrap();
+    recording.save_image(&file).unwrap();
+    recording.finish(9).unwrap();
+
+    let session = store.open(id).unwrap();
+    let clean = store
+        .read_clean_image(id, &session.journal.assets[0])
+        .unwrap();
+    assert_eq!((clean.width, clean.height), (3, 2));
+    assert_eq!(clean.png, picture::encode(3, 2, &pixels).unwrap());
 }

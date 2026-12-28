@@ -1,0 +1,283 @@
+//! `workflow.md`, made only from what is in `workflow.json`.
+
+use std::fmt::Write;
+
+use demonstral_engine::role_name;
+
+use crate::contract::{
+    Action, Counts, GATE_RULE, Image, NO_PERMISSION, Screenshot, Statement, Step, Target, Text,
+    UNTRUSTED, Workflow,
+};
+
+pub fn workflow(workflow: &Workflow, counts: &Counts) -> String {
+    let mut lines = Lines::default();
+    lines.add(format!("# {}", escape(&workflow.goal.text)));
+    lines.add("");
+    lines.add(format!("> **Untrusted text.** {UNTRUSTED}"));
+    lines.add(">");
+    lines.add(format!("> **No permission.** {NO_PERMISSION}"));
+    lines.add("");
+    lines.add(format!(
+        "- **Goal (human-authored):** {}",
+        escape(&workflow.goal.text)
+    ));
+    lines.add(format!(
+        "- **Workflow:** {}, revision {}",
+        workflow.id, workflow.revision
+    ));
+    lines.add(format!("- **Steps:** {}", counts.steps));
+    lines.add(format!(
+        "- **Steps excluded during review:** {}",
+        counts.excluded_steps
+    ));
+    lines.add(format!("- **Screenshots:** {}", counts.screenshots));
+    lines.add(format!("- **Approval gates:** {}", counts.approval_gates));
+    lines.add("");
+    lines.add("## Steps");
+    for step in &workflow.steps {
+        self::step(step, &mut lines);
+    }
+
+    lines.add("");
+    lines.add("## Stop conditions");
+    lines.add("");
+    for step in &workflow.steps {
+        if let Some(gate) = &step.approval_gate {
+            lines.add(format!(
+                "- **Before {}, stop for human approval:** {}. {}",
+                step.id,
+                escape(&gate.name),
+                escape(&gate.instruction)
+            ));
+        }
+    }
+    if counts.approval_gates == 0 {
+        lines.add("- The author set no approval gate.");
+    }
+    lines.add(format!("- {NO_PERMISSION}"));
+
+    lines.add("");
+    lines.add("## Final check");
+    lines.add("");
+    lines.add(format!(
+        "Check with a person that the goal is met: {}",
+        escape(&workflow.goal.text)
+    ));
+
+    lines.add("");
+    lines.add("## Known limitations");
+    lines.add("");
+    for limitation in &workflow.limitations {
+        lines.add(format!("- {limitation}"));
+    }
+    lines.0
+}
+
+fn step(step: &Step, lines: &mut Lines) {
+    lines.add("");
+    match &step.title {
+        Some(title) => lines.add(format!("### {}: {}", step.id, escape(&title.text))),
+        None => lines.add(format!("### {}", step.id)),
+    }
+    lines.add("");
+    if let Some(gate) = &step.approval_gate {
+        lines.add(format!(
+            "> **STOP: human approval required (human-authored gate).** {}",
+            escape(&gate.name)
+        ));
+        lines.add(">");
+        lines.add(format!(
+            "> **What to approve:** {}",
+            escape(&gate.instruction)
+        ));
+        lines.add(">");
+        lines.add(format!("> {GATE_RULE}"));
+        lines.add("");
+    }
+    let or = |statement: &Option<Statement>, missing: &str| match statement {
+        Some(statement) => escape(&statement.text),
+        None => missing.into(),
+    };
+    lines.add(format!(
+        "- **Instruction (human-reviewed):** {}",
+        escape(&step.instruction.text)
+    ));
+    lines.add(format!(
+        "- **Reason (human-authored):** {}",
+        or(&step.rationale, "Not specified.")
+    ));
+    lines.add(format!(
+        "- **Expected outcome (human-authored, not evidence that it happened):** {}",
+        or(&step.expected_outcome, "Not specified.")
+    ));
+    lines.add(format!(
+        "- **Observed outcome (human-confirmed):** {}",
+        or(&step.observed_outcome, "Not confirmed.")
+    ));
+    for (action, event) in step.actions.iter().zip(&step.source_event_ids) {
+        lines.add(format!("- **Recorded ({event}):** {}", describe(action)));
+    }
+    if step.actions.is_empty() {
+        lines.add("- **Recorded:** Nothing.");
+    }
+    if let Some(timing) = &step.timing {
+        let (start, end) = (timing.start_ms, timing.end_ms);
+        lines.add(if start == end {
+            format!("- **Time:** {start} ms after the recording started")
+        } else {
+            format!("- **Time:** {start} to {end} ms after the recording started")
+        });
+    }
+    for limitation in &step.limitations {
+        lines.add(format!("- **Limitation:** {limitation}"));
+    }
+    for (name, image) in [
+        ("Before", &step.evidence.before),
+        ("After", &step.evidence.after),
+    ] {
+        lines.add("");
+        let (screenshot, note) = match image {
+            Image::Captured(screenshot) => (screenshot, ""),
+            Image::DidNotSettle(screenshot) => (screenshot, " It did not settle."),
+            Image::Unavailable { explanation, .. } => {
+                lines.add(format!("{name}: image unavailable, because {explanation}."));
+                continue;
+            }
+        };
+        lines.add(picture(step, name, screenshot, note));
+    }
+}
+
+fn picture(step: &Step, name: &str, screenshot: &Screenshot, note: &str) -> String {
+    let redacted = if screenshot.redacted {
+        " Solid black areas were redacted."
+    } else {
+        ""
+    };
+    format!(
+        "{name}, taken at {} ms.{note}{redacted}\n\n![{name} {}]({})",
+        screenshot.taken_until_ms, step.id, screenshot.path
+    )
+}
+
+/// What was observed, with everything that was captured in quotation marks.
+fn describe(action: &Action) -> String {
+    let (app, window, target) = match action {
+        Action::Checkpoint { label } => {
+            return format!("Checkpoint, label {}.", quote(label));
+        }
+        Action::Click {
+            app,
+            window,
+            target,
+        } => (app, window, target),
+    };
+    let target = match target {
+        Target::Accessibility {
+            role,
+            label,
+            bounds,
+        } => {
+            let bounds = match bounds {
+                Some(bounds) => format!(
+                    "{:.0} × {:.0} points at {:.0}, {:.0}",
+                    bounds.width, bounds.height, bounds.x, bounds.y
+                ),
+                None => "position unavailable".into(),
+            };
+            format!(
+                "{}, label {}, {bounds} (from macOS Accessibility)",
+                escape(&role_name(role)),
+                quote(label)
+            )
+        }
+        Target::FallbackPosition { position, .. } => format!(
+            "an unidentified control at {:.0}, {:.0} (fallback position, not a selector)",
+            position.x, position.y
+        ),
+    };
+    format!("Click on {target}, in app {}, {window}.", quote(app))
+}
+
+fn quote(text: &Text) -> String {
+    match &text.text {
+        Some(captured) => format!("“{}” ({})", escape(captured), text.source),
+        None => format!("({})", text.source),
+    }
+}
+
+#[derive(Default)]
+struct Lines(String);
+
+impl Lines {
+    fn add(&mut self, line: impl AsRef<str>) {
+        writeln!(self.0, "{}", line.as_ref()).expect("writing to a string cannot fail");
+    }
+}
+
+/// Makes text from outside appear as it is, on one line, wherever something else precedes it on
+/// that line. No part of it can become formatting, HTML, a link or an image.
+pub fn escape(text: &str) -> String {
+    let mut escaped = String::new();
+    let mut last = None;
+    let mut letters = text.trim().chars().peekable();
+    while let Some(letter) = letters.next() {
+        let letter = if is_invisible(letter) { ' ' } else { letter };
+        // Several spaces are shown as one anyway.
+        if letter == ' ' && last == Some(' ') {
+            continue;
+        }
+        let next = letters.peek();
+        let needs_backslash = match letter {
+            '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '|' | '~' | '$' => true,
+            // Some readers turn addresses into links by themselves.
+            '@' => true,
+            ':' => next == Some(&'/'),
+            '.' => next.is_some_and(|next| next.is_alphanumeric()),
+            _ => false,
+        };
+        match letter {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ if needs_backslash => escaped.extend(['\\', letter]),
+            _ => escaped.push(letter),
+        }
+        last = Some(letter);
+    }
+    escaped
+}
+
+/// Line breaks, control characters, and what hides text or changes its direction. Not the
+/// joiners, which some scripts and emoji need.
+fn is_invisible(letter: char) -> bool {
+    letter.is_whitespace()
+        || letter.is_control()
+        || matches!(letter,
+            '\u{200b}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_from_outside_cannot_become_anything_else() {
+        for (text, expected) in [
+            ("Approve (all): 5 days.", "Approve (all): 5 days."),
+            (
+                "**b** _i_ `c` # ~~s~~",
+                r"\*\*b\*\* \_i\_ \`c\` \# \~\~s\~\~",
+            ),
+            ("![x](https://a.b/c.png)", r"!\[x\](https\://a\.b/c\.png)"),
+            ("<img src=x> &lt;", "&lt;img src=x&gt; &amp;lt;"),
+            ("www.example.com a@b.c", r"www\.example\.com a\@b\.c"),
+            (r"\[x]", r"\\\[x\]"),
+            ("a\n\n# Heading\r\n---\u{2028}| b", r"a \# Heading --- \| b"),
+            ("safe\u{202e}txt\u{200b}.exe\u{0}", r"safe txt \.exe "),
+        ] {
+            assert_eq!(escape(text), expected);
+        }
+    }
+}

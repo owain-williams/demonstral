@@ -11,7 +11,7 @@ web
 - **App:** native macOS-first desktop app in Rust with GPUI. The `web` value above is the closest one the schema allows (`web`, `ios`, `android`, `adaptive`); it does not mean the app has a browser interface. iOS and Android guidance does not apply.
 - **App tokens:** `brand/design/tokens.json`.
 - **Web surfaces (marketing site and similar):** `brand/design/tokens.css`. Framework and host are undecided.
-- **Status:** the library creates, lists, opens and deletes named drafts, which are stored locally. Opening a draft shows permission status, lets the user choose one window and manages blocked apps. A recording can be started, paused, resumed and stopped from an always-on-top panel, and keeps single clicks, each of which becomes a step with its target, time and screenshots of the window from before and after. Menus, sheets and dialogs that macOS shows to be part of the window are included. It suspends itself when the chosen window is not safely in use; this, click capture and choosing the screenshots are tested only with a stand-in for macOS. None of this has been checked by a person on a real Mac. Durable storage and crash recovery are tested with synthetic events only; capturing other interactions, the timeline and export are not implemented. A finished recording can be reviewed: each step shows its images with the target outlined, its text and the goal can be edited, an approval gate can be added, each step is marked reviewed or excluded, and a step can be permanently deleted with its recorded events and the images no other step uses. Areas of a screenshot can be permanently covered in solid black, and captured app names, window titles and labels removed or replaced, which deletes the originals from Demonstral's storage. This is tested with synthetic recordings only. A developer probe has tried part of the macOS capture approach; `docs/capture-trial.md` lists what is still unverified. See `README.md`.
+- **Status:** the library creates, lists, opens and deletes named drafts, which are stored locally. Opening a draft shows permission status, lets the user choose one window and manages blocked apps. A recording can be started, paused, resumed and stopped from an always-on-top panel, and keeps single clicks, each of which becomes a step with its target, time and screenshots of the window from before and after. Menus, sheets and dialogs that macOS shows to be part of the window are included. It suspends itself when the chosen window is not safely in use; this, click capture and choosing the screenshots are tested only with a stand-in for macOS. None of this has been checked by a person on a real Mac. Durable storage and crash recovery are tested with synthetic events only; capturing other interactions and the timeline are not implemented. A finished recording can be reviewed: each step shows its images with the target outlined, its text and the goal can be edited, an approval gate can be added, each step is marked reviewed or excluded, and a step can be permanently deleted with its recorded events and the images no other step uses. Areas of a screenshot can be permanently covered in solid black, and captured app names, window titles and labels removed or replaced, which deletes the originals from Demonstral's storage. Once every step is decided, a goal is written and a final privacy check is confirmed, the recording can be exported to a new folder with Markdown, JSON and screenshots; a preview, ZIP and text-only export are not implemented. This is tested with synthetic recordings only. A developer probe has tried part of the macOS capture approach; `docs/capture-trial.md` lists what is still unverified. See `README.md`.
 
 ## Users
 
@@ -46,7 +46,7 @@ Which agents or tools consume the bundle is undecided.
 
 ## Capabilities and Constraints
 
-Of the behaviour below, only visible recording state, immediate pause and stop, and automatic suspension exist, for recordings of single clicks, a review decision for each step, and permanent redaction. These are the product rules future work must preserve:
+Of the behaviour below, only visible recording state, immediate pause and stop, and automatic suspension exist, for recordings of single clicks, a review decision for each step, permanent redaction, and an export that stays unavailable until the review is complete. These are the product rules future work must preserve:
 
 - Recording is never invisible. Capture state, source scope, elapsed time, and pause and stop controls are always clear.
 - Stop and pause respond immediately.
@@ -59,7 +59,9 @@ Of the behaviour below, only visible recording state, immediate pause and stop, 
 
 **Capture method:** chosen provisionally in `docs/capture-trial.md`, pending the real-Mac checks listed there.
 
-**Undecided:** bundle format, supported applications, first-release scope, pricing, licence, release date, and platforms after macOS.
+**Bundle format:** a folder with `manifest.json`, `workflow.json`, `workflow.md`, `events.jsonl` and `screenshots/`, described by the versioned schemas in `schemas/bundle`.
+
+**Undecided:** supported applications, first-release scope, pricing, licence, release date, and platforms after macOS.
 
 ## Brand Commitments
 

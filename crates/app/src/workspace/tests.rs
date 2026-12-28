@@ -434,7 +434,7 @@ fn renders_in_light_and_dark() {
 
     type Show = fn(&mut Workspace, SessionId, &mut Window, &mut Context<Workspace>);
     let session: Show = |workspace, id, window, cx| workspace.show_session(id, window, cx);
-    let screens: [(&str, &Path, SessionId, Show); 15] = [
+    let screens: [(&str, &Path, SessionId, Show); 17] = [
         ("empty", empty.path(), draft, |_, _, _, _| {}),
         ("library", root.path(), draft, |_, _, _, _| {}),
         ("new", root.path(), draft, |workspace, _, window, cx| {
@@ -451,6 +451,8 @@ fn renders_in_light_and_dark() {
         ("redact-image", root.path(), review, session),
         ("redact-text", root.path(), review, session),
         ("review-narrow", root.path(), review, session),
+        ("export", root.path(), review, session),
+        ("export-narrow", root.path(), review, session),
         ("review-empty", root.path(), nothing, session),
     ];
     for (name, root, id, show) in screens {
@@ -468,6 +470,8 @@ fn renders_in_light_and_dark() {
             }
             "review-tall" => (1600., 1500.),
             "review-narrow" => (600., 2600.),
+            "export" => (1280., 1100.),
+            "export-narrow" => (600., 1300.),
             _ => (960., 640.),
         };
         for (suffix, appearance) in [
@@ -508,6 +512,18 @@ fn renders_in_light_and_dark() {
                         "image" => review.mark_two_areas(window, cx),
                         _ => review.redact_first_label(window, cx),
                     });
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+            if name.starts_with("export") {
+                cx.update_window(window.into(), |workspace, window, cx| {
+                    let workspace = workspace.downcast::<Workspace>().unwrap();
+                    let Screen::Session(view) = &workspace.read(cx).screen else {
+                        panic!("not opened");
+                    };
+                    let review = view.read(cx).review().unwrap().clone();
+                    review.update(cx, |review, cx| review.open_export(window, cx));
                 })
                 .unwrap();
                 cx.run_until_parked();

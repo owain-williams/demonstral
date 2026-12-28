@@ -6,8 +6,8 @@ use demonstral_engine::{Incomplete, IncompleteCause, Interruption, SessionState}
 use demonstral_platform::AppWindow;
 use demonstral_storage::{Error, LiveRecording, MissingAsset, Session, SessionId};
 use gpui::{
-    AnyElement, Context, Div, Entity, EventEmitter, FontWeight, PromptButton, PromptLevel, Task,
-    Window, div, prelude::*, px, text,
+    AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, PromptButton,
+    PromptLevel, Stateful, Task, Window, div, prelude::*, px, text,
 };
 
 use crate::{
@@ -312,7 +312,8 @@ impl SessionView {
                                 .child(text!(id = "saving", status)),
                         ),
                     ),
-            );
+            )
+            .children(Self::export_button(review, cx));
         let not_saved = match saving {
             Saving::Failed(error) => Some(
                 div()
@@ -347,6 +348,27 @@ impl SessionView {
             .children(self.problems(session, cx))
             .child(div().flex_1().min_h_0().child(review.clone()))
             .into_any_element()
+    }
+
+    /// Opens the export screen, which says what remains to be done. There is none for a recording
+    /// without steps.
+    fn export_button(review: &Entity<Review>, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        const LABEL: &str = "Export…";
+        let state = review.read(cx);
+        if state.is_export_open() || state.session().workflow.steps().is_empty() {
+            return None;
+        }
+        if !state.can_open_export() {
+            // The screen below says what to do about the marked areas first.
+            return Some(ui::unavailable_button("export", LABEL, cx));
+        }
+        let review = review.clone();
+        let open = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            review.update(cx, |review, cx| review.open_export(window, cx));
+        };
+        Some(
+            ui::secondary_button("export", LABEL, cx, open).debug_selector(|| "open-export".into()),
+        )
     }
 
     /// Names what is incomplete about the recording, and explains it on request, so that it

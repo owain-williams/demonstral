@@ -26,6 +26,8 @@ pub enum Error {
     InvalidTransition(InvalidTransition),
     /// The change needs a running recording, or must wait until recording has ended.
     WrongTime(SessionState),
+    /// What was exported is not what the session holds now.
+    ChangedSinceExport,
 }
 
 impl fmt::Display for Error {
@@ -44,6 +46,7 @@ impl fmt::Display for Error {
             Self::WrongTime(state) => {
                 write!(f, "This is not possible while the session is {state:?}.")
             }
+            Self::ChangedSinceExport => f.write_str("It was changed while it was being exported."),
         }
     }
 }

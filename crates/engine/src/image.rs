@@ -56,6 +56,22 @@ pub enum NoImage {
     Stopped,
 }
 
+/// Completes "There is no image, because …".
+impl fmt::Display for NoImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotSupported => "this version of Demonstral could not take screenshots",
+            Self::SystemTooOld => "screenshots of a single window need macOS 14.2 or later",
+            Self::Failed => "macOS did not provide a screenshot",
+            Self::Busy => "too many images were still being saved",
+            Self::NotInTime => "none was taken close enough to the click",
+            Self::NextInteraction => "the window was used again first",
+            Self::Paused => "recording paused or was suspended first",
+            Self::Stopped => "recording stopped first",
+        })
+    }
+}
+
 /// One use of a saved image. Identical images share a file, so when and where it was taken is
 /// kept here.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

@@ -87,6 +87,13 @@ impl Saver {
         saved
     }
 
+    /// Runs `read` on the session while nothing here writes to it. Saving waits until it is done,
+    /// also when the app quits. Call it away from the UI thread.
+    pub fn while_not_writing<T>(&self, read: impl FnOnce(&SessionStore, SessionId) -> T) -> T {
+        let _writing = self.writing.lock().expect("saving does not panic");
+        read(&self.store, self.id)
+    }
+
     fn waiting(&self) -> MutexGuard<'_, Option<Unsaved>> {
         self.waiting
             .lock()

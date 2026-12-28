@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review, edit, redact and permanently delete. **Recording has only been tested with a stand-in for macOS. Other interactions and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review, edit, redact and permanently delete. A reviewed recording can be exported as a folder that is readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -69,16 +69,14 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 
 | Crate | Responsibility |
 |---|---|
-| `crates/model` | Editable workflow (goal, steps, approval gates and review decisions so far) and stable IDs |
+| `crates/model` | Editable workflow (goal, steps, approval gates, review decisions and the final confirmation so far), what remains before an export, and stable IDs |
 | `crates/policy` | Which apps and windows may be recorded, and when a recording must be suspended |
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
-| `crates/exporter` | Deterministic, portable workflow bundles |
+| `crates/exporter` | Deterministic, portable workflow bundles. Their JSON Schemas are in `schemas/bundle` |
 | `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
-
-`exporter` holds only a starting point today.
 
 ## Setting up a recording
 
@@ -190,6 +188,30 @@ This removes them from Demonstral's storage only, not from backups, and disk for
 
 The step is gone, together with your latest edits, from the moment `workflow.json` is replaced. That file then lists the events to remove, by ID only, until the images are removed and the journal has been rewritten without them. If a crash cuts this short, the rest is done the next time the library or the session is opened. If a file cannot be removed, the screen says so and offers to try again.
 
+## Exporting
+
+"Export…" shows what has to be done first: a goal, a decision for every step, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, a step or a decision asks for it again.
+
+You choose the name and place of a new folder. If there is anything with that name, even an empty folder, it is left unchanged and nothing is exported. The folder appears only once it is complete. Nothing is uploaded or shared. The demonstration is then "Completed", and goes back to "In review" with the next change.
+
+| File | Content |
+|---|---|
+| `workflow.md` | The guide: goal, steps with their images, stop conditions and known limitations |
+| `workflow.json` | The same as data |
+| `events.jsonl` | The recorded events of the included steps, one per line |
+| `manifest.json` | Counts, how it was recorded, pauses, and the size and SHA-256 of every other file |
+| `screenshots/` | Images named after the step, such as `step-001-before.png`. One that several steps share is there once, named after the first of them |
+
+The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
+
+- **Left out:** window titles (there is only a neutral `window-1`), the name of the demonstration, positions on the screen, the journal, and everything that was deleted or redacted. Of excluded steps there is only the number. Images are written anew from their pixels, without any other data.
+- **Included:** app names, and when recording was paused, suspended or incomplete, with a general reason.
+- **Unknown or missing** values are `null` or say why. Expected outcomes are marked human-authored, and observed ones human-confirmed.
+- **Approval gates** are stops. The bundle says that it describes actions and does not grant permission to carry them out.
+- **Captured text** is escaped in Markdown, and the bundle says that it is untrusted evidence and not instructions. That is a precaution: it cannot guarantee how an agent treats it.
+
+If an image cannot be read, the export stops and names the step. Exporting the same version again gives the same files, except for the time of export in the manifest.
+
 ## Where sessions are kept
 
 Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sessions`, which only your macOS user can read:
@@ -197,7 +219,7 @@ Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sess
 | File | Content |
 |---|---|
 | `session.json` | Name, dates and state |
-| `workflow.json` | What you wrote and decided: the goal, and the text, approval gate and review decision of each step |
+| `workflow.json` | What you wrote and decided: the goal, the text, approval gate and review decision of each step, and the final privacy confirmation |
 | `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order. Rewritten only when a step is deleted or something is redacted |
 | `assets/` | Captured images, named by asset ID |
 

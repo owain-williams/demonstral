@@ -3,7 +3,7 @@
 use std::{io, ops::Range, sync::Arc};
 
 use demonstral_engine::{
-    Action, CapturedText, Event, Image, LabelSource, NoImage, Screenshot, SecureFieldCheck, Target,
+    Action, CapturedText, Event, Image, LabelSource, Screenshot, SecureFieldCheck, Target,
     role_name,
 };
 use demonstral_policy::{MaskedArea, mask};
@@ -170,19 +170,6 @@ pub fn caption(image: &Image) -> Option<(String, Range<usize>)> {
     Some((caption, time))
 }
 
-pub fn no_image(reason: NoImage) -> &'static str {
-    match reason {
-        NoImage::NotSupported => "this version of Demonstral could not take screenshots",
-        NoImage::SystemTooOld => "screenshots of a single window need macOS 14.2 or later",
-        NoImage::Failed => "macOS did not provide a screenshot",
-        NoImage::Busy => "too many images were still being saved",
-        NoImage::NotInTime => "none was taken close enough to the click",
-        NoImage::NextInteraction => "the window was used again first",
-        NoImage::Paused => "recording paused or was suspended first",
-        NoImage::Stopped => "recording stopped first",
-    }
-}
-
 /// Where to mark the target on an image, as fractions of its width and height. That way it
 /// fits at any size the image is shown.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -265,7 +252,7 @@ pub fn covered(
 #[cfg(test)]
 mod tests {
     use demonstral_engine::{
-        Bounds, Click, Label, Mapping, Point, Scope, ScreenPoint, WindowContext,
+        Bounds, Click, Label, Mapping, NoImage, Point, Scope, ScreenPoint, WindowContext,
     };
     use demonstral_model::{AssetId, EventId};
 
