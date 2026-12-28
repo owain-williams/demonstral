@@ -156,6 +156,8 @@ Record Fixture Controls as under Clicks, and wait 3 seconds after each click unl
 | MS-12 | A menu with submenus and a menu opened inside a sheet, in an app that has them, are recorded | not yet verified | | | | |
 | MS-13 | With Fixture Controls across two displays of different scales, a menu on the other one gives no image, with the reason, or a correct one | not yet verified | | | | |
 | MS-14 | Recording stays responsive with a menu open for 20 seconds, and nothing is added to `assets` in that time | not yet verified | | | | |
+| MS-15 | Clicking Colour and then Green as quickly as possible, ten times, gives a step for each click or a "Recording incomplete" message; none is lost without one, and none names a control behind the menu | not yet verified | | | | |
+| MS-16 | With the sheet, a long menu and a large sheet in another app, recording does not suspend because the lookups take too long or find nothing at an edge, and the recorded app stays smooth | not yet verified | | | | |
 
 ## Fixture app
 

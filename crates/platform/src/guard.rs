@@ -21,7 +21,7 @@ use crate::{
     Permission, Window,
     accessibility::{Attribute, Element, Secure},
     is_granted, on_screen_windows,
-    windows::{SMALLEST, all_windows},
+    windows::{SMALLEST, all_windows, is_on_screen},
 };
 
 /// The window level of open menus.
@@ -58,6 +58,8 @@ trait Source {
     fn on_screen_windows(&self) -> Vec<Window>;
     /// Also those that are minimised, hidden, on another desktop or closed but kept.
     fn all_windows(&self) -> Vec<Window>;
+    /// Also knows windows that the lists leave out, such as the desktop.
+    fn is_on_screen(&self, id: u32) -> bool;
     fn frontmost_app(&self) -> Option<i32>;
     /// The app's windows, including minimised ones.
     fn app_windows(&self) -> Result<Framed<Self::Element>, AXError>;
@@ -99,6 +101,10 @@ impl Source for Mac {
 
     fn all_windows(&self) -> Vec<Window> {
         all_windows()
+    }
+
+    fn is_on_screen(&self, id: u32) -> bool {
+        is_on_screen(id)
     }
 
     fn frontmost_app(&self) -> Option<i32> {
@@ -189,6 +195,9 @@ struct Watch<S: Source> {
     /// The window as Accessibility knows it, once identified for certain. Kept after the
     /// window has closed, because that is how the closing is recognised.
     window: Option<S::Element>,
+    /// Windows in which another process was seen to show something. They are not tied again,
+    /// because an open menu could hide it later.
+    shared: Vec<u32>,
 }
 
 impl<S: Source> Watch<S> {
@@ -198,6 +207,7 @@ impl<S: Source> Watch<S> {
             pid,
             source,
             window: None,
+            shared: Vec::new(),
         }
     }
 
@@ -284,10 +294,13 @@ impl<S: Source> Watch<S> {
 
     /// The windows in front of the selected one, back to front, if every one of them is
     /// certainly tied to it.
-    fn tied(&self, windows: &[Window], in_front: Option<Vec<&Window>>) -> Option<Vec<Window>> {
+    fn tied(&mut self, windows: &[Window], in_front: Option<Vec<&Window>>) -> Option<Vec<Window>> {
+        self.shared
+            .retain(|id| windows.iter().any(|window| window.id == *id));
+        let until = Instant::now() + tie::BUDGET;
         let in_front = in_front?.into_iter().rev();
         in_front
-            .map(|window| self.is_tied(windows, window).then(|| window.clone()))
+            .map(|window| self.is_tied(windows, window, until).then(|| window.clone()))
             .collect()
     }
 
@@ -581,6 +594,10 @@ mod tests {
         pub nodes: RefCell<HashMap<u32, Node>>,
         /// Found by a lookup within its frame, before element 50. Front to back.
         pub hits: RefCell<Vec<u32>>,
+        /// How long each lookup takes.
+        pub lookup_takes: Cell<Duration>,
+        /// A window on screen that the lists leave out.
+        pub desktop: Cell<Option<u32>>,
         /// Happens the next time that a check waits.
         pub while_waiting: RefCell<Option<Happens>>,
     }
@@ -603,6 +620,8 @@ mod tests {
                 was_asked_for_control: Cell::new(false),
                 nodes: RefCell::default(),
                 hits: RefCell::default(),
+                lookup_takes: Cell::default(),
+                desktop: Cell::default(),
                 while_waiting: RefCell::default(),
             };
             Watch::new(1, APP, fake)
@@ -673,6 +692,11 @@ mod tests {
             self.on_screen.borrow().clone()
         }
 
+        fn is_on_screen(&self, id: u32) -> bool {
+            self.desktop.get() == Some(id)
+                || self.on_screen.borrow().iter().any(|window| window.id == id)
+        }
+
         fn all_windows(&self) -> Vec<Window> {
             [self.on_screen_windows(), self.off_screen.borrow().clone()].concat()
         }
@@ -706,6 +730,7 @@ mod tests {
 
         fn control_at(&self, point: CGPoint) -> Result<u32, AXError> {
             self.was_asked_for_control.set(true);
+            thread::sleep(self.lookup_takes.get());
             let nodes = self.nodes.borrow();
             let hits = self.hits.borrow();
             let mut hits = hits.iter();

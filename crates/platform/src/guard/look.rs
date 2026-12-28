@@ -97,12 +97,27 @@ impl<S: Controls> Watch<S> {
             Some(id) => windows.iter().find(|window| window.id == id),
             None => topmost(&windows, point),
         };
-        let Some(pressed) = pressed.filter(|window| {
-            contains(window.frame, point)
-                && (window.id == self.id || self.may_be_tied(&windows, window))
-        }) else {
-            return Found::Elsewhere;
+        let Some(pressed) = pressed else {
+            // What was pressed may have been a menu or sheet that has closed since.
+            let has_closed = receiver.is_some_and(|id| !self.source.is_on_screen(id))
+                && self.source.frontmost_app() == Some(self.pid);
+            return if has_closed {
+                Found::Unchecked
+            } else {
+                Found::Elsewhere
+            };
         };
+        if pressed.id != self.id && !self.may_be_tied(&windows, pressed) {
+            return Found::Elsewhere;
+        }
+        if !contains(pressed.frame, point) {
+            // If it was pressed, it has moved since.
+            return if receiver.is_some() {
+                Found::Unchecked
+            } else {
+                Found::Elsewhere
+            };
+        }
         if receiver.is_none() {
             // The list cannot tell whether the Dock is in the way.
             match self.source.app_at(point) {
@@ -469,10 +484,15 @@ mod tests {
         };
         // Beside the window, and on something that macOS says receives the click.
         elsewhere(None, CGPoint { x: 10.0, y: 10.0 }, None);
-        elsewhere(None, AT, Some(2));
+        elsewhere(Some(window(2, OTHER, 0, everywhere)), AT, Some(2));
         // The recorder panel, and another app's window.
         elsewhere(Some(window(2, own, 101, everywhere)), AT, None);
         elsewhere(Some(window(2, OTHER, 0, everywhere)), AT, None);
+        // The desktop, which the window list leaves out.
+        let mut watch = ready(button());
+        watch.source.desktop.set(Some(2));
+        assert_eq!(watch.look(AT, Some(2)), Found::Elsewhere);
+        assert!(!watch.source.was_asked_for_control.get());
         // The Dock.
         let mut watch = ready(button());
         watch.source.app_at.set(Ok(OTHER));
@@ -624,5 +644,29 @@ mod tests {
                 assert_eq!(surroundings.risk(), Some(SuspendReason::UnknownWindow));
             }
         }
+    }
+
+    #[test]
+    fn a_click_in_a_menu_that_has_closed_since_is_marked_as_missed() {
+        let mut watch = with_menu(button());
+        watch.source.close(2);
+        // Also where the window is behind it, which was not what was pressed.
+        for at in [AT, CGPoint { x: 96.0, y: 600.0 }] {
+            assert_eq!(watch.look(at, Some(2)), Found::Unchecked);
+        }
+        assert!(!watch.source.was_asked_for_control.get());
+        // Something of another app.
+        watch.source.front.set(OTHER);
+        assert_eq!(watch.look(AT, Some(2)), Found::Elsewhere);
+    }
+
+    #[test]
+    fn a_click_in_a_sheet_that_has_moved_since_is_marked_as_missed() {
+        let mut watch = ready(button());
+        watch
+            .source
+            .open(2, "AXSheet", 1, (200.0, 100.0, 300.0, 200.0));
+        let at = CGPoint { x: 220.0, y: 320.0 };
+        assert_eq!(watch.look(at, Some(2)), Found::Unchecked);
     }
 }

@@ -4,6 +4,8 @@
 //! selected window. Only roles, positions and process IDs are read on the way. Whatever cannot
 //! be shown to belong to the window does not.
 
+use std::time::{Duration, Instant};
+
 use objc2_application_services::AXError;
 use objc2_core_foundation::{CGPoint, CGRect};
 
@@ -18,6 +20,11 @@ const SURFACES: [&str; 3] = ["AXMenu", "AXSheet", "AXWindow"];
 /// How far Accessibility and the window list may differ about an edge, in points. A menu's
 /// window has a margin around its items.
 const MARGIN: f64 = 10.0;
+/// Distance between the places looked at, in points. Anything another process shows that is at
+/// least this wide and high is found, unless something covers it.
+const SPACING: f64 = 40.0;
+/// Longest time for one look at everything in front of the window.
+pub(super) const BUDGET: Duration = Duration::from_millis(300);
 
 /// An element on the way up to the selected window.
 pub(super) struct Step<E> {
@@ -86,27 +93,45 @@ impl<S: Source> Watch<S> {
     }
 
     /// Whether a window in front of the selected one is a menu, sheet or dialog that belongs to
-    /// it. `windows` is front to back.
-    pub(super) fn is_tied(&self, windows: &[Window], window: &Window) -> bool {
+    /// it. `windows` is front to back. What cannot be established before `until` is not tied.
+    pub(super) fn is_tied(&mut self, windows: &[Window], window: &Window, until: Instant) -> bool {
         // Before asking for anything, because system prompts belong to other processes.
         if window.pid != self.pid {
             return false;
         }
-        // The lookup finds only what is in front, such as a menu that is open in a sheet.
-        let found: Result<Vec<_>, _> = places(window.frame)
-            .into_iter()
-            .filter(|place| frontmost(windows, *place).map(|front| front.id) == Some(window.id))
-            .map(|place| self.source.control_at(place))
-            .collect();
-        let Ok(found) = found else {
-            return false;
-        };
-        // Another process may show only a part of it.
-        let is_own = |element| self.source.pid(element) == Ok(self.pid);
-        if !found.iter().all(is_own) {
+        if self.shared.contains(&window.id) {
             return false;
         }
-        let Some(path) = found.first().and_then(|first| self.path(first).ok()) else {
+        // The lookup finds only what is in front, such as a menu that is open in a sheet.
+        let places = places(window.frame);
+        let visible: Vec<_> = places
+            .iter()
+            .filter(|place| frontmost(windows, **place).map(|front| front.id) == Some(window.id))
+            .collect();
+        // With most of it hidden, too little is known about it.
+        if visible.len() * 2 < places.len() {
+            return false;
+        }
+        let mut central = None;
+        for place in visible {
+            if Instant::now() >= until {
+                return false;
+            }
+            let Ok(found) = self.source.control_at(*place) else {
+                return false;
+            };
+            match self.source.pid(&found) {
+                Ok(pid) if pid == self.pid => {}
+                // Another process may show only a part of it.
+                Ok(_) => {
+                    self.shared.push(window.id);
+                    return false;
+                }
+                Err(_) => return false,
+            }
+            central.get_or_insert(found);
+        }
+        let Some(path) = central.and_then(|central| self.path(&central).ok()) else {
             return false;
         };
         // Otherwise the lookup went through this window to something behind it.
@@ -133,12 +158,23 @@ impl<S: Source> Watch<S> {
     }
 }
 
-/// The centre of a window, then places nearer to its corners.
-fn places(frame: CGRect) -> [CGPoint; 5] {
-    [(0.5, 0.5), (0.2, 0.2), (0.8, 0.2), (0.2, 0.8), (0.8, 0.8)].map(|(x, y)| CGPoint {
-        x: frame.origin.x + frame.size.width * x,
-        y: frame.origin.y + frame.size.height * y,
-    })
+/// Places all over a window, no more than `SPACING` apart and half of that from its edges. The
+/// most central come first.
+fn places(frame: CGRect) -> Vec<CGPoint> {
+    let along = |start: f64, length: f64| {
+        let count = (length / SPACING).ceil().max(1.0);
+        (0..count as u32).map(move |index| start + length * (f64::from(index) + 0.5) / count)
+    };
+    let mut places: Vec<_> = along(frame.origin.y, frame.size.height)
+        .flat_map(|y| along(frame.origin.x, frame.size.width).map(move |x| CGPoint { x, y }))
+        .collect();
+    let centre = CGPoint {
+        x: frame.origin.x + frame.size.width / 2.0,
+        y: frame.origin.y + frame.size.height / 2.0,
+    };
+    let distance = |place: &CGPoint| (place.x - centre.x).hypot(place.y - centre.y);
+    places.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+    places
 }
 
 /// The frontmost window at a point, apart from Demonstral's own, the Dock and the menu bar.
@@ -311,5 +347,71 @@ mod tests {
         watch.source.on_screen.borrow_mut().insert(0, other);
         *watch.source.while_waiting.borrow_mut() = Some(Box::new(|_| panic!("waited")));
         assert_eq!(watch.check().risk(), UNKNOWN);
+    }
+
+    #[test]
+    fn a_prompt_anywhere_in_a_sheet_is_found() {
+        // Near the lower edge of a large sheet, then a small one all over it.
+        let mut places = vec![(300.0, 400.0, 200.0, 100.0)];
+        for x in (100..=660).step_by(35) {
+            places.extend(
+                (100..=460)
+                    .step_by(45)
+                    .map(|y| (f64::from(x), f64::from(y), 40.0, 40.0)),
+            );
+        }
+        for at in places {
+            let mut watch = active();
+            watch
+                .source
+                .open(2, "AXSheet", 1, (100.0, 100.0, 600.0, 400.0));
+            assert_eq!(watch.check_once().0.risk(), None);
+            watch
+                .source
+                .add(3, "AXGroup", 2, window(3, APP, 0, at).frame);
+            watch.source.change(3, |prompt| prompt.pid = OTHER);
+            assert_eq!(watch.check_once().0.risk(), UNKNOWN, "{at:?}");
+            assert_eq!(in_view(&mut watch), None, "{at:?}");
+        }
+    }
+
+    #[test]
+    fn a_menu_opened_over_a_prompt_does_not_hide_it() {
+        let mut watch = active();
+        watch.source.open(2, "AXSheet", 1, SHEET);
+        let at = (320.0, 170.0, 60.0, 60.0);
+        watch
+            .source
+            .add(3, "AXGroup", 2, window(3, APP, 0, at).frame);
+        watch.source.change(3, |prompt| prompt.pid = OTHER);
+        assert_eq!(watch.check_once().0.risk(), UNKNOWN);
+        watch
+            .source
+            .open(4, "AXMenu", 2, (300.0, 150.0, 100.0, 100.0));
+        assert_eq!(watch.check_once().0.risk(), UNKNOWN);
+        // Forgotten once both are gone.
+        watch.source.close(4);
+        watch.source.close(2);
+        assert_eq!(watch.check().risk(), None);
+        assert!(watch.shared.is_empty());
+    }
+
+    #[test]
+    fn a_sheet_that_is_mostly_covered_is_not_tied() {
+        let mut watch = active();
+        watch.source.open(2, "AXSheet", 1, SHEET);
+        watch
+            .source
+            .open(3, "AXMenu", 2, (200.0, 100.0, 200.0, 200.0));
+        assert_eq!(watch.check().risk(), UNKNOWN);
+        assert_eq!(in_view(&mut watch), None);
+    }
+
+    #[test]
+    fn what_cannot_be_looked_at_in_time_is_not_tied() {
+        let mut watch = active();
+        watch.source.open(2, "AXSheet", 1, SHEET);
+        watch.source.lookup_takes.set(BUDGET / 10);
+        assert_eq!(watch.check_once().0.risk(), UNKNOWN);
     }
 }

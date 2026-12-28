@@ -119,7 +119,7 @@ The checks read permission status, the window list, which app is active, which o
 A menu, sheet or dialog is recorded with the chosen window only if macOS Accessibility shows that it is inside that window. Opening one does not suspend the recording, and clicks in it become steps.
 
 - **Usually tied:** pop-up menus, context menus and their submenus, and sheets.
-- **Never tied:** menus of the menu bar, which belong to the whole app; dialogs that do not say which window they belong to; popovers and suggestion lists; other windows; and anything shown by another process. The last includes macOS security prompts, also inside a sheet of the app, and usually Open and Save panels. All of these suspend.
+- **Never tied:** menus of the menu bar, which belong to the whole app; dialogs that do not say which window they belong to; popovers and suggestion lists; other windows; and anything shown by another process. The last includes macOS security prompts, also inside a sheet of the app, and usually Open and Save panels. All of these suspend. Something another process shows is found if it is at least 40 points wide and high and not covered.
 - **Just opened:** a new window of the chosen app has a quarter of a second to become clear. Nothing is captured from it until then.
 
 ### Clicks
@@ -134,7 +134,7 @@ If the window is certain but no control can be identified, it saves the point wi
 
 - **Not looked up:** a click in another window, on the recorder panel, or while paused or suspended.
 - **Secure fields:** the check comes first. A click in one suspends the recording, and nothing about the click is kept.
-- **Not certain to be safe:** if the app does not answer, the click is left out and that moment is marked incomplete. The same happens if clicks arrive faster than they can be handled, macOS stops reporting them, or recording pauses or stops before a click has been checked. The session then says when clicks may be missing.
+- **Not certain to be safe:** if the app does not answer, or the menu or sheet that was clicked has closed before it could be looked up, the click is left out and that moment is marked incomplete. The same happens if clicks arrive faster than they can be handled, macOS stops reporting them, or recording pauses or stops before a click has been checked. The session then says when clicks may be missing.
 - **Not recorded yet:** right-clicks, Control-clicks and drags of 4 points or more. A double-click is saved as two clicks. Pressing a control, dragging to an item of its menu and releasing there is a drag, so it is not recorded either.
 
 Stopping gives each saved click a step, with a first instruction such as "Click “Approve” (button)".

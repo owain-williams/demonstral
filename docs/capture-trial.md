@@ -97,16 +97,17 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 
 ## Menus, sheets and dialogs during a recording
 
-`crates/platform/src/guard/tie.rs` decides what is tied to the selected window. **Tested only with a stand-in for macOS**; see MS-01 to MS-14 in the checklist. A window in front is tied only if all of this holds:
+`crates/platform/src/guard/tie.rs` decides what is tied to the selected window. **Tested only with a stand-in for macOS**; see MS-01 to MS-16 in the checklist. A window in front is tied only if all of this holds:
 
 1. The window list says that it belongs to the selected app's process.
-2. Lookups at up to five places in it, where nothing covers it, each find an element of that same process. This rules out security prompts, which other processes show, also inside a sheet. It rules out other remote content too, such as Open and Save panels and web pages in a sheet.
-3. Following `AXParent` from the first of them passes an `AXMenu`, `AXSheet` or `AXWindow` and ends at the selected window.
+2. Lookups at places at most 40 points apart all over it, where nothing covers it, each find an element of that same process. At least half of the places must be uncovered, and all lookups together may take 0.3 seconds. Something smaller than 40 points could be missed. Going down the accessibility tree instead is ruled out. Once another process was seen in a window, that window is not tied again, because a menu could hide the prompt later. This rules out security prompts, which other processes show, also inside a sheet. It rules out other remote content too, such as Open and Save panels and web pages in a sheet.
+3. Following `AXParent` from the most central one passes an `AXMenu`, `AXSheet` or `AXWindow` and ends at the selected window.
 4. That element's frame matches the window's within 10 points on each side. This is a guess at the margin of a menu; if it is too small, menus suspend.
 
 - **Menus of the menu bar** have no window among their parents, so they suspend.
 - **Opening:** the window list can show something before Accessibility does, or while it still moves. If the only doubt is about the selected app's own windows, the guard looks again for up to 0.25 seconds before it suspends. Screenshots and clicks are refused in that time.
 - **A press that opens a menu:** the menu can be there before the lookup. The event's window field tells what was pressed, and then the control above the menu is described. Without that field, a press where the menu and its control overlap is marked incomplete.
+- **Closed before the lookup:** if the event names a window that has gone from the screen, or a sheet that has moved away, and the selected app is active, the click is marked incomplete. Without the window field this cannot be told, and the click could be taken for one on what was behind the menu.
 - **Images:** each window is captured alone and put together in memory, at its place on screen. No area of the screen is ever captured, so another window cannot appear, and gaps are transparent. The list of windows must be the same before and after. This was chosen over the display filter (7), which works on one display only.
 
 ## Clicks during a recording
