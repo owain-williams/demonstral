@@ -103,7 +103,7 @@ About ten times a second during a recording, Demonstral checks whether the chose
 | Reason | How recording goes on |
 |---|---|
 | Another window is active, including Demonstral's own main window | By itself, on returning to the chosen window |
-| It is unclear whose window is active. For now this includes every open menu, and any sheet, dialog or other window in front of the chosen one, whichever app it belongs to | By itself, once only the chosen window is in use |
+| It is unclear whether something in front belongs to the chosen window: a menu, dialog, popover or other window that is not [tied to it](#menus-sheets-and-dialogs), whichever app it belongs to | By itself, once only the chosen window and what is tied to it are in use |
 | A macOS permission was turned off | Press Resume, once it is on again |
 | The chosen window closed | It cannot; press Stop |
 | A secure field has focus | Press Resume, once it does not |
@@ -114,26 +114,34 @@ Resume is refused, with the reason, while the cause remains. A manual pause neve
 
 The checks read permission status, the window list, which app is active, which of its windows and controls has focus, and whether that control is a secure field. They never read what a field contains. **They have only been tested with a stand-in for macOS**; [`docs/capture-trial.md`](docs/capture-trial.md#the-guard-during-a-recording) lists their limits.
 
+### Menus, sheets and dialogs
+
+A menu, sheet or dialog is recorded with the chosen window only if macOS Accessibility shows that it is inside that window. Opening one does not suspend the recording, and clicks in it become steps.
+
+- **Usually tied:** pop-up menus, context menus and their submenus, and sheets.
+- **Never tied:** menus of the menu bar, which belong to the whole app; dialogs that do not say which window they belong to; popovers and suggestion lists; other windows; and anything shown by another process. The last includes macOS security prompts, also inside a sheet of the app, and usually Open and Save panels. All of these suspend. Something another process shows is found if it is at least 40 points wide and high and not covered.
+- **Just opened:** a new window of the chosen app has a quarter of a second to become clear. Nothing is captured from it until then.
+
 ### Clicks
 
-From Start to Stop, Demonstral watches the main mouse button through a passive macOS event tap that asks for no keyboard events. For a click in the chosen window it saves:
+From Start to Stop, Demonstral watches the main mouse button through a passive macOS event tap that asks for no keyboard events. For a click in the chosen window, or in something tied to it, it saves:
 
 - the time, the app and the window title
-- the control's role, label and bounds within the window, and that they came from macOS Accessibility
+- the control's role, label and bounds, measured from the window's top left corner even in a menu or sheet that extends beyond it, and that they came from macOS Accessibility
 - an image of the window from before and one from after, or the reason why there is none
 
 If the window is certain but no control can be identified, it saves the point within the window instead, marked as fallback evidence with "secure-field check unavailable". It never makes up a role or label.
 
 - **Not looked up:** a click in another window, on the recorder panel, or while paused or suspended.
 - **Secure fields:** the check comes first. A click in one suspends the recording, and nothing about the click is kept.
-- **Not certain to be safe:** if the app does not answer, the click is left out and that moment is marked incomplete. The same happens if clicks arrive faster than they can be handled, macOS stops reporting them, or recording pauses or stops before a click has been checked. The session then says when clicks may be missing.
-- **Not recorded yet:** right-clicks, Control-clicks and drags of 4 points or more. A double-click is saved as two clicks. A click that opens a menu is usually lost, because the menu suspends the recording before the button is released.
+- **Not certain to be safe:** if the app does not answer, or the menu or sheet that was clicked has closed before it could be looked up, the click is left out and that moment is marked incomplete. The same happens if clicks arrive faster than they can be handled, macOS stops reporting them, or recording pauses or stops before a click has been checked. The session then says when clicks may be missing.
+- **Not recorded yet:** right-clicks, Control-clicks and drags of 4 points or more. A double-click is saved as two clicks. Pressing a control, dragging to an item of its menu and releasing there is a drag, so it is not recorded either.
 
 Stopping gives each saved click a step, with a first instruction such as "Click “Approve” (button)".
 
 ### Screenshots
 
-While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window about twice a second. It shows that window alone, without other windows, menus, sheets, the pointer or the recorder panel. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of a click is written to disk.
+While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window about twice a second. It shows that window with the menus, sheets and dialogs tied to it, and nothing else: no other window, pointer or recorder panel. If one of them extends beyond the window, the image is larger and whatever none of them covers is blank. There is no image while the window and a menu are on displays of different scales. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of a click is written to disk.
 
 - **Before:** the last one that was finished before the button went down, and begun no more than 1 second before that.
 - **After:** the first one, up to 2 seconds after the release, that is identical to the one before it. If there is none, or the window is clicked again first, the last one in that time is kept and labelled "did not settle". A blinking text cursor or an animation is enough for that.

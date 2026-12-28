@@ -281,6 +281,7 @@ fn renders_in_light_and_dark() {
                     origin: ScreenPoint { x: 12., y: 42. },
                     scale: 2.,
                 },
+                window: Some(ScreenPoint { x: 12., y: 42. }),
             }),
         }));
         recording.append(4200, action, vec![]).unwrap();

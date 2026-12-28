@@ -1042,6 +1042,7 @@ mod tests {
                 origin: ScreenPoint { x: -200.0, y: 40.0 },
                 scale: 2.0,
             },
+            window: ScreenPoint { x: -200.0, y: 40.0 },
             pixels: [shows, 0, 0, 255].repeat(8),
         }
     }
@@ -1135,6 +1136,7 @@ mod tests {
                 width: 4,
                 height: 2,
                 mapping: shot(0).mapping,
+                window: Some(shot(0).window),
             })
         };
         let after = expected(2, 2100, 2150);

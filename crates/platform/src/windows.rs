@@ -37,8 +37,18 @@ pub fn all_windows() -> Vec<Window> {
     list(CGWindowListOption::OptionAll)
 }
 
+/// Whether a window is on screen, including those that the lists above leave out, such as the
+/// desktop.
+pub fn is_on_screen(id: u32) -> bool {
+    let windows = list_with(CGWindowListOption::OptionOnScreenOnly);
+    windows.iter().any(|window| window.id == id)
+}
+
 fn list(which: CGWindowListOption) -> Vec<Window> {
-    let options = which | CGWindowListOption::ExcludeDesktopElements;
+    list_with(which | CGWindowListOption::ExcludeDesktopElements)
+}
+
+fn list_with(options: CGWindowListOption) -> Vec<Window> {
     let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
         return Vec::new();
     };
