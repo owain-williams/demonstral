@@ -71,6 +71,13 @@ impl Workflow {
         self.steps.iter_mut().find(|step| step.id == id)
     }
 
+    /// Removes a step for good. Its ID is not used again. Returns whether there was one.
+    pub fn remove_step(&mut self, id: StepId) -> bool {
+        let count = self.steps.len();
+        self.steps.retain(|step| step.id != id);
+        self.steps.len() < count
+    }
+
     /// Whether a step was ever added, even if it is gone now.
     pub fn has_had_steps(&self) -> bool {
         self.last_step > 0
@@ -115,6 +122,21 @@ mod tests {
         let json = serde_json::to_string(&workflow).unwrap();
         assert_eq!(serde_json::from_str::<Workflow>(&json).unwrap(), workflow);
         assert!(workflow.has_consistent_ids());
+    }
+
+    #[test]
+    fn the_id_of_a_removed_step_is_never_used_again() {
+        let mut workflow = Workflow::default();
+        let first = workflow.add_step("One", vec![]);
+        let last = workflow.add_step("Two", vec![]);
+        assert!(workflow.remove_step(last));
+        assert!(!workflow.remove_step(last));
+
+        let json = serde_json::to_string(&workflow).unwrap();
+        let mut workflow: Workflow = serde_json::from_str(&json).unwrap();
+        assert_eq!(workflow.add_step("Three", vec![]), StepId(3));
+        assert!(workflow.remove_step(first) && workflow.remove_step(StepId(3)));
+        assert!(workflow.has_had_steps());
     }
 
     #[test]

@@ -19,8 +19,9 @@ use crate::{
 
 /// Version of the session folder: `session.json`, the journal and the asset layout.
 /// Version 2 added lifecycle records to the journal, and version 3 clicks and records of
-/// incomplete stretches, and version 4 screenshots of clicks.
-const SESSION_VERSION: u32 = 4;
+/// incomplete stretches, and version 4 screenshots of clicks. Version 5 added `deletion.json`
+/// and moved the lock from the journal to the folder.
+const SESSION_VERSION: u32 = 5;
 /// Version 2 added review decisions, outcomes, rationales and approval gates to steps.
 const WORKFLOW_VERSION: u32 = 2;
 

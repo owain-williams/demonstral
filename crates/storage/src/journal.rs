@@ -3,16 +3,20 @@
 //! A record counts as saved once its whole line, including the newline, is on disk.
 
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Component, Path},
 };
 
-use demonstral_engine::{Event, Gap, Incomplete, Lifecycle, gaps};
+use demonstral_engine::{Action, Event, Gap, Incomplete, Lifecycle, gaps};
 use demonstral_model::{AssetId, EventId};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Result, While};
+use crate::{
+    error::{Error, Result, While},
+    files,
+};
 
 pub const JOURNAL_FILE: &str = "journal.jsonl";
 
@@ -112,6 +116,46 @@ impl Journal {
         Ok(())
     }
 
+    /// Drops these events and the images that no other event uses.
+    pub fn forget(&mut self, ids: &[EventId]) {
+        let forgotten: Vec<_> = self
+            .events
+            .extract_if(.., |event| ids.contains(&event.id))
+            .flat_map(|event| assets_of(&event))
+            .collect();
+        let kept: HashSet<_> = self.events.iter().flat_map(assets_of).collect();
+        self.assets
+            .retain(|asset| !forgotten.contains(&asset.id) || kept.contains(&asset.id));
+    }
+
+    /// Removes the events and assets that are no longer in here from the file, in one step.
+    /// Everything else in it stays exactly as it was recorded. Needs the exclusive lock.
+    pub fn replace(&self, dir: &Path) -> io::Result<()> {
+        let old = fs::read(dir.join(JOURNAL_FILE))?;
+        let mut new = Vec::with_capacity(old.len());
+        for line in old.split_inclusive(|byte| *byte == b'\n') {
+            let is_kept = match serde_json::from_slice(line) {
+                Ok(Record::Event(event)) => {
+                    let events = &self.events;
+                    events.binary_search_by_key(&event.id, |e| e.id).is_ok()
+                }
+                Ok(Record::Asset(asset)) => {
+                    let assets = &self.assets;
+                    assets.binary_search_by_key(&asset.id, |a| a.id).is_ok()
+                }
+                // One that was cut short is still ignored when reading.
+                Ok(Record::Lifecycle(_) | Record::Incomplete(_)) | Err(_) => true,
+            };
+            if is_kept {
+                new.extend_from_slice(line);
+            }
+        }
+        if new == old {
+            return Ok(());
+        }
+        files::replace(dir, JOURNAL_FILE, &new)
+    }
+
     /// The stretches in which recording was paused.
     pub fn gaps(&self) -> Vec<Gap> {
         gaps(&self.lifecycle)
@@ -152,6 +196,16 @@ impl Journal {
     }
 }
 
+/// Every image an event refers to.
+fn assets_of(event: &Event) -> Vec<AssetId> {
+    let mut assets = event.evidence.clone();
+    if let Action::Click(click) = &event.action {
+        let images = [&click.before, &click.after].into_iter();
+        assets.extend(images.filter_map(|image| Some(image.screenshot()?.asset)));
+    }
+    assets
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct MissingAsset {
     pub id: AssetId,
@@ -189,14 +243,12 @@ pub struct JournalWriter {
 }
 
 impl JournalWriter {
-    /// Opens a journal for appending and locks it. The system releases the lock when
-    /// the process ends for any reason, so a held lock means a live recording.
+    /// Opens a journal for appending. Needs the exclusive lock.
     pub fn open(dir: &Path) -> Result<Self> {
         let file = OpenOptions::new()
             .append(true)
             .open(dir.join(JOURNAL_FILE))
             .doing("open the recorded events")?;
-        lock(&file)?;
         let length = file.metadata().doing("open the recorded events")?.len();
         Ok(Self {
             sink: Box::new(file),
@@ -239,16 +291,6 @@ impl Sink for NoSink {
 
     fn truncate(&mut self, _: u64) -> io::Result<()> {
         unreachable!()
-    }
-}
-
-/// Locks a journal, or fails with `InUse` if a recording or another change
-/// holds it.
-pub fn lock(file: &File) -> Result<()> {
-    match file.try_lock() {
-        Ok(()) => Ok(()),
-        Err(fs::TryLockError::WouldBlock) => Err(Error::InUse),
-        Err(fs::TryLockError::Error(error)) => Err(error).doing("lock the recorded events"),
     }
 }
 

@@ -177,6 +177,8 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and rev
 | RV-10 | After `chmod 500` on the session's folder, an edit says that it is not saved, and leaving asks first. "Try again" works after `chmod 700` | not yet verified | | | | |
 | RV-11 | Everything works using only the keyboard, with visible focus that is scrolled into view, and VoiceOver reads steps with their decision, images, details and fields | not yet verified | | | | |
 | RV-12 | With Fixture Controls near the left or bottom edge of the display so that the Colour menu extends beyond it, clicking Green gives a step whose outline is exactly around Green in the image from before | not yet verified | | | | |
+| RV-13 | "Delete step…" asks first and says that it cannot be undone and does not cover backups or forensic erasure; Return and Escape do not delete. Confirming removes the step, its line in `journal.jsonl` and its images from `assets` | not yet verified | | | | |
+| RV-14 | After clicking Approve twice, 3 seconds apart, deleting one step keeps every image that the other still shows. After quitting and reopening, the deleted step is still gone | not yet verified | | | | |
 
 ## Fixture app
 

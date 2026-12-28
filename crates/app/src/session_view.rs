@@ -129,6 +129,7 @@ impl SessionView {
             cx.emit(SessionViewEvent::Closed(next));
             return;
         }
+        let is_deleting = review.read(cx).is_deleting();
         self.leaving = Some(cx.spawn_in(window, async move |this, cx| {
             let mut can_leave = false;
             // Edits made while saving are saved too.
@@ -158,6 +159,10 @@ impl SessionView {
                     break;
                 }
             }
+            // A step the user thinks is gone is still there. They have to see that.
+            let is_not_deleted =
+                review.read_with(cx, |review, _| review.delete_problem().is_some());
+            can_leave &= !(is_deleting && is_not_deleted);
             this.update(cx, |this, cx| {
                 this.leaving = None;
                 if can_leave {
@@ -302,6 +307,11 @@ impl SessionView {
             ),
             _ => None,
         };
+        let not_deleted = review.read(cx).delete_problem().cloned().map(|problem| {
+            ui::notice("not-deleted", "The step was not deleted", problem, cx)
+                .flex_none()
+                .debug_selector(|| "not-deleted".into())
+        });
         div()
             .size_full()
             .flex()
@@ -309,6 +319,7 @@ impl SessionView {
             .gap(px(12.))
             .child(header)
             .children(not_saved)
+            .children(not_deleted)
             .children(self.problems(session, cx))
             .child(div().flex_1().min_h_0().child(review.clone()))
             .into_any_element()
@@ -438,6 +449,15 @@ fn problems(session: &Session) -> Vec<(&'static str, String)> {
         problems.push((
             "Screenshots missing",
             format!("Not found on disk: {}.", list.join("; ")),
+        ));
+    }
+    if let Some(error) = &session.cleanup_problem {
+        problems.push((
+            "Deletion not finished",
+            format!(
+                "A step is deleted, but some of its files are still on disk. {error} Demonstral \
+                 tries again with your next edit, and whenever you open this demonstration."
+            ),
         ));
     }
     problems

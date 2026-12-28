@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review and edit. **Recording has only been tested with a stand-in for macOS. Other interactions, redaction and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review, edit and delete. **Recording has only been tested with a stand-in for macOS. Other interactions, redaction and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -166,7 +166,15 @@ Opening a finished recording shows its steps on the left, the evidence of the se
 
 Edits are saved shortly after you stop typing, and when you leave the screen or quit. If saving fails, the screen says so and leaving asks first. Editing never changes the journal of recorded events.
 
-**Screenshots and labels can contain confidential information, including text you typed.** Demonstral does not detect it, and cannot remove it from a recording yet, other than by deleting the whole demonstration.
+### Deleting a step
+
+"Delete step…" asks first, and cannot be undone. It removes the step, the events that only this step describes, and the images that no remaining event uses. Images that another step uses are kept. The other steps and events keep their order and IDs, and the ID of the deleted step is not used again.
+
+This removes the data from Demonstral's storage only. It does not affect copies in backups, and it is not a forensic erasure of the disk.
+
+If a crash cuts it short, the step is either still complete or gone, and opening the demonstration removes any files that are left. If the step is gone but its files cannot be removed, the review screen says "Deletion not finished", and Demonstral tries again with the next edit and the next time the demonstration is opened.
+
+**Screenshots and labels can contain confidential information, including text you typed.** Demonstral does not detect it, and cannot remove part of an image or text yet, other than by deleting the step or the whole demonstration.
 
 In the step list, Up, Down, Home and End select a step. With the evidence focused, Up, Down, Page Up and Page Down scroll it.
 
@@ -178,8 +186,9 @@ Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sess
 |---|---|
 | `session.json` | Name, dates and state |
 | `workflow.json` | What you wrote and decided: the goal, and the text, approval gate and review decision of each step |
-| `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order |
+| `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order. Only deleting a step removes records |
 | `assets/` | Captured images, named by asset ID |
+| `deletion.json` | Only while a step is being deleted: its ID, those of its events, and when |
 
 The apps you block are kept beside that folder, in `blocked-apps.json`, and apply to every demonstration. If that file cannot be read, no window can be chosen.
 

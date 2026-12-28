@@ -8,12 +8,13 @@ use std::{collections::HashMap, ops::Range, sync::Arc, thread, time::Duration};
 
 use demonstral_engine::{Action, Event, Image, Screenshot, SessionState};
 use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Step, StepId};
-use demonstral_storage::{Session, SessionStore};
+use demonstral_storage::{Result as StorageResult, Session, SessionStore};
 use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
-    KeyBinding, ObjectFit, Pixels, RenderImage, Role, ScrollHandle, ScrollStrategy, SharedString,
-    Stateful, StyledText, Subscription, Task, Toggled, UniformListScrollHandle, Window, actions,
-    div, img, point, prelude::*, px, relative, text, uniform_list,
+    KeyBinding, ObjectFit, Pixels, PromptButton, PromptLevel, RenderImage, Role, ScrollHandle,
+    ScrollStrategy, SharedString, Stateful, StyledText, Subscription, Task, Toggled,
+    UniformListScrollHandle, Window, actions, div, img, point, prelude::*, px, relative, text,
+    uniform_list,
 };
 
 use crate::{
@@ -222,6 +223,10 @@ pub struct Review {
     session: Session,
     saver: Arc<Saver>,
     saving: Saving,
+    /// The step that the user has confirmed to delete, until that is done.
+    deleting: Option<StepId>,
+    /// Why the last deletion did not happen.
+    delete_problem: Option<SharedString>,
     /// Replacing this puts off saving.
     _autosave: Task<()>,
     goal: Entity<TextInput>,
@@ -236,6 +241,7 @@ pub struct Review {
     gate_focus: FocusHandle,
     decision_focus: FocusHandle,
     exclusion_focus: FocusHandle,
+    deletion_focus: FocusHandle,
     details_scroll: ScrollHandle,
     /// What was last scrolled into view because it got the focus.
     followed: Option<FocusHandle>,
@@ -268,6 +274,8 @@ impl Review {
             saver: Arc::new(Saver::new(store.clone(), session.id)),
             store,
             saving: Saving::Saved,
+            deleting: None,
+            delete_problem: None,
             _autosave: Task::ready(()),
             goal,
             editor: None,
@@ -280,6 +288,7 @@ impl Review {
             gate_focus: tab_stop(),
             decision_focus: tab_stop(),
             exclusion_focus: tab_stop(),
+            deletion_focus: tab_stop(),
             details_scroll: ScrollHandle::new(),
             followed: None,
             session,
@@ -305,13 +314,28 @@ impl Review {
         &self.saving
     }
 
+    pub fn is_deleting(&self) -> bool {
+        self.deleting.is_some()
+    }
+
+    /// Why the last deletion did not happen.
+    pub fn delete_problem(&self) -> Option<&SharedString> {
+        self.delete_problem.as_ref()
+    }
+
     /// Returns only when everything is on disk, including a save already under way: the app is
     /// about to end, and GPUI would not wait long enough.
     pub fn save_before_exit(&self) {
-        let saver = &self.saver;
+        let (saver, deleting) = (&self.saver, self.deleting);
         thread::scope(|scope| {
             // Nobody is left to tell if this fails.
-            scope.spawn(|| saver.save().ok());
+            scope.spawn(move || {
+                if let Some(step) = deleting {
+                    // Does nothing if it was done in the meantime.
+                    saver.delete(step).ok();
+                }
+                saver.save().ok();
+            });
         });
     }
 
@@ -326,14 +350,17 @@ impl Review {
             let saved = save.await;
             this.update(cx, |this, cx| {
                 match saved {
-                    Ok(()) => {
-                        // Storage does the same.
-                        if this.session.summary.state == SessionState::Completed {
-                            this.session.summary.state = SessionState::Review;
+                    Ok(has_written) => {
+                        if has_written {
+                            // Storage does the same.
+                            if this.session.summary.state == SessionState::Completed {
+                                this.session.summary.state = SessionState::Review;
+                            }
+                            this.session.modified = std::time::SystemTime::now();
+                            this.session.cleanup_problem = None;
                         }
-                        this.session.modified = std::time::SystemTime::now();
                         // Otherwise there were more edits meanwhile, and another save follows.
-                        if !this.saver.is_waiting() {
+                        if !this.saver.is_waiting() && !this.is_deleting() {
                             this.saving = Saving::Saved;
                         }
                     }
@@ -360,6 +387,102 @@ impl Review {
             }
         });
         cx.notify();
+    }
+
+    fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        const DELETE: usize = 1;
+        let Some((_, step)) = self.selected() else {
+            return;
+        };
+        if self.is_deleting() {
+            return;
+        }
+        let id = step.id;
+        // macOS presses the first button for Return, so that is the harmless one.
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Delete {id}, “{}”?", heading(step)),
+            Some(
+                "This removes the step, what was recorded for it and its images from \
+                 Demonstral's storage, and cannot be undone. Images that another step uses are \
+                 kept. Copies in backups are not affected, and this is not a forensic erasure \
+                 of the disk.",
+            ),
+            &[
+                PromptButton::cancel("Cancel"),
+                PromptButton::new("Delete step"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(DELETE) {
+                return;
+            }
+            let Ok(deletion) = this.update(cx, |this, cx| this.delete(id, cx)) else {
+                return;
+            };
+            let deleted = deletion.await;
+            this.update_in(cx, |this, window, cx| {
+                this.after_deletion(id, deleted, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn delete(&mut self, id: StepId, cx: &mut Context<Self>) -> Task<StorageResult<Session>> {
+        self.deleting = Some(id);
+        self.delete_problem = None;
+        if self.saving == Saving::Saved {
+            self.saving = Saving::Waiting;
+        }
+        cx.notify();
+        let saver = self.saver.clone();
+        cx.background_spawn(async move { saver.delete(id) })
+    }
+
+    fn after_deletion(
+        &mut self,
+        id: StepId,
+        deleted: StorageResult<Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.deleting = None;
+        // Saves what was edited meanwhile, and finds out whether everything is saved.
+        self.save(cx).detach();
+        cx.notify();
+        let left = match deleted {
+            Ok(left) => left,
+            Err(error) => {
+                self.delete_problem = Some(error.to_string().into());
+                return;
+            }
+        };
+        let selected = self.selected().map(|(index, step)| (index, step.id));
+        // The workflow in here can have newer edits of the other steps.
+        self.session.workflow.remove_step(id);
+        self.session = Session {
+            workflow: std::mem::take(&mut self.session.workflow),
+            ..left
+        };
+        let count = self.session.workflow.steps().len();
+        if let Some((index, selected)) = selected
+            && selected == id
+        {
+            self.editor = None;
+            // The one that takes its place, or else the last.
+            self.select_index(index.min(count.saturating_sub(1)), cx);
+        }
+        // Lets go of its images, also if no step is left to select.
+        self.load_pictures(cx);
+        // The button may be gone, and would otherwise be aimed at the next step.
+        let focus = if count == 0 {
+            self.goal.focus_handle(cx)
+        } else {
+            self.list_focus.clone()
+        };
+        window.focus(&focus, cx);
     }
 
     fn selected(&self) -> Option<(usize, &Step)> {
@@ -1066,6 +1189,14 @@ impl Review {
         let exclude = ui::secondary_button("exclude", label, cx, decide(to))
             .track_focus(&self.exclusion_focus)
             .debug_selector(move || selector.into());
+        let delete = ui::secondary_button(
+            "delete-step",
+            "Delete step…",
+            cx,
+            cx.listener(|this, _, window, cx| this.confirm_delete(window, cx)),
+        )
+        .track_focus(&self.deletion_focus)
+        .debug_selector(|| "delete-step".into());
         let element = div()
             .flex()
             .flex_col()
@@ -1094,7 +1225,8 @@ impl Review {
                     .flex_wrap()
                     .gap(px(12.))
                     .children(review)
-                    .child(exclude),
+                    .child(exclude)
+                    .child(delete),
             );
         (
             Some(self.decision_focus.clone()),

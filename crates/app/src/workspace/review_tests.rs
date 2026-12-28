@@ -568,3 +568,155 @@ fn long_text_is_shown_in_full(cx: &mut TestAppContext) {
     let at = rationale.find('X').unwrap();
     assert!(at > 0 && at < text.trim().len(), "{at}");
 }
+
+/// Three clicks. The first two share their image from before; the second has one of its own
+/// from after.
+fn sharing_an_image() -> Fixture {
+    Fixture::new(|recording| {
+        let origin = ScreenPoint { x: 0., y: 0. };
+        for (at_ms, shows) in [(1000, 150), (3000, 160)] {
+            let before = screenshot(recording, at_ms - 100, origin, 1., 100);
+            let after = screenshot(recording, at_ms + 500, origin, 1., shows);
+            let (before, after) = (Image::Captured(before), Image::Captured(after));
+            record_click(recording, at_ms, button(), before, after);
+        }
+        let none = Image::Unavailable(NoImage::NotInTime);
+        record_click(recording, 5000, button(), none, none);
+    })
+}
+
+fn step_ids(fixture: &Fixture) -> Vec<u32> {
+    let workflow = fixture.workflow();
+    workflow.steps().iter().map(|step| step.id.0).collect()
+}
+
+fn images(fixture: &Fixture) -> usize {
+    fs::read_dir(fixture.dir().join("assets")).unwrap().count()
+}
+
+fn answer(answer: &str, cx: &mut VisualTestContext) {
+    cx.simulate_prompt_answer(answer);
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_step_is_deleted_only_after_confirmation_and_for_good(cx: &mut TestAppContext) {
+    let fixture = sharing_an_image();
+    let journal = fixture.journal();
+    let (_, window) = fixture.open(cx);
+    assert_eq!(images(&fixture), 3);
+    click("step-1", window);
+
+    click("delete-step", window);
+    let (title, detail) = window.pending_prompt().unwrap();
+    assert!(title.starts_with("Delete step-002, "), "{title}");
+    for promise in [
+        "from Demonstral's storage",
+        "cannot be undone",
+        "Copies in backups are not affected",
+        "not a forensic erasure",
+    ] {
+        assert!(detail.contains(promise), "{promise}");
+    }
+    answer("Cancel", window);
+    assert_eq!(step_ids(&fixture), [1, 2, 3]);
+    assert_eq!(fixture.journal(), journal);
+
+    // An edit that is not saved yet is kept, also one of the step itself.
+    click("step-0", window);
+    write("field-title", "Approve", window);
+    click("step-1", window);
+    write("field-title", "Private", window);
+    click("delete-step", window);
+    answer("Delete step", window);
+    assert_eq!(step_ids(&fixture), [1, 3]);
+    assert_eq!(images(&fixture), 2);
+    assert_eq!(fixture.step(0).authored().title.as_deref(), Some("Approve"));
+    // The next step is selected.
+    assert!(is_shown("no-image-before", window) && !is_shown("step-2", window));
+    // The image that both used still shows.
+    press("up", window);
+    assert!(is_shown("image-before", window) && is_shown("image-after", window));
+    assert!(!is_shown("no-image-before", window));
+
+    // Neither a later edit nor a restart brings the step back.
+    write("field-rationale", "It is due", window);
+    wait_for_save(window);
+    let mut restarted = cx.new_app();
+    let (_, window) = fixture.open(&mut restarted);
+    assert!(is_shown("step-1", window) && !is_shown("step-2", window));
+    assert!(is_shown("image-before", window));
+    assert_eq!(step_ids(&fixture), [1, 3]);
+    assert!(!fixture.dir().join("deletion.json").exists());
+}
+
+#[gpui::test]
+fn every_step_can_be_deleted_from_the_keyboard(cx: &mut TestAppContext) {
+    let fixture = sharing_an_image();
+    let (workspace, cx) = fixture.open(cx);
+    click("step-2", cx);
+    // Back from the list, past "Next undecided" if there is another, and "Back to library", to
+    // the last control of the screen.
+    for (left, stops) in [(2, 3), (1, 3), (0, 2)] {
+        for _ in 0..stops {
+            press("shift-tab", cx);
+        }
+        press("enter", cx);
+        answer("Delete step", cx);
+        assert_eq!(step_ids(&fixture).len(), left);
+    }
+    assert!(is_shown("empty", cx) && !is_shown("delete-step", cx));
+    assert_eq!(images(&fixture), 0);
+    // The focus is still somewhere, so shortcuts work.
+    press("cmd-n", cx);
+    assert!(workspace.read_with(cx, |workspace, _| matches!(
+        workspace.screen,
+        Screen::New(_)
+    )));
+}
+
+#[gpui::test]
+fn a_step_that_could_not_be_deleted_stays_and_says_so(cx: &mut TestAppContext) {
+    let fixture = sharing_an_image();
+    let set_mode = |path: PathBuf, mode| {
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    };
+    let (workspace, cx) = fixture.open(cx);
+    set_mode(fixture.dir(), 0o500);
+    click("delete-step", cx);
+    // Leaving straight away does not hide the failure.
+    cx.simulate_prompt_answer("Delete step");
+    let is_deleting = |cx: &VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            let Screen::Session(view) = &workspace.screen else {
+                panic!("not opened");
+            };
+            view.read(cx).review().unwrap().read(cx).is_deleting()
+        })
+    };
+    while !is_deleting(cx) {
+        assert!(cx.executor().tick());
+    }
+    press("escape", cx);
+    set_mode(fixture.dir(), 0o700);
+    assert!(workspace.read_with(cx, |workspace, _| matches!(
+        workspace.screen,
+        Screen::Session(_)
+    )));
+    assert!(is_shown("not-deleted", cx) && is_shown("step-2", cx));
+    assert_eq!(step_ids(&fixture), [1, 2, 3]);
+
+    // Here it is gone, but its files are not.
+    click("step-1", cx);
+    set_mode(fixture.dir().join("assets"), 0o500);
+    click("delete-step", cx);
+    answer("Delete step", cx);
+    assert!(!is_shown("not-deleted", cx) && !is_shown("step-2", cx));
+    assert!(is_shown("explain", cx));
+    assert_eq!(images(&fixture), 3);
+    set_mode(fixture.dir().join("assets"), 0o700);
+    write("field-title", "Approve", cx);
+    wait_for_save(cx);
+    assert!(!is_shown("explain", cx));
+    assert_eq!(images(&fixture), 2);
+}

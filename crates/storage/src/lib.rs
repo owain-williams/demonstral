@@ -4,19 +4,23 @@
 //! Sessions/<session ID>/
 //! ├── session.json    name, dates and state
 //! ├── workflow.json   what the user authored: goal, steps and review decisions
-//! ├── journal.jsonl   what was observed, in order; only ever appended to
-//! └── assets/         captured images, named by asset ID
+//! ├── journal.jsonl   what was observed, in order; appended to while recording, and replaced
+//! │                   only to delete a step
+//! ├── assets/         captured images, named by asset ID
+//! └── deletion.json   a deleted step, until everything of it is gone
 //! ```
 //!
 //! Must not depend on GPUI or macOS capture code (enforced by `demonstral-boundaries`).
 #![forbid(unsafe_code)]
 
 mod blocked_apps;
+mod deletion;
 mod document;
 mod error;
 mod files;
 mod journal;
 mod live;
+mod lock;
 mod recording;
 
 use std::{
@@ -29,10 +33,11 @@ use std::{
 };
 
 use demonstral_engine::{Interruption, SessionAction, SessionState};
-use demonstral_model::Workflow;
+use demonstral_model::{StepId, Workflow};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use deletion::{DELETION_FILE, Deletion};
 use document::{SessionRecord, from_ms, to_ms};
 use error::While;
 use journal::JOURNAL_FILE;
@@ -124,6 +129,9 @@ pub struct Session {
     pub workflow: Workflow,
     pub journal: Journal,
     pub missing_assets: Vec<MissingAsset>,
+    /// Why files of a deleted step are still on disk. The step itself is gone, and removing
+    /// them is tried again whenever the session is opened or changed.
+    pub cleanup_problem: Option<Error>,
 }
 
 /// The sessions in one directory. Every method reads or writes files, so call it away
@@ -194,45 +202,49 @@ impl SessionStore {
         let dir = self.dir(id);
         let record = read_record(&dir);
         let modified = match &record {
-            Ok((record, _)) => from_ms(record.modified_at_ms),
+            Ok(record) => from_ms(record.modified_at_ms),
             Err(_) => last_change(&dir),
         };
         SessionEntry {
             id,
             modified,
             size: files::size_of_dir(&dir).unwrap_or_default(),
-            summary: record.map(|(record, _)| summary(&record)),
+            summary: record.map(|record| summary(&record)),
         }
     }
 
     /// Reads a session in full. If its recording ended unexpectedly, marks it as
-    /// interrupted if the disk allows it; nothing else is changed, and nothing at all if
-    /// it is unreadable.
+    /// interrupted, and if deleting a step was cut short, finishes that; both if the disk
+    /// allows it. Nothing else is changed, and nothing at all if it is unreadable.
     pub fn open(&self, id: SessionId) -> Result<Session> {
         let dir = self.dir(id);
-        let (record, liveness) = read_record(&dir)?;
-        if matches!(liveness, Liveness::Live) {
-            return Err(Error::InUse);
-        }
-        let mut workflow = document::read_workflow(&dir)?;
-        let journal = Journal::read(&dir, record.interruption.is_some())?;
-        // An interrupted recording had no chance to save its steps. They are saved with the
-        // first edit.
-        document::add_recorded_steps(&mut workflow, &journal.events);
-        if let Liveness::Abandoned(_lock) = &liveness {
-            // Best effort: a full disk must not hide what was saved. If this fails, the
-            // session is recognised as interrupted again the next time it is read.
+        let mut cleanup_problem = None;
+        let _lock = if dir.join(DELETION_FILE).exists() {
+            let lock = lock::exclusive(&dir)?;
+            // Best effort: a full disk must not hide what is left.
+            cleanup_problem = deletion::finish(&dir).err();
+            lock
+        } else {
+            lock::shared(&dir)?
+        };
+        let saved = SessionRecord::read(&dir)?;
+        let is_abandoned = saved.state.is_active();
+        let mut record = if is_abandoned {
+            interrupted(&dir, &saved)?
+        } else {
+            saved
+        };
+        let (mut workflow, mut journal) = read_contents(&dir, &record)?;
+        if is_abandoned {
+            // Best effort as well. If this fails, the session is recognised as interrupted
+            // again the next time it is read.
             let _ = record.write(&dir);
         }
-        Ok(Session {
-            id,
-            summary: summary(&record),
-            modified: from_ms(record.modified_at_ms),
-            size: files::size_of_dir(&dir).doing("measure the session")?,
-            workflow,
-            missing_assets: journal.missing_assets(&dir),
-            journal,
-        })
+        if let Some(deletion) = deletion::pending(&dir)? {
+            deletion.apply(&mut workflow, &mut journal);
+            deletion.apply_to_record(&mut record);
+        }
+        Ok(session(&dir, &record, workflow, journal, cleanup_problem))
     }
 
     /// Reads a captured image, as listed in the session's journal.
@@ -278,13 +290,37 @@ impl SessionStore {
     pub fn delete(&self, id: SessionId) -> Result<()> {
         let dir = self.dir(id);
         // Held until the folder is gone, so that no recording can start in it.
-        let journal = File::open(dir.join(JOURNAL_FILE)).ok();
-        if let Some(journal) = &journal {
-            journal::lock(journal)?;
+        let lock = lock::exclusive(&dir);
+        if matches!(lock, Err(Error::InUse)) {
+            return Err(Error::InUse);
         }
         fs::remove_dir_all(&dir)
             .and_then(|()| files::sync_dir(&self.root))
             .doing("delete the session")
+    }
+
+    /// Permanently removes a step, its events and the images that no other step uses, and
+    /// returns what is left. If this fails or is cut short, either nothing has changed or the
+    /// step is gone; files that then remain are removed later. Does nothing if there is no
+    /// such step.
+    pub fn delete_step(&self, id: SessionId, step: StepId) -> Result<Session> {
+        let dir = self.dir(id);
+        let (_lock, mut record) = lock_record(&dir)?;
+        if matches!(record.state, SessionState::Draft | SessionState::Ready) {
+            return Err(Error::WrongTime(record.state));
+        }
+        let (mut workflow, mut journal) = read_contents(&dir, &record)?;
+        let mut cleanup_problem = None;
+        if let Some(deletion) = Deletion::new(&workflow, step) {
+            // Saves an interruption that was only just noticed. It also raises the format
+            // version, so that no version of Demonstral that ignores deletions opens this.
+            record.write(&dir)?;
+            deletion.commit(&dir)?;
+            deletion.apply(&mut workflow, &mut journal);
+            deletion.apply_to_record(&mut record);
+            cleanup_problem = deletion::finish(&dir).err();
+        }
+        Ok(session(&dir, &record, workflow, journal, cleanup_problem))
     }
 
     fn dir(&self, id: SessionId) -> PathBuf {
@@ -292,67 +328,80 @@ impl SessionStore {
     }
 }
 
-enum Liveness {
-    /// Not being recorded.
-    Idle,
-    /// Being recorded now.
-    Live,
-    /// Saved as being recorded, but nothing is recording it. While the file is held,
-    /// no other part of Demonstral can change the session.
-    Abandoned(File),
-}
-
-/// Reads a session's record. An abandoned recording is returned as interrupted, which
-/// is not saved.
-fn read_record(dir: &Path) -> Result<(SessionRecord, Liveness)> {
-    let record = SessionRecord::read(dir)?;
-    if !record.state.is_active() {
-        return Ok((record, Liveness::Idle));
-    }
-    let journal = open_journal(dir)?;
-    match journal.try_lock_shared() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok((record, Liveness::Live)),
-        Err(fs::TryLockError::Error(error)) => {
-            return Err(error).doing("check whether the session is being recorded");
+/// Reads a session's record without changing it. An abandoned recording is returned as
+/// interrupted.
+fn read_record(dir: &Path) -> Result<SessionRecord> {
+    let mut record = SessionRecord::read(dir)?;
+    if record.state.is_active() {
+        let _lock = match lock::shared(dir) {
+            // A live recording holds the lock.
+            Err(Error::InUse) => return Ok(record),
+            lock => lock?,
+        };
+        // The recording may have finished properly since the first read.
+        record = SessionRecord::read(dir)?;
+        if record.state.is_active() {
+            record = interrupted(dir, &record)?;
         }
     }
-    // The recording may have finished properly since the first read.
-    let record = SessionRecord::read(dir)?;
-    if !record.state.is_active() {
-        return Ok((record, Liveness::Idle));
+    if let Ok(Some(deletion)) = deletion::pending(dir) {
+        deletion.apply_to_record(&mut record);
     }
-    let interrupted = interrupted(&record, &journal)?;
-    Ok((interrupted, Liveness::Abandoned(journal)))
+    Ok(record)
 }
 
-/// Locks a session that is not being recorded, then reads its record. Hold the file
-/// until every change is written, so that no recording can start in between.
+/// Locks a session that is not being recorded, finishes what was cut short, then reads its
+/// record. Hold the file until every change is written, so that no recording can start in
+/// between.
 fn lock_record(dir: &Path) -> Result<(File, SessionRecord)> {
-    let journal = open_journal(dir)?;
-    journal::lock(&journal)?;
+    let lock = lock::exclusive(dir)?;
+    deletion::finish(dir)?;
     let mut record = SessionRecord::read(dir)?;
     if record.state.is_active() {
         // A live recording would hold the lock.
-        record = interrupted(&record, &journal)?;
+        record = interrupted(dir, &record)?;
     }
-    Ok((journal, record))
+    Ok((lock, record))
 }
 
-fn open_journal(dir: &Path) -> Result<File> {
-    File::open(dir.join(JOURNAL_FILE)).doing("open the recorded events")
+/// Reads what was authored and what was recorded, as the files have it.
+fn read_contents(dir: &Path, record: &SessionRecord) -> Result<(Workflow, Journal)> {
+    let mut workflow = document::read_workflow(dir)?;
+    let journal = Journal::read(dir, record.interruption.is_some())?;
+    // An interrupted recording had no chance to save its steps. They are saved with the
+    // first change.
+    document::add_recorded_steps(&mut workflow, &journal.events);
+    Ok((workflow, journal))
 }
 
 /// The record of an abandoned recording, marked as interrupted.
-fn interrupted(record: &SessionRecord, journal: &File) -> Result<SessionRecord> {
+fn interrupted(dir: &Path, record: &SessionRecord) -> Result<SessionRecord> {
     let mut interrupted = record.after(SessionAction::Interrupt(Interruption::UnexpectedExit))?;
     // The last saved event is the last change, not the moment we noticed.
-    let last_event = journal
-        .metadata()
+    let last_event = fs::metadata(dir.join(JOURNAL_FILE))
         .and_then(|metadata| metadata.modified())
         .map_or(0, to_ms);
     interrupted.modified_at_ms = record.modified_at_ms.max(last_event);
     Ok(interrupted)
+}
+
+fn session(
+    dir: &Path,
+    record: &SessionRecord,
+    workflow: Workflow,
+    journal: Journal,
+    cleanup_problem: Option<Error>,
+) -> Session {
+    Session {
+        id: record.id,
+        summary: summary(record),
+        modified: from_ms(record.modified_at_ms),
+        size: files::size_of_dir(dir).unwrap_or_default(),
+        workflow,
+        missing_assets: journal.missing_assets(dir),
+        journal,
+        cleanup_problem,
+    }
 }
 
 fn summary(record: &SessionRecord) -> Summary {

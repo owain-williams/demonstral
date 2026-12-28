@@ -1,17 +1,19 @@
-//! Saves the authored workflow, one write at a time and always the latest version.
+//! Saves the authored workflow, one write at a time and always the latest version, and
+//! deletes steps in between.
 
 use std::sync::{Mutex, MutexGuard};
 
-use demonstral_model::Workflow;
-use demonstral_storage::{Result, SessionId, SessionStore};
+use demonstral_model::{StepId, Workflow};
+use demonstral_storage::{Result, Session, SessionId, SessionStore};
 
 pub struct Saver {
     store: SessionStore,
     id: SessionId,
     /// The latest version, until it is saved.
     waiting: Mutex<Option<Workflow>>,
-    /// Held while writing. The store refuses two writes at once.
-    writing: Mutex<()>,
+    /// Held while writing. The store refuses two writes at once. Holds the steps that were
+    /// deleted, because a version from before that could still be put here.
+    writing: Mutex<Vec<StepId>>,
 }
 
 impl Saver {
@@ -20,7 +22,7 @@ impl Saver {
             store,
             id,
             waiting: Mutex::new(None),
-            writing: Mutex::new(()),
+            writing: Mutex::new(Vec::new()),
         }
     }
 
@@ -34,18 +36,39 @@ impl Saver {
     }
 
     /// Writes what is waiting, after any write under way. If that fails, it keeps waiting.
+    /// Returns whether there was anything to write. Call it away from the UI thread.
+    pub fn save(&self) -> Result<bool> {
+        self.write(&self.writing())
+    }
+
+    /// Permanently deletes a step, after saving what is waiting, and returns what is left.
     /// Call it away from the UI thread.
-    pub fn save(&self) -> Result<()> {
-        let _writing = self.writing.lock().expect("saving does not panic");
-        let Some(workflow) = self.waiting().take() else {
-            return Ok(());
+    pub fn delete(&self, step: StepId) -> Result<Session> {
+        let mut deleted = self.writing();
+        // The store decides what to delete by what is saved.
+        self.write(&deleted)?;
+        let session = self.store.delete_step(self.id, step)?;
+        deleted.push(step);
+        Ok(session)
+    }
+
+    fn write(&self, deleted: &[StepId]) -> Result<bool> {
+        let Some(mut workflow) = self.waiting().take() else {
+            return Ok(false);
         };
+        for step in deleted {
+            workflow.remove_step(*step);
+        }
         let saved = self.store.save_workflow(self.id, &workflow);
         if saved.is_err() {
             // Unless there is a later version by now.
             self.waiting().get_or_insert(workflow);
         }
-        saved
+        saved.map(|()| true)
+    }
+
+    fn writing(&self) -> MutexGuard<'_, Vec<StepId>> {
+        self.writing.lock().expect("saving does not panic")
     }
 
     fn waiting(&self) -> MutexGuard<'_, Option<Workflow>> {

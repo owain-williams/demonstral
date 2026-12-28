@@ -294,8 +294,7 @@ fn changes_are_refused_while_someone_else_holds_the_session() {
     let store = SessionStore::new(root.path());
     let id = ready_session(&store);
     // As a recording does just before it saves that it has started.
-    let journal = File::open(store.dir(id).join(JOURNAL_FILE)).unwrap();
-    journal::lock(&journal).unwrap();
+    let lock = lock::exclusive(&store.dir(id)).unwrap();
     let before = snapshot(root.path());
 
     let transition = store.transition(id, SessionAction::BackToDraft);
@@ -304,7 +303,7 @@ fn changes_are_refused_while_someone_else_holds_the_session() {
     assert!(matches!(edit, Err(Error::InUse)));
     assert_eq!(snapshot(root.path()), before);
 
-    drop(journal);
+    drop(lock);
     store.transition(id, SessionAction::BackToDraft).unwrap();
 }
 
@@ -387,7 +386,7 @@ fn unreadable_sessions_are_explained_and_left_unchanged() {
         id
     };
     let newer = r#""schemaVersion": 99"#;
-    let session = r#""schemaVersion": 4"#;
+    let session = r#""schemaVersion": 5"#;
     let workflow = r#""schemaVersion": 2"#;
     let cases = [
         (damage("session.json", "{", ""), "session.json", true),

@@ -41,15 +41,80 @@ pub fn replace(dir: &Path, name: &str, content: &[u8]) -> io::Result<()> {
     }
     let written = create_private_file(&temporary)
         .and_then(|mut file| {
+            crash_point();
             file.write_all(content)?;
             file.sync_all()
         })
-        .and_then(|()| fs::rename(&temporary, dir.join(name)));
+        .and_then(|()| {
+            crash_point();
+            fs::rename(&temporary, dir.join(name))
+        });
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     written?;
+    crash_point();
     sync_dir(dir)
+}
+
+/// Removes a file, or a directory with everything in it, unless it is gone already.
+pub fn remove(path: &Path) -> io::Result<()> {
+    crash_point();
+    let removed = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(error) => Err(error),
+    };
+    match removed {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
+}
+
+/// Between two changes on disk, where tests can end what is running as a crash would.
+#[cfg(not(test))]
+fn crash_point() {}
+
+#[cfg(test)]
+use crash::point as crash_point;
+
+#[cfg(test)]
+pub mod crash {
+    use std::{
+        cell::Cell,
+        panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    };
+
+    thread_local! {
+        static REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    struct Crash;
+
+    pub fn point() {
+        match REMAINING.get() {
+            Some(0) => {
+                REMAINING.set(None);
+                resume_unwind(Box::new(Crash));
+            }
+            Some(remaining) => REMAINING.set(Some(remaining - 1)),
+            None => {}
+        }
+    }
+
+    /// Runs `work` until it has passed `points` crash points. Then it ends without cleaning
+    /// up, except that locks are released, as they are when a process ends. `None` if it
+    /// crashed.
+    pub fn after<T>(points: usize, work: impl FnOnce() -> T) -> Option<T> {
+        REMAINING.set(Some(points));
+        let result = catch_unwind(AssertUnwindSafe(work));
+        REMAINING.set(None);
+        match result {
+            Ok(result) => Some(result),
+            Err(cause) if cause.is::<Crash>() => None,
+            Err(cause) => resume_unwind(cause),
+        }
+    }
 }
 
 /// Total size of the files in a directory. Does not follow symbolic links.
