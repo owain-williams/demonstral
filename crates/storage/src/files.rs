@@ -5,6 +5,7 @@
 use std::{
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, Write},
+    ops::{Deref, DerefMut},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
@@ -36,10 +37,45 @@ pub fn replace(dir: &Path, name: &str, content: &[u8]) -> io::Result<()> {
     replace_after(dir, name, content, |_| Ok(())).map(drop)
 }
 
+/// A file that is locked until this is dropped.
+///
+/// Closing the file would not be enough. A process that is being started at that moment, by any
+/// thread, has a copy of the open file until it runs its own program, and the lock would last as
+/// long as that copy.
+pub struct Locked(File);
+
+impl Locked {
+    /// Takes a file that has just been locked.
+    pub fn new(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        // If this fails, closing the file still releases the lock.
+        let _ = self.0.unlock();
+    }
+}
+
+impl Deref for Locked {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl DerefMut for Locked {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
 /// Does the same for a file that is used as a lock. The new file is locked before it gets its
 /// name, so the lock is held throughout by whoever holds both the old file and the returned one.
-pub fn replace_locked(dir: &Path, name: &str, content: &[u8]) -> io::Result<File> {
-    replace_after(dir, name, content, File::lock)
+pub fn replace_locked(dir: &Path, name: &str, content: &[u8]) -> io::Result<Locked> {
+    replace_after(dir, name, content, File::lock).map(Locked::new)
 }
 
 fn replace_after(

@@ -298,7 +298,7 @@ fn changes_are_refused_while_someone_else_holds_the_session() {
     let id = ready_session(&store);
     // As a recording does just before it saves that it has started.
     let journal = File::open(store.dir(id).join(JOURNAL_FILE)).unwrap();
-    journal::lock(&journal).unwrap();
+    let journal = journal::lock(journal).unwrap();
     let before = snapshot(root.path());
 
     let transition = store.transition(id, SessionAction::BackToDraft);
@@ -308,6 +308,19 @@ fn changes_are_refused_while_someone_else_holds_the_session() {
     assert_eq!(snapshot(root.path()), before);
 
     drop(journal);
+    store.transition(id, SessionAction::BackToDraft).unwrap();
+}
+
+#[test]
+fn a_process_that_is_being_started_does_not_prolong_a_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = ready_session(&store);
+    let journal = File::open(store.dir(id).join(JOURNAL_FILE)).unwrap();
+    // Shares the lock, as the copy in a new process does.
+    let _copy = journal.try_clone().unwrap();
+    drop(journal::lock(journal).unwrap());
+
     store.transition(id, SessionAction::BackToDraft).unwrap();
 }
 
