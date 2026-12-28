@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use demonstral_engine::{
     Action, Event, Image, Incomplete, IncompleteCause, Interruption, LabelSource, NoImage,
-    SecureFieldCheck, SessionState, Target, role_name,
+    SecureFieldCheck, SessionState, Target, WindowContext, role_name,
 };
 use demonstral_platform::AppWindow;
 use demonstral_storage::{LiveRecording, MissingAsset, Result, Session, SessionId};
@@ -25,7 +25,7 @@ pub enum SessionViewEvent {
     /// The user started recording this session.
     Started {
         name: String,
-        window: AppWindow,
+        windows: Vec<AppWindow>,
         live: Arc<LiveRecording>,
     },
 }
@@ -62,7 +62,7 @@ impl SessionView {
                         cx.subscribe(&setup, move |_, _, started: &Started, cx| {
                             cx.emit(SessionViewEvent::Started {
                                 name: name.clone(),
-                                window: started.window.clone(),
+                                windows: started.windows.clone(),
                                 live: started.live.clone(),
                             });
                         })
@@ -148,31 +148,16 @@ impl SessionView {
     }
 }
 
-fn steps(session: &Session, cx: &Context<SessionView>) -> AnyElement {
+/// The steps, with changes to the recording itself in between.
+fn steps(session: &Session, cx: &Context<SessionView>) -> Div {
     let colors = theme::colors(cx);
     let steps = session.workflow.steps();
-    if steps.is_empty() {
-        return div()
-            .max_w(px(640.))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .children(no_steps().into_iter().enumerate().map(|(index, line)| {
-                div()
-                    .when(index > 0, |line| line.text_color(colors.muted))
-                    .child(text!(id = ("empty", index), line))
-            }))
-            .into_any_element();
-    }
-    div()
-        .id("step-list")
-        .role(Role::List)
-        .aria_label("Steps")
-        .children(steps.iter().enumerate().map(|(index, step)| {
+    let events = &session.journal.events;
+    let row =
+        |key: (&'static str, usize), id: String, instruction: String, observed: Vec<String>| {
             div()
-                .id(("step", index))
+                .id(key)
                 .role(Role::ListItem)
-                .debug_selector(move || format!("step-{index}"))
                 .flex()
                 .gap(px(16.))
                 .py(px(12.))
@@ -183,7 +168,7 @@ fn steps(session: &Session, cx: &Context<SessionView>) -> AnyElement {
                         .flex_none()
                         .font_family(TOKENS.font.mono.family.clone())
                         .text_color(colors.muted)
-                        .child(text!(id = "id", step.id.to_string())),
+                        .child(text!(id = "id", id)),
                 )
                 .child(
                     div()
@@ -192,36 +177,94 @@ fn steps(session: &Session, cx: &Context<SessionView>) -> AnyElement {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(text!(id = "instruction", step.instruction.clone()))
-                        .children(
-                            step.source_events
-                                .iter()
-                                .filter_map(|id| {
-                                    let events = &session.journal.events;
-                                    let index = events.binary_search_by_key(id, |event| event.id);
-                                    Some(&events[index.ok()?])
-                                })
-                                .flat_map(observed)
-                                .enumerate()
-                                .map(|(index, line)| {
-                                    div()
-                                        .text_color(colors.muted)
-                                        .child(text!(id = ("observed", index), line))
-                                }),
-                        ),
+                        .child(text!(id = "instruction", instruction))
+                        .children(observed.into_iter().enumerate().map(|(index, line)| {
+                            div()
+                                .text_color(colors.muted)
+                                .child(text!(id = ("observed", index), line))
+                        })),
                 )
-        }))
+        };
+    let mut changes = events
+        .iter()
+        .filter(|event| !event.action.is_step())
+        .enumerate()
+        .peekable();
+    let change = |(index, event): (usize, &Event)| {
+        let text = event.action.instruction();
+        row(
+            ("change", index),
+            event.id.to_string(),
+            text,
+            observed(event),
+        )
+        .debug_selector(move || format!("change-{index}"))
         .into_any_element()
+    };
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        if let Some(first) = step.source_events.first() {
+            while let Some(earlier) = changes.next_if(|(_, event)| event.id < *first) {
+                rows.push(change(earlier));
+            }
+        }
+        let sources = step.source_events.iter().filter_map(|id| {
+            let index = events.binary_search_by_key(id, |event| event.id);
+            Some(&events[index.ok()?])
+        });
+        rows.push(
+            row(
+                ("step", index),
+                step.id.to_string(),
+                step.instruction.clone(),
+                sources.flat_map(observed).collect(),
+            )
+            .debug_selector(move || format!("step-{index}"))
+            .into_any_element(),
+        );
+    }
+    rows.extend(changes.map(change));
+
+    let empty = steps.is_empty().then(|| {
+        div()
+            .max_w(px(640.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(no_steps().into_iter().enumerate().map(|(index, line)| {
+                div()
+                    .when(index > 0, |line| line.text_color(colors.muted))
+                    .child(text!(id = ("empty", index), line))
+            }))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        .children(empty)
+        .children((!rows.is_empty()).then(|| {
+            div()
+                .id("step-list")
+                .role(Role::List)
+                .aria_label("Steps")
+                .children(rows)
+        }))
 }
 
 /// What was recorded for a step: when, where, the target and the evidence.
 fn observed(event: &Event) -> Vec<String> {
     let time = format!("At {}", ui::format_duration(event.at_ms));
-    let Action::Click(click) = &event.action else {
-        return vec![time];
+    let place = |window: &WindowContext| {
+        let title = window.title.as_deref().unwrap_or("Untitled window");
+        format!("{}: {title}", window.app)
     };
-    let title = click.window.title.as_deref().unwrap_or("Untitled window");
-    let mut lines = vec![format!("{time} in {}: {title}", click.window.app)];
+    let click = match &event.action {
+        Action::Click(click) => click,
+        Action::WindowChange { window } => return vec![format!("{time} to {}", place(window))],
+        Action::ScopeChange { added } => return vec![format!("{time}, {}", place(added))],
+        Action::Checkpoint { .. } => return vec![time],
+    };
+    let mut lines = vec![format!("{time} in {}", place(&click.window))];
     match &click.target {
         Target::Accessibility {
             role,
@@ -295,7 +338,7 @@ fn no_image(reason: NoImage) -> &'static str {
         NoImage::Failed => "macOS did not provide a screenshot",
         NoImage::Busy => "too many images were still being saved",
         NoImage::NotInTime => "none was taken close enough to the click",
-        NoImage::NextInteraction => "the window was used again first",
+        NoImage::NextInteraction => "the next action came first",
         NoImage::Paused => "recording paused or was suspended first",
         NoImage::Stopped => "recording stopped first",
     }

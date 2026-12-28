@@ -143,9 +143,9 @@ impl Workspace {
                 SessionViewEvent::Closed => this.show_library(window, cx),
                 SessionViewEvent::Started {
                     name,
-                    window: scope,
+                    windows,
                     live,
-                } => this.show_recording(id, name.clone(), scope, live.clone(), window, cx),
+                } => this.show_recording(id, name.clone(), windows, live.clone(), window, cx),
             },
         );
         self.show((Screen::Session(session), events), window, cx);
@@ -155,13 +155,13 @@ impl Workspace {
         &mut self,
         id: SessionId,
         name: String,
-        scope: &AppWindow,
+        windows: &[AppWindow],
         live: Arc<LiveRecording>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let system = self.services.system.clone();
-        let recorder = cx.new(|cx| Recorder::new(id, name, scope, live, &*system, cx));
+        let services = self.services.clone();
+        let recorder = cx.new(|cx| Recorder::new(id, name, windows, live, services, cx));
         let events = cx.subscribe_in(&recorder, window, |this, recorder, event, window, cx| {
             let RecorderEvent::Ended = event;
             let id = recorder.read(cx).id;

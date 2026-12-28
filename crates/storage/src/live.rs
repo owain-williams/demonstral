@@ -9,8 +9,8 @@ use std::{
 
 use demonstral_engine::{
     Action, Chosen, Click, FinishedClick, Frame, Frames, Gate, Image, Incomplete, IncompleteCause,
-    Interruption, Interval, InvalidTransition, NoImage, NotRecording, PauseReason, Scope,
-    SessionAction, SessionState, Shot, SuspendReason, Target, WindowContext,
+    Interruption, Interval, InvalidTransition, NoImage, NotRecording, PauseReason, REPORTED,
+    SelectedWindow, SessionAction, SessionState, Shot, SuspendReason, Target, WindowContext,
 };
 use demonstral_model::AssetId;
 use demonstral_policy::Surroundings;
@@ -23,6 +23,13 @@ const QUEUE: usize = 64;
 /// How old the last check of the surroundings may be, in milliseconds. Beyond this it is
 /// unknown whether recording is safe.
 const CHECK_LASTS: u64 = 1000;
+
+/// How long macOS may take to activate a window that was pressed, in milliseconds. Until then
+/// a check can still find the window before it.
+const ACTIVATES: u64 = 500;
+
+/// How long a button that is held down puts off saving a change of window, in milliseconds.
+const HELD: u64 = 2000;
 
 /// An interaction without images, on the way to being saved.
 #[derive(Debug)]
@@ -46,6 +53,14 @@ pub struct Press {
 pub struct Sample {
     during: Interval,
     from_ms: u64,
+    window: u32,
+}
+
+impl Sample {
+    /// The window to take it of.
+    pub fn window(&self) -> u32 {
+        self.window
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +72,8 @@ pub struct Status {
     pub active_ms: u64,
     /// Interactions that are saved.
     pub steps: usize,
+    /// The selected window that is active, or was last. `None` until one has been.
+    pub window: Option<WindowContext>,
     /// Why nothing may be captured now, whatever the state is.
     pub risk: Option<SuspendReason>,
     /// Why the recording could not be saved.
@@ -77,6 +94,8 @@ pub struct Status {
 /// Screenshots are kept in memory until a click needs them. Pausing, suspending or stopping
 /// drops them in the same call. A click is saved once its image from afterwards is known, for
 /// which `settle` has to be called several times a second.
+///
+/// After each check that finds a selected window active, `moved_to` has to be told which.
 pub struct LiveRecording {
     started: Instant,
     live: Mutex<Live>,
@@ -93,9 +112,28 @@ struct Live {
     /// has ended.
     stretches: Vec<(u64, Option<u64>)>,
     frames: Frames,
+    place: Place,
     queue: VecDeque<Entry>,
     steps: usize,
     problem: Option<String>,
+}
+
+/// Which selected window the user is in.
+#[derive(Default)]
+struct Place {
+    /// As far as that is saved, or about to be.
+    window: Option<SelectedWindow>,
+    /// Later changes, which are put off until it is certain that no click came before them.
+    moves: VecDeque<(u64, SelectedWindow)>,
+    /// When `window` was pressed, if no check has found it active since.
+    pressed_ms: Option<u64>,
+}
+
+impl Place {
+    fn latest(&self) -> Option<&SelectedWindow> {
+        let last = self.moves.back().map(|(_, window)| window);
+        last.or(self.window.as_ref())
+    }
 }
 
 enum Entry {
@@ -103,6 +141,7 @@ enum Entry {
     Change(SessionAction, u64),
     Action(u64, Action),
     Click(Box<FinishedClick>),
+    ScopeChange(u64, WindowContext),
     /// With the index of the stretch it is in.
     Incomplete(usize, Incomplete),
 }
@@ -119,6 +158,7 @@ impl LiveRecording {
                 checked_at: 0,
                 stretches: Vec::new(),
                 frames: Frames::default(),
+                place: Place::default(),
                 queue: VecDeque::new(),
                 steps: 0,
                 problem: None,
@@ -135,6 +175,7 @@ impl LiveRecording {
             elapsed_ms: live.gate.elapsed_ms(now),
             active_ms: live.gate.active_ms(now),
             steps: live.steps,
+            window: live.place.latest().map(|window| window.context.clone()),
             risk: live.risk_at(now),
             problem: live.problem.clone(),
         }
@@ -146,10 +187,10 @@ impl LiveRecording {
         live.gate.interval().filter(|_| live.risk.is_none())
     }
 
-    /// The button was pressed in, or perhaps outside, the window recorded as `scope`. Keeps the
-    /// image from before that. `None` if `at` was before the current stretch of recording, even
+    /// The button was pressed in a selected window, or perhaps elsewhere. Keeps the images from
+    /// before that. `None` if `at` was before the current stretch of recording, even
     /// if it is only noticed now, or if nothing may be observed.
-    pub fn press(&self, at: Instant, scope: Scope) -> Option<Press> {
+    pub fn press(&self, at: Instant) -> Option<Press> {
         let at_ms = self.ms(at);
         let mut live = self.live();
         let during = live.gate.interval().filter(|_| live.risk.is_none())?;
@@ -158,26 +199,93 @@ impl LiveRecording {
         if at_ms <= began {
             return None;
         }
-        live.frames.press(at_ms, scope);
+        live.frames.press(at_ms);
         Some(Press { during, at_ms })
     }
 
-    /// The last press was not in the recorded window, or did not become a click.
+    /// The last press was not in a selected window, or did not become a click.
     pub fn forget_press(&self) {
         self.live().frames.forget_press();
     }
 
-    /// The window was used at `at`, so what it shows from then on is no longer the result of the
-    /// click before. Returns whether there is something to save.
-    pub fn next_interaction(&self, at: Instant) -> bool {
-        let at_ms = self.ms(at);
+    /// The press was in this window, which it activates if another one was active. What was
+    /// shown before is no longer the result of the click before, also if this becomes a drag.
+    /// Returns whether there is something to save.
+    pub fn pressed_in(&self, press: Press, window: &SelectedWindow) -> bool {
         let mut live = self.live();
-        let finished = live.frames.next_interaction(at_ms);
-        live.queue_click(finished)
+        if live.gate.admit(press.during).is_err() {
+            return false;
+        }
+        let moved = live.save_moves(press.at_ms.saturating_sub(1));
+        let finished = live.frames.next_interaction(press.at_ms);
+        let is_finished = live.queue_click(finished);
+        live.frames.pressed_in(window.scope());
+        let is_new = live.place.window.as_ref().map(|now| now.id) != Some(window.id);
+        if !is_new {
+            return moved || is_finished;
+        }
+        // A check may have found the window active before it was known why.
+        let is_noticed = live
+            .place
+            .moves
+            .pop_front_if(|(_, to)| to.id == window.id)
+            .is_some();
+        live.enter(press.at_ms, window.clone());
+        live.place.pressed_ms = (!is_noticed).then_some(press.at_ms);
+        true
     }
 
-    /// Asks to take a screenshot, which starts now. `None` if nothing may be captured, or if
-    /// too many images are waiting to be saved.
+    /// A check found this selected window active. If it is another one than before, that is
+    /// an event, which `settle` passes on for saving once its place in the order is certain.
+    pub fn moved_to(&self, window: SelectedWindow, now: Instant) {
+        let at_ms = self.ms(now);
+        let mut live = self.live();
+        if live.gate.interval().is_none() || live.risk.is_some() {
+            return;
+        }
+        let place = &mut live.place;
+        match place.latest() {
+            Some(latest) if latest.id == window.id => {
+                if place.moves.is_empty() {
+                    place.pressed_ms = None;
+                    // Its title may have changed.
+                    place.window = Some(window);
+                }
+            }
+            Some(_) => {
+                let is_activating = place
+                    .pressed_ms
+                    .is_some_and(|pressed_ms| at_ms < pressed_ms + ACTIVATES);
+                if !is_activating {
+                    place.pressed_ms = None;
+                    place.moves.push_back((at_ms, window));
+                }
+            }
+            // Where a recording begins is not a change.
+            None => place.window = Some(window),
+        }
+    }
+
+    /// The user added a window. Accept this before anything in it is looked at. Returns false,
+    /// and then the window must not be added, if the recording has ended.
+    pub fn extend_scope(&self, added: WindowContext, now: Instant) -> bool {
+        let at_ms = self.ms(now);
+        let mut live = self.live();
+        let can_save = matches!(
+            live.gate.state(),
+            SessionState::Recording | SessionState::Paused(_)
+        );
+        if can_save {
+            live.save_moves(at_ms);
+            let finished = live.frames.next_interaction(at_ms);
+            live.queue_click(finished);
+            live.queue.push_back(Entry::ScopeChange(at_ms, added));
+        }
+        can_save
+    }
+
+    /// Asks to take a screenshot of the active window, which starts now. `None` if nothing may
+    /// be captured, if no selected window has been active yet, or if too many images are waiting to be saved.
     pub fn start_sample(&self, now: Instant) -> Option<Sample> {
         let from_ms = self.ms(now);
         let mut live = self.live();
@@ -185,9 +293,12 @@ impl LiveRecording {
             .gate
             .interval()
             .filter(|_| live.risk_at(from_ms).is_none())?;
-        live.frames
-            .make_room()
-            .then_some(Sample { during, from_ms })
+        let window = live.place.latest()?.id;
+        live.frames.make_room().then_some(Sample {
+            during,
+            from_ms,
+            window,
+        })
     }
 
     /// Hands over the screenshot, finished at `now`, or why there is none. It is dropped if
@@ -208,14 +319,21 @@ impl LiveRecording {
         }
     }
 
-    /// Completes the click that waits for its image from afterwards, if that is known by now.
+    /// Completes the click that waits for its image from afterwards, if that is known by now,
+    /// and passes on changes of window.
     /// Call this only if every press so far has been passed on. Returns whether there is
     /// something to save.
     pub fn settle(&self, now: Instant) -> bool {
         let now_ms = self.ms(now);
         let mut live = self.live();
+        // A click that is not known yet would have to come first.
+        let is_held = live
+            .frames
+            .pressed_at()
+            .is_some_and(|pressed_ms| now_ms < pressed_ms + HELD);
+        let moved = !is_held && live.save_moves(now_ms.saturating_sub(REPORTED));
         let finished = live.frames.settle(now_ms);
-        live.queue_click(finished)
+        live.queue_click(finished) || moved
     }
 
     /// Suspends or resumes as the surroundings require. Returns whether that changed
@@ -302,7 +420,7 @@ impl LiveRecording {
         &self,
         press: Press,
         released: Instant,
-        window: WindowContext,
+        window: SelectedWindow,
         target: Target,
     ) -> Result<(), Refused> {
         let released_ms = self.ms(released);
@@ -311,7 +429,10 @@ impl LiveRecording {
             live.frames.forget_press();
             return Err(refused);
         }
-        let finished = live.frames.click(press.at_ms, released_ms, window, target);
+        let scope = window.scope();
+        let finished = live
+            .frames
+            .click(press.at_ms, released_ms, scope, window.context, target);
         for click in finished {
             live.queue_click(Some(click));
         }
@@ -327,7 +448,11 @@ impl LiveRecording {
             let Some(entry) = self.live().queue.pop_front() else {
                 return;
             };
-            let is_step = matches!(entry, Entry::Action(..) | Entry::Click(_));
+            let is_step = match &entry {
+                Entry::Action(_, action) => action.is_step(),
+                Entry::Click(_) => true,
+                _ => false,
+            };
             let saved = write(&mut writer, entry);
             let mut live = self.live();
             match saved {
@@ -346,6 +471,7 @@ impl LiveRecording {
                     debug_assert!(interrupted.is_ok());
                     live.queue.clear();
                     live.frames.end(NoImage::Stopped);
+                    live.place.moves.clear();
                     live.problem = Some(error.to_string());
                 }
             }
@@ -364,6 +490,10 @@ impl LiveRecording {
 
 impl Live {
     fn change(&mut self, action: SessionAction, at_ms: u64) -> Result<(), InvalidTransition> {
+        self.gate.state().after(action)?;
+        // While they can still be saved.
+        self.save_moves(u64::MAX);
+        self.place.pressed_ms = None;
         let at_ms = self.gate.apply(action, at_ms)?;
         if self.gate.interval().is_none() {
             if let Some((_, ended)) = self.stretches.last_mut() {
@@ -394,6 +524,37 @@ impl Live {
             return Err(Refused::QueueFull);
         }
         Ok(())
+    }
+
+    /// Passes on the changes of window up to `until_ms`. Returns whether there were any.
+    fn save_moves(&mut self, until_ms: u64) -> bool {
+        let mut moved = false;
+        while let Some((at_ms, window)) = self
+            .place
+            .moves
+            .pop_front_if(|(at_ms, _)| *at_ms <= until_ms)
+        {
+            self.enter(at_ms, window);
+            moved = true;
+        }
+        moved
+    }
+
+    /// The user went to this window at `at_ms`. That ends the wait for the result of a click in
+    /// the window before. Only where a recording begins is it not an event.
+    fn enter(&mut self, at_ms: u64, window: SelectedWindow) {
+        let finished = self.frames.next_interaction(at_ms);
+        self.queue_click(finished);
+        let context = window.context.clone();
+        if self.place.window.replace(window).is_none() {
+            return;
+        }
+        if self.queue.len() >= QUEUE {
+            self.mark_incomplete(at_ms, at_ms, IncompleteCause::QueueFull);
+        } else {
+            let change = Action::WindowChange { window: context };
+            self.queue.push_back(Entry::Action(at_ms, change));
+        }
     }
 
     /// There is always room, because the click was admitted.
@@ -483,6 +644,7 @@ fn write(writer: &mut Option<Recording>, entry: Entry) -> Result<(), Error> {
         Entry::Change(action, at_ms) => recording.transition(action, at_ms),
         Entry::Incomplete(_, incomplete) => recording.mark_incomplete(incomplete),
         Entry::Action(at_ms, action) => recording.append(at_ms, action, Vec::new()).map(drop),
+        Entry::ScopeChange(at_ms, added) => recording.extend_scope(at_ms, added).map(drop),
         Entry::Click(click) => {
             let before = save_image(recording, click.before)?;
             let after = save_image(recording, click.after)?;
@@ -553,7 +715,8 @@ mod tests {
     };
 
     use demonstral_engine::{
-        Change, Gap, Lifecycle, Mapping, Point, ScreenPoint, Screenshot, SecureFieldCheck,
+        Change, Event, Gap, Lifecycle, Mapping, Point, Scope, ScreenPoint, Screenshot,
+        SecureFieldCheck,
     };
     use demonstral_policy::{Focus, WindowOwnership};
 
@@ -584,6 +747,7 @@ mod tests {
             let start = Instant::now();
             let live = LiveRecording::new(store.start_recording(id).unwrap(), start);
             live.check(SAFE, start);
+            live.moved_to(window(1), start);
             Self {
                 root,
                 store,
@@ -614,6 +778,16 @@ mod tests {
 
         fn open(&self) -> Session {
             self.store.open(self.id).unwrap()
+        }
+    }
+
+    fn window(id: u32) -> SelectedWindow {
+        SelectedWindow {
+            id,
+            context: WindowContext {
+                app: "Fixture".into(),
+                title: Some(format!("Window {id}")),
+            },
         }
     }
 
@@ -660,6 +834,7 @@ mod tests {
                 elapsed_ms: 5000,
                 active_ms: 2000,
                 steps: 2,
+                window: Some(window(1).context),
                 risk: Some(SuspendReason::PolicyUnavailable),
                 problem: None,
             }
@@ -789,7 +964,7 @@ mod tests {
         let recording = store.start_recording(ready_session(&store)).unwrap();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let accepts = |live: &LiveRecording, ms| live.press(at(ms), WINDOW).is_some();
+        let accepts = |live: &LiveRecording, ms| live.press(at(ms)).is_some();
 
         let live = LiveRecording::new(recording, start);
         assert!(!accepts(&live, 5));
@@ -809,7 +984,7 @@ mod tests {
         assert!(!accepts(&live, 250));
         live.check(SAFE, at(400));
         assert!(!accepts(&live, 350));
-        assert_eq!(live.press(at(450), WINDOW).unwrap().at_ms, 450);
+        assert_eq!(live.press(at(450)).unwrap().at_ms, 450);
     }
 
     #[test]
@@ -1032,10 +1207,21 @@ mod tests {
         }
     }
 
+    fn target() -> Target {
+        Target::Fallback {
+            at: Point { x: 1.0, y: 1.0 },
+            secure_field_check: SecureFieldCheck::Unavailable,
+        }
+    }
+
     /// A shot of the window that shows one colour.
     fn shot(shows: u8) -> Shot {
+        shot_of(WINDOW, shows)
+    }
+
+    fn shot_of(scope: Scope, shows: u8) -> Shot {
         Shot {
-            scope: WINDOW,
+            scope,
             width: 4,
             height: 2,
             mapping: Mapping {
@@ -1056,20 +1242,14 @@ mod tests {
         }
 
         fn click(&self, at: u64) -> Result<(), Refused> {
-            let press = self.live.press(self.at(at), WINDOW).unwrap();
+            let press = self.live.press(self.at(at)).unwrap();
+            self.live.pressed_in(press, &window(1));
             self.release(press, at + 50)
         }
 
         fn release(&self, press: Press, at: u64) -> Result<(), Refused> {
-            let window = WindowContext {
-                app: "Fixture".into(),
-                title: None,
-            };
-            let target = Target::Fallback {
-                at: Point { x: 1.0, y: 1.0 },
-                secure_field_check: SecureFieldCheck::Unavailable,
-            };
-            self.live.offer_click(press, self.at(at), window, target)
+            let target = target();
+            self.live.offer_click(press, self.at(at), window(1), target)
         }
 
         /// The colours of all saved images, by asset.
@@ -1201,7 +1381,7 @@ mod tests {
                 // Also if it arrives only after recording went on.
                 test.live.check(SAFE, test.at(2000));
                 test.live.resume(test.at(2000)).unwrap();
-                let press = test.live.press(test.at(2050), WINDOW).unwrap();
+                let press = test.live.press(test.at(2050)).unwrap();
                 test.live.pause(test.at(2060)).unwrap();
                 test.live.resume(test.at(2070)).unwrap();
                 assert_eq!(test.release(press, 2080), Err(Refused::NotRecording));
@@ -1242,5 +1422,193 @@ mod tests {
         assert_eq!(journal.events.len(), QUEUE);
         assert!(matches!(journal.events[0].action, Action::Click(_)));
         assert_eq!(journal.incomplete[0].start_ms, 500);
+    }
+
+    impl Fixture {
+        /// What a check that finds this window active leads to.
+        fn active(&self, id: u32, at: u64) {
+            self.live.check(SAFE, self.at(at));
+            self.live.moved_to(window(id), self.at(at));
+        }
+
+        fn click_in(&self, id: u32, at: u64) {
+            let press = self.live.press(self.at(at)).unwrap();
+            self.live.pressed_in(press, &window(id));
+            let released = self.at(at + 50);
+            self.live
+                .offer_click(press, released, window(id), target())
+                .unwrap();
+        }
+
+        /// Stops at `at`, and returns every event as its time and what it is about.
+        fn told(&self, at: u64) -> Vec<(u64, String)> {
+            self.live.stop(self.at(at)).unwrap();
+            self.live.save();
+            let title = |context: &WindowContext| context.title.clone().unwrap();
+            let tell = |event: &Event| {
+                let what = match &event.action {
+                    Action::Click(click) => format!("click {}", title(&click.window)),
+                    Action::WindowChange { window } => format!("change {}", title(window)),
+                    Action::ScopeChange { added } => format!("added {}", title(added)),
+                    Action::Checkpoint { .. } => "checkpoint".into(),
+                };
+                (event.at_ms, what)
+            };
+            self.open().journal.events.iter().map(tell).collect()
+        }
+    }
+
+    fn told(events: &[(u64, &str)]) -> Vec<(u64, String)> {
+        let events = events.iter();
+        events.map(|(at, what)| (*at, (*what).into())).collect()
+    }
+
+    #[test]
+    fn each_change_of_window_is_one_event_and_recording_goes_on() {
+        let test = Fixture::new();
+        for (id, at) in [(1, 100), (2, 200), (2, 300), (2, 400), (1, 900), (1, 1000)] {
+            test.active(id, at);
+            let status = test.live.status(test.at(at));
+            assert_eq!(status.window, Some(window(id).context), "at once");
+            assert_eq!(status.state, SessionState::Recording);
+        }
+        // It waits a moment, in case a click came first.
+        assert!(!test.live.settle(test.at(200 + REPORTED - 1)));
+        assert!(test.live.settle(test.at(200 + REPORTED)));
+        let expected = told(&[(200, "change Window 2"), (900, "change Window 1")]);
+        assert_eq!(test.told(1100), expected);
+        assert!(test.open().journal.gaps().is_empty());
+        assert_eq!(test.open().workflow.steps().len(), 2);
+    }
+
+    #[test]
+    fn a_click_that_changes_the_window_comes_after_that_one_change() {
+        for is_noticed_first in [false, true] {
+            let test = Fixture::new();
+            test.active(1, 100);
+            let press = test.live.press(test.at(200)).unwrap();
+            if is_noticed_first {
+                // While the click is still being looked up.
+                test.active(2, 230);
+            }
+            assert!(test.live.pressed_in(press, &window(2)));
+            if !is_noticed_first {
+                // This check still found the window before.
+                test.active(1, 260);
+            }
+            test.active(2, 330);
+            assert!(!test.live.settle(test.at(300)));
+            let released = test.at(700);
+            test.live
+                .offer_click(press, released, window(2), target())
+                .unwrap();
+            let expected = told(&[(200, "change Window 2"), (200, "click Window 2")]);
+            assert_eq!(test.told(1000), expected, "{is_noticed_first}");
+        }
+    }
+
+    #[test]
+    fn a_click_whose_result_is_another_window_comes_before_the_change() {
+        let test = Fixture::new();
+        let press = test.live.press(test.at(200)).unwrap();
+        test.live.pressed_in(press, &window(1));
+        // The window opens before the click has been released.
+        test.active(2, 230);
+        assert!(!test.live.settle(test.at(600)));
+        test.live
+            .offer_click(press, test.at(610), window(1), target())
+            .unwrap();
+        assert!(test.live.settle(test.at(620)));
+        let expected = told(&[(200, "click Window 1"), (230, "change Window 2")]);
+        assert_eq!(test.told(1000), expected);
+    }
+
+    #[test]
+    fn a_press_that_does_not_activate_its_window_is_corrected() {
+        let test = Fixture::new();
+        test.click_in(2, 200);
+        test.active(1, 200 + ACTIVATES - 1);
+        test.active(1, 200 + ACTIVATES);
+        let expected = told(&[
+            (200, "change Window 2"),
+            (200, "click Window 2"),
+            (200 + ACTIVATES, "change Window 1"),
+        ]);
+        assert_eq!(test.told(1000), expected);
+    }
+
+    #[test]
+    fn returning_to_another_selected_window_is_a_change_after_the_gap() {
+        let test = Fixture::new();
+        test.live.check(AWAY, test.at(100));
+        // Not while suspended.
+        test.live.moved_to(window(2), test.at(150));
+        assert_eq!(
+            test.live.status(test.at(150)).window,
+            Some(window(1).context)
+        );
+        test.active(2, 200);
+        assert!(test.live.interval().is_some());
+        assert_eq!(test.told(300), told(&[(200, "change Window 2")]));
+        assert_eq!(test.open().journal.gaps().len(), 1);
+    }
+
+    #[test]
+    fn an_image_from_before_is_never_of_the_window_before() {
+        let test = Fixture::new();
+        test.sample(100, 150, 1);
+        // Clicked at once, and only after its own image was taken.
+        test.click_in(2, 200);
+        test.active(2, 300);
+        let sample = test.live.start_sample(test.at(400)).unwrap();
+        assert_eq!(sample.window(), 2);
+        let shot = shot_of(Scope::Window(2), 2);
+        test.live.finish_sample(sample, Ok(shot), test.at(450));
+        test.click_in(2, 500);
+        test.live.stop(test.at(600)).unwrap();
+        test.live.save();
+        let events = test.open().journal.events;
+        let before = |event: &Event| match &event.action {
+            Action::Click(click) => Some(click.before),
+            _ => None,
+        };
+        let before: Vec<_> = events.iter().filter_map(before).collect();
+        assert_eq!(before[0], Image::Unavailable(NoImage::NotInTime));
+        assert_eq!(before[1].screenshot().unwrap().scope, Scope::Window(2));
+        assert_eq!(test.saved(), [2]);
+    }
+
+    #[test]
+    fn adding_a_window_is_an_event_in_the_gap_and_not_a_step() {
+        let test = Fixture::new();
+        test.live.check(AWAY, test.at(100));
+        assert!(test.live.extend_scope(window(2).context, test.at(150)));
+        test.live.save();
+        assert_eq!(test.live.status(test.at(150)).steps, 0);
+        assert_eq!(test.live.interval(), None, "it is not active yet");
+        test.active(2, 200);
+        let expected = told(&[(150, "added Window 2"), (200, "change Window 2")]);
+        assert_eq!(test.told(300), expected);
+        let session = test.open();
+        assert_eq!(session.workflow.steps().len(), 1);
+        assert_eq!(session.journal.gaps()[0].end_ms, Some(200));
+        assert!(!test.live.extend_scope(window(3).context, test.at(400)));
+    }
+
+    #[test]
+    fn a_change_of_window_without_room_to_save_it_is_marked() {
+        let test = Fixture::new();
+        let during = test.live.interval().unwrap();
+        for _ in 0..QUEUE {
+            test.offer(during, 1, "queued").unwrap();
+        }
+        test.active(2, 100);
+        assert_eq!(test.told(400).len(), QUEUE);
+        let missed = Incomplete {
+            start_ms: 100,
+            end_ms: 100,
+            cause: IncompleteCause::QueueFull,
+        };
+        assert_eq!(test.open().journal.incomplete, [missed]);
     }
 }

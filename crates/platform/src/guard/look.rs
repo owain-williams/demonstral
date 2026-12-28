@@ -1,14 +1,16 @@
-//! What was clicked in the selected window.
+//! What was clicked in a selected window.
 //!
 //! Reads the role, label and bounds of that one control. Of the elements around it, it reads
 //! only the role and subrole, on the way up to the window. It never goes down the tree.
 
-use demonstral_engine::{Bounds, Label, LabelSource, Point, SecureFieldCheck, Target};
+use demonstral_engine::{
+    Bounds, Label, LabelSource, Point, SecureFieldCheck, SelectedWindow, Target,
+};
 use demonstral_policy::{Focus, Surroundings};
 use objc2_application_services::AXError;
 use objc2_core_foundation::{CGPoint, CGRect};
 
-use super::{FURNITURE, Guard, Mac, Source, Watch};
+use super::{FURNITURE, Guard, Mac, Refused, Source, Watch, context, listed};
 use crate::{
     Window,
     accessibility::{Attribute, Element, Secure},
@@ -31,16 +33,15 @@ const AREAS: [&str; 5] = [
 /// The result of looking at a click.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Found {
-    /// It was not in the selected window.
+    /// It was not in a selected window.
     Elsewhere,
     /// Nothing may be captured, for the reason that these surroundings give.
     Unsafe(Surroundings),
     /// It could not be established that recording it is safe.
     Unchecked,
-    /// It was in the selected window, and not in a secure field as far as that can be told.
+    /// It was in a selected window, and not in a secure field as far as that can be told.
     Click {
-        /// The window's title.
-        title: Option<String>,
+        window: SelectedWindow,
         target: Target,
     },
 }
@@ -49,13 +50,12 @@ pub enum Found {
 pub(super) trait Controls: Source {
     /// The app that owns whatever is in front at a point.
     fn app_at(&self, point: CGPoint) -> Result<i32, AXError>;
-    /// The selected app's control at a point.
-    fn control_at(&self, point: CGPoint) -> Result<Self::Element, AXError>;
+    /// An app's control at a point.
+    fn control_at(&self, pid: i32, point: CGPoint) -> Result<Self::Element, AXError>;
     fn parent(&self, element: &Self::Element) -> Result<Self::Element, AXError>;
     fn secure(&self, element: &Self::Element) -> Secure;
     fn role(&self, element: &Self::Element) -> Result<String, AXError>;
     fn label(&self, element: &Self::Element, source: LabelSource) -> Result<String, AXError>;
-    fn frame(&self, element: &Self::Element) -> Option<CGRect>;
 }
 
 impl Controls for Mac {
@@ -63,8 +63,8 @@ impl Controls for Mac {
         Element::system_wide().at(point)?.pid()
     }
 
-    fn control_at(&self, point: CGPoint) -> Result<Element, AXError> {
-        self.0.at(point)
+    fn control_at(&self, pid: i32, point: CGPoint) -> Result<Element, AXError> {
+        Element::application(pid).at(point)
     }
 
     fn parent(&self, element: &Element) -> Result<Element, AXError> {
@@ -85,15 +85,11 @@ impl Controls for Mac {
             LabelSource::Description => Attribute::Description,
         })
     }
-
-    fn frame(&self, element: &Element) -> Option<CGRect> {
-        element.frame()
-    }
 }
 
 impl Guard {
     /// Looks at a click that just happened. `window` is the one that macOS says receives it,
-    /// if it says so. Waits for the selected app to answer.
+    /// if it says so. Waits for its app to answer.
     pub(crate) fn look(&mut self, point: CGPoint, window: Option<u32>) -> Found {
         self.0.look(point, window)
     }
@@ -101,30 +97,33 @@ impl Guard {
 
 impl<S: Controls> Watch<S> {
     fn look(&mut self, point: CGPoint, receiver: Option<u32>) -> Found {
-        if receiver.is_some_and(|window| window != self.id) {
+        let selection = self.selection.windows();
+        if receiver.is_some_and(|id| selection.iter().all(|selected| selected.id != id)) {
             return Found::Elsewhere;
         }
         let windows = self.source.on_screen_windows();
-        let Some(window) = self
-            .selected(&windows)
-            .filter(|window| contains(window.frame, point))
+        let Some(receiving) = receiver.or_else(|| Some(topmost(&windows, point)?.id)) else {
+            return Found::Elsewhere;
+        };
+        let Some((selected, window)) = selection
+            .iter()
+            .find(|selected| selected.id == receiving)
+            .and_then(|selected| Some((selected, listed(&windows, selected)?)))
+            .filter(|(_, window)| contains(window.frame, point))
         else {
             return Found::Elsewhere;
         };
         if receiver.is_none() {
-            if topmost(&windows, point).map(|top| top.id) != Some(self.id) {
-                return Found::Elsewhere;
-            }
             // The list cannot tell whether the Dock is in the way.
             match self.source.app_at(point) {
-                Ok(pid) if pid == self.pid => {}
+                Ok(pid) if pid == selected.pid => {}
                 Ok(_) => return Found::Elsewhere,
                 Err(_) => return Found::Unchecked,
             }
         }
 
         // First, because the click may be about to change what is there.
-        let control = match self.source.control_at(point) {
+        let control = match self.source.control_at(selected.pid, point) {
             Ok(control) => Some(control),
             Err(AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented) => None,
             Err(AXError::APIDisabled) => {
@@ -135,14 +134,21 @@ impl<S: Controls> Watch<S> {
             }
             Err(_) => return Found::Unchecked,
         };
-        let surroundings = self.check();
+        let mut surroundings = self.check().surroundings;
+        if surroundings.risk().is_none() && self.source.frontmost_app() != Some(selected.pid) {
+            // The click is about to activate this app, whose focus was not checked.
+            match self.focus(selected.pid) {
+                Ok(focus) => surroundings.focus = focus,
+                Err(Refused) => surroundings.has_permissions = false,
+            }
+        }
         if surroundings.risk().is_some() {
             return Found::Unsafe(surroundings);
         }
 
         let target = match control {
             Some(control) => {
-                if let Some(refused) = self.refuse(&control) {
+                if let Some(refused) = self.refuse(&control, selected.id) {
                     return refused;
                 }
                 match self.describe(&control, window.frame) {
@@ -153,10 +159,10 @@ impl<S: Controls> Watch<S> {
             None => None,
         };
         Found::Click {
-            title: window
-                .title
-                .clone()
-                .filter(|title| !title.trim().is_empty()),
+            window: SelectedWindow {
+                id: selected.id,
+                context: context(selected, window),
+            },
             target: target.unwrap_or(Target::Fallback {
                 at: Point {
                     x: point.x - window.frame.origin.x,
@@ -168,8 +174,11 @@ impl<S: Controls> Watch<S> {
     }
 
     /// Follows a control up to its window. Returns why it may not be recorded, or `None` if
-    /// it is in the selected window and neither it nor anything around it is secure.
-    fn refuse(&self, control: &S::Element) -> Option<Found> {
+    /// it is in the selected window `id` and neither it nor anything around it is secure.
+    fn refuse(&self, control: &S::Element, id: u32) -> Option<Found> {
+        let Some(window) = self.elements.get(&id) else {
+            return Some(Found::Unchecked);
+        };
         let mut current = control.clone();
         for _ in 0..MAX_ANCESTORS {
             match self.source.secure(&current) {
@@ -182,7 +191,7 @@ impl<S: Controls> Watch<S> {
                 }
                 Secure::Unknown => return Some(Found::Unchecked),
             }
-            if self.window.as_ref() == Some(&current) {
+            if *window == current {
                 return None;
             }
             if self
@@ -263,7 +272,7 @@ mod tests {
     use demonstral_policy::SuspendReason;
 
     use super::{
-        super::tests::{APP, Control, Fake, OTHER, window},
+        super::tests::{APP, Control, Fake, OTHER, select, window},
         *,
     };
 
@@ -287,9 +296,19 @@ mod tests {
         }
     }
 
+    fn clicked(id: u32) -> SelectedWindow {
+        SelectedWindow {
+            id,
+            context: demonstral_engine::WindowContext {
+                app: "Synthetic app".into(),
+                title: Some("Synthetic".into()),
+            },
+        }
+    }
+
     fn fallback() -> Found {
         Found::Click {
-            title: Some("Synthetic".into()),
+            window: clicked(1),
             target: Target::Fallback {
                 at: Point { x: 30.0, y: 50.0 },
                 secure_field_check: SecureFieldCheck::Unavailable,
@@ -300,7 +319,7 @@ mod tests {
     #[test]
     fn a_labelled_control_is_described_relative_to_its_window() {
         let expected = |text: &str, source| Found::Click {
-            title: Some("Synthetic".into()),
+            window: clicked(1),
             target: Target::Accessibility {
                 role: "AXButton".into(),
                 label: Some(Label {
@@ -471,5 +490,32 @@ mod tests {
             panic!("not refused");
         };
         assert_eq!(surroundings.risk(), Some(SuspendReason::SecureField));
+    }
+
+    #[test]
+    fn a_click_in_a_selected_window_behind_the_active_one_belongs_to_that_window() {
+        // Window 2 of another app is active, and partly in front of window 1.
+        let behind = |secure_app| {
+            let mut watch = ready(button());
+            watch.selection.add(select(2, OTHER));
+            let front = window(2, OTHER, 0, (300.0, 100.0, 300.0, 200.0));
+            watch.source.open(front);
+            if let Some(app) = secure_app {
+                watch.source.focused_secure.set(Secure::Yes);
+                watch.source.secure_app.set(Some(app));
+            }
+            watch.look(AT, HERE)
+        };
+        let Found::Click { window, .. } = behind(None) else {
+            panic!("not recorded");
+        };
+        assert_eq!(window, clicked(1));
+        // Focus is safe only if it is in both apps.
+        for app in [APP, OTHER] {
+            let Found::Unsafe(surroundings) = behind(Some(app)) else {
+                panic!("not refused");
+            };
+            assert_eq!(surroundings.risk(), Some(SuspendReason::SecureField));
+        }
     }
 }

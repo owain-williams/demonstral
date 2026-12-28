@@ -19,8 +19,9 @@ use crate::{
 
 /// Version of the session folder: `session.json`, the journal and the asset layout.
 /// Version 2 added lifecycle records to the journal, and version 3 clicks and records of
-/// incomplete stretches, and version 4 screenshots of clicks.
-const SESSION_VERSION: u32 = 4;
+/// incomplete stretches, version 4 screenshots of clicks, and version 5 changes of window and
+/// scope.
+const SESSION_VERSION: u32 = 5;
 const WORKFLOW_VERSION: u32 = 1;
 
 const SESSION_FILE: &str = "session.json";
@@ -91,11 +92,11 @@ pub fn write_workflow(dir: &Path, workflow: &Workflow) -> Result<()> {
     write(dir, WORKFLOW_FILE, WORKFLOW_VERSION, workflow).doing("save the steps")
 }
 
-/// Gives each recorded event a step, unless the workflow has had steps before. The result
+/// Gives each recorded event that is one a step, unless the workflow has had steps before. The result
 /// depends on nothing else, so it is the same however often it is repeated before it is saved.
 pub fn add_recorded_steps(workflow: &mut Workflow, events: &[Event]) {
     if !workflow.has_had_steps() {
-        for event in events {
+        for event in events.iter().filter(|event| event.action.is_step()) {
             workflow.add_step(event.action.instruction(), vec![event.id]);
         }
     }

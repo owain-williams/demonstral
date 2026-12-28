@@ -3,7 +3,7 @@
 use demonstral_model::{AssetId, EventId};
 use serde::{Deserialize, Serialize};
 
-use crate::Image;
+use crate::{Image, Scope};
 
 /// One observed interaction. Never edited; authored steps refer to it by ID.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -24,6 +24,10 @@ pub enum Action {
     Checkpoint { label: Option<String> },
     /// One press and release of the main mouse button, without dragging.
     Click(Box<Click>),
+    /// Another selected window became the active one.
+    WindowChange { window: WindowContext },
+    /// The user added a window to the recording. Nothing in it was observed before.
+    ScopeChange { added: WindowContext },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -42,6 +46,20 @@ pub struct WindowContext {
     pub app: String,
     /// The title at that moment, if there was one.
     pub title: Option<String>,
+}
+
+/// One of the windows the user selected, at some moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedWindow {
+    /// As the window server numbers it.
+    pub id: u32,
+    pub context: WindowContext,
+}
+
+impl SelectedWindow {
+    pub fn scope(&self) -> Scope {
+        Scope::Window(self.id)
+    }
 }
 
 /// What was clicked, told apart by where the information comes from.
@@ -133,6 +151,12 @@ pub enum IncompleteCause {
 }
 
 impl Action {
+    /// Whether the user did this as part of the workflow. A change to the recording itself is
+    /// kept, but is not a step.
+    pub fn is_step(&self) -> bool {
+        !matches!(self, Self::ScopeChange { .. })
+    }
+
     /// A first instruction for the step, made only of what was observed.
     pub fn instruction(&self) -> String {
         match self {
@@ -149,6 +173,9 @@ impl Action {
                 }
                 Target::Fallback { .. } => "Click a control that could not be identified".into(),
             },
+            // Without the title, which is only shown as evidence.
+            Self::WindowChange { window } => format!("Switch to a window of {}", window.app),
+            Self::ScopeChange { .. } => "Window added to the recording".into(),
         }
     }
 }
@@ -238,6 +265,37 @@ mod tests {
             control(None).instruction(),
             "Click an unlabelled control (pop up button)"
         );
+    }
+
+    #[test]
+    fn changes_of_window_and_scope_are_stored_and_only_the_first_is_a_step() {
+        let window = WindowContext {
+            app: "Fixture".into(),
+            title: Some("Canvas".into()),
+        };
+        let stored = serde_json::json!({"app": "Fixture", "title": "Canvas"});
+        let change = Action::WindowChange {
+            window: window.clone(),
+        };
+        let added = Action::ScopeChange { added: window };
+        for (action, expected, is_step) in [
+            (
+                &change,
+                serde_json::json!({"kind": "windowChange", "window": stored}),
+                true,
+            ),
+            (
+                &added,
+                serde_json::json!({"kind": "scopeChange", "added": stored}),
+                false,
+            ),
+        ] {
+            let json = serde_json::to_value(action).unwrap();
+            assert_eq!(json, expected);
+            assert_eq!(serde_json::from_value::<Action>(json).unwrap(), *action);
+            assert_eq!(action.is_step(), is_step);
+        }
+        assert_eq!(change.instruction(), "Switch to a window of Fixture");
     }
 
     #[test]

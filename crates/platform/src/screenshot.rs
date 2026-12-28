@@ -25,7 +25,7 @@ use objc2_screen_capture_kit::{
     SCStreamErrorCode, SCStreamErrorDomain,
 };
 
-use crate::on_screen_windows;
+use crate::{Selection, on_screen_windows};
 
 /// Longest wait for macOS.
 const TIMEOUT: Duration = Duration::from_secs(1);
@@ -48,20 +48,35 @@ impl NoShot {
 
 type Taken = Result<Shot, NoShot>;
 
-/// Takes screenshots of one window, without anything in front of it, any sheet, menu or other
-/// child window, the pointer or a shadow. Create it only once the user has started recording.
-pub struct Camera {
+/// Takes screenshots of one selected window at a time, without anything in front of it, any
+/// sheet, menu or other child window, the pointer or a shadow. Create it only once the user has
+/// started recording.
+pub struct Camera(Selection);
+
+struct Subject {
     id: u32,
     pid: i32,
 }
 
 impl Camera {
-    pub fn new(id: u32, pid: i32) -> Self {
-        Self { id, pid }
+    pub fn new(selection: Selection) -> Self {
+        Self(selection)
     }
 
-    /// Takes one now. Waits for macOS, so call it away from the UI thread.
-    pub fn take(&self) -> Taken {
+    /// Takes one of this window now, if it is selected. Waits for macOS, so call it away from
+    /// the UI thread.
+    pub fn take(&self, id: u32) -> Taken {
+        let windows = self.0.windows();
+        let selected = windows.iter().find(|selected| selected.id == id);
+        let pid = selected
+            .ok_or_else(|| NoShot::failed("the window is not selected"))?
+            .pid;
+        Subject { id, pid }.take()
+    }
+}
+
+impl Subject {
+    fn take(&self) -> Taken {
         autoreleasepool(|_| {
             // Before asking for anything.
             configuration(1, 1)?;
@@ -263,6 +278,7 @@ mod tests {
     use objc2_foundation::ns_string;
 
     use super::*;
+    use crate::Selected;
 
     #[test]
     fn recognises_only_a_refused_permission() {
@@ -344,7 +360,14 @@ mod tests {
 
     #[test]
     fn a_window_that_does_not_exist_gives_no_screenshot() {
-        let camera = Camera::new(1, std::process::id() as i32);
-        assert!(camera.take().is_err());
+        let own = Selected {
+            id: 1,
+            pid: std::process::id() as i32,
+            app: "Test".into(),
+        };
+        let camera = Camera::new(Selection::new([own]));
+        assert!(camera.take(1).is_err());
+        let refused = Err(NoShot::failed("the window is not selected"));
+        assert_eq!(camera.take(2), refused);
     }
 }

@@ -3,16 +3,13 @@
 
 use std::{sync::Arc, time::Instant};
 
-use demonstral_engine::{IncompleteCause, Scope, Target, WindowContext};
+use demonstral_engine::{IncompleteCause, SelectedWindow, Target};
 use demonstral_platform::{Found, Input, Missed};
 use demonstral_storage::{LiveRecording, Press, Refused};
 use gpui::BackgroundExecutor;
 
 pub struct Capture {
     live: Arc<LiveRecording>,
-    /// The name of the app being recorded.
-    app: String,
-    scope: Scope,
     executor: BackgroundExecutor,
     /// The click under way, until the button is released.
     pressed: Option<Pressed>,
@@ -21,21 +18,14 @@ pub struct Capture {
 struct Pressed {
     at: Instant,
     press: Press,
-    window: WindowContext,
+    window: SelectedWindow,
     target: Target,
 }
 
 impl Capture {
-    pub fn new(
-        live: Arc<LiveRecording>,
-        app: String,
-        scope: Scope,
-        executor: BackgroundExecutor,
-    ) -> Self {
+    pub fn new(live: Arc<LiveRecording>, executor: BackgroundExecutor) -> Self {
         Self {
             live,
-            app,
-            scope,
             executor,
             pressed: None,
         }
@@ -85,7 +75,7 @@ impl Capture {
 
     fn down(&self, at: Instant, look: &mut dyn FnMut() -> Found) -> Option<Pressed> {
         // Before looking: what is clicked during a pause is none of our business.
-        let Some(press) = self.live.press(at, self.scope) else {
+        let Some(press) = self.live.press(at) else {
             // Unless it was made while recording, this marks nothing.
             self.missed_one(at, IncompleteCause::NotInTime);
             return None;
@@ -103,18 +93,15 @@ impl Capture {
                 self.missed_one(at, IncompleteCause::CheckFailed);
                 None
             }
-            Found::Click { title, target } => {
+            Found::Click { window, target } => {
                 // Also if this becomes a drag, which changes the window just as well.
-                if self.live.next_interaction(at) {
+                if self.live.pressed_in(press, &window) {
                     self.save();
                 }
                 Some(Pressed {
                     at,
                     press,
-                    window: WindowContext {
-                        app: self.app.clone(),
-                        title,
-                    },
+                    window,
                     target,
                 })
             }

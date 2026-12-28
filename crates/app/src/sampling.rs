@@ -1,4 +1,4 @@
-//! Takes screenshots of the chosen window about twice a second while recording. They stay in
+//! Takes screenshots of the chosen window that is active, about twice a second while recording. They stay in
 //! memory, in the recording, which saves only those that belong to a click.
 
 use std::{sync::Arc, time::Duration};
@@ -32,21 +32,29 @@ pub fn sample(live: Arc<LiveRecording>, mut camera: Camera, cx: &App) -> Task<()
                 && let Some(sample) = live.start_sample(now)
             {
                 due = now + PERIOD;
-                let shot = (camera.take)();
+                let shot = (camera.take)(sample.window());
                 let taken = executor.now();
                 // The guard may not have noticed yet that something private is on screen.
-                let surroundings = match shot {
-                    Err(NoShot::Refused) => Surroundings {
-                        has_permissions: false,
-                        ..Surroundings::SAFE
-                    },
-                    _ => (camera.check)(),
+                let (surroundings, active) = match shot {
+                    Err(NoShot::Refused) => (
+                        Surroundings {
+                            has_permissions: false,
+                            ..Surroundings::SAFE
+                        },
+                        None,
+                    ),
+                    _ => {
+                        let moment = (camera.check)();
+                        (moment.surroundings, moment.window)
+                    }
                 };
                 if surroundings.risk().is_some() {
                     if live.check(surroundings, executor.now()) {
                         save();
                     }
-                } else {
+                } else if active.is_some_and(|window| window.id == sample.window()) {
+                    // Otherwise the user went to another window meanwhile, and it is not known
+                    // whether this one was still safe.
                     let shot = shot.map_err(|problem| match problem {
                         NoShot::SystemTooOld => NoImage::SystemTooOld,
                         NoShot::Refused | NoShot::Failed(_) => NoImage::Failed,

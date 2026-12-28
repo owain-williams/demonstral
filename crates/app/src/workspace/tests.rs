@@ -376,7 +376,7 @@ fn renders_in_light_and_dark() {
                         panic!("not opened");
                     };
                     let setup = view.read(cx).setup().unwrap().clone();
-                    setup.update(cx, |setup, cx| setup.select(1, cx));
+                    setup.update(cx, |setup, cx| setup.toggle(1, cx));
                 })
                 .unwrap();
                 cx.run_until_parked();

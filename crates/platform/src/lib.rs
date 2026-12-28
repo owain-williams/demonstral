@@ -3,7 +3,7 @@
 //! Clicks are observed only by an [`Observer`], and pixels are read only by a [`Camera`]. The
 //! app creates both when the user starts recording. Everything else here does neither: the
 //! setup screen reads permission status and the window list and draws an outline, and the
-//! guard reports whether the selected window is safely in use.
+//! guard reports whether a selected window is safely in use.
 
 pub mod accessibility;
 mod guard;
@@ -11,13 +11,15 @@ mod mouse;
 mod outline;
 mod permissions;
 mod screenshot;
+mod selection;
 mod windows;
 
-pub use guard::{Found, Guard, secure_input};
+pub use guard::{Found, Guard, Moment, secure_input};
 pub use mouse::{Handler, Input, Missed, Observer};
 pub use outline::Outline;
 pub use permissions::{Permission, is_granted, request};
 pub use screenshot::{Camera, NoShot};
+pub use selection::{Selected, Selection};
 pub use windows::{AppWindow, Frame, Window, app_windows, on_screen_windows};
 
 /// Whether this build can capture what the user does.
@@ -65,10 +67,16 @@ mod tests {
         app_windows();
         // This process has no windows at all.
         let own = std::process::id() as i32;
-        assert!(!Guard::new(1, own).surroundings().window_exists);
+        let selection = Selection::new([Selected {
+            id: 1,
+            pid: own,
+            app: "Test".into(),
+        }]);
+        let moment = Guard::new(selection.clone()).check();
+        assert!(!moment.surroundings.window_exists);
         assert_eq!(own_event_taps(), 0);
 
-        let observer = Observer::start(1, own, Box::new(|_| {}));
+        let observer = Observer::start(selection, Box::new(|_| {}));
         let is_working = observer.status();
         thread::sleep(Duration::from_millis(300));
         // Without permission, macOS makes only a disabled tap, which is given up.

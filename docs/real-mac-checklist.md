@@ -62,7 +62,7 @@ Open a draft in the library. Start the fixture with `./scripts/fixture`. To repe
 
 ## Recorder panel and lifecycle
 
-Open a draft, choose a Fixture window, press Start recording and click in that window. The recording is "Suspended" until you do, because Demonstral's own window is active. Steps counts the clicks that are saved. A session's `journal.jsonl` shows what was kept.
+Open a draft, choose only one Fixture window, press Start recording and click in that window. The recording is "Suspended" until you do, because Demonstral's own window is active. Steps counts the clicks and moves between chosen windows that are saved. A session's `journal.jsonl` shows what was kept.
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
@@ -80,7 +80,7 @@ Open a draft, choose a Fixture window, press Start recording and click in that w
 
 ## Automatic suspension
 
-Start the fixture with `./scripts/fixture`, choose Fixture Controls and start recording as above. "Suspends" means that the panel says "Suspended" with a reason within about half a second. Afterwards, check that `journal.jsonl` has a "paused" and a "resumed" or "stopped" record for each time, and no name, title or text from any window.
+Start the fixture with `./scripts/fixture`, choose only Fixture Controls and start recording as above. "Suspends" means that the panel says "Suspended" with a reason within about half a second. Afterwards, check that `journal.jsonl` has a "paused" and a "resumed" or "stopped" record for each time, and no name, title or text from any window.
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
@@ -135,6 +135,28 @@ Record Fixture Controls as under Clicks, and wait 3 seconds after each click unl
 | SS-08 | Clicking Passcode adds no image of that click, and neither does reaching it with Tab | not yet verified | | | | |
 | SS-09 | On a Retina display, on one at scale 1, and on one left of or above the main one, the scale and origin in `journal.jsonl` match the display, and a target's bounds times the scale give its place in the image | not yet verified | | | | |
 | SS-10 | The mouse and the recorded app stay smooth with a window that fills a large display. Note any image that is unavailable because others were being saved | not yet verified | | | | |
+
+## Several windows and apps
+
+Start the fixture with `./scripts/fixture` and open an ordinary browser window with a harmless page. Choose Fixture Controls, Fixture Canvas and the browser window unless the item says otherwise, start recording and click in Fixture Controls. Windows of one app must not have exactly the same position and size.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| CA-01 | During setup, several windows of the fixture and the browser can be chosen, each is outlined and marked "Selected", and choosing one again removes it and its outline | not yet verified | | | | |
+| CA-02 | Moving between the three windows by clicking, with Command-Tab and with Command-` goes on recording without "Suspended", and the panel names the window in use within about half a second. Note any short suspension | not yet verified | | | | |
+| CA-03 | After Stop, each move is one step, "Switch to a window of …", with the right time, app and title. A click that made the move comes straight after it | not yet verified | | | | |
+| CA-04 | In a recording that begins with a click in Fixture Controls and then at once one in the browser, no image from before shows another window than the one clicked | not yet verified | | | | |
+| CA-05 | Activating Fixture Motion or an app that was not chosen suspends. Returning to any of the three windows resumes. `journal.jsonl` has a "paused" and a "resumed" record and no name or title from the other window | not yet verified | | | | |
+| CA-06 | "Open unrelated window" suspends and the panel offers "Add this window". Activating an app that was not chosen does not | not yet verified | | | | |
+| CA-07 | Before "Add this window" is pressed, clicks in the new window add no step, and neither `OUT-OF-SCOPE-MARKER` nor the window's title or image is in the session's folder | not yet verified | | | | |
+| CA-08 | One click on "Add this window" works without bringing Demonstral forward. Recording goes on in the new window, clicks in it become steps, and after Stop "Window added to the recording" is listed once, before the move to it | not yet verified | | | | |
+| CA-09 | Password managers and blocked apps cannot be chosen, and their windows never lead to an offer to add them | not yet verified | | | | |
+| CA-10 | Closing the chosen window in use suspends, also when macOS activates another chosen window at once. It does not go on until Resume is pressed, and then does in the window that is left. Closing a chosen window that is not in use does not suspend | not yet verified | | | | |
+| CA-11 | Quitting the browser while its window is in use suspends and needs Resume. Once all chosen windows are closed, Resume is refused | not yet verified | | | | |
+| CA-12 | With the browser window partly in front of Fixture Controls, clicking either records the right window, and no image shows the other | not yet verified | | | | |
+| CA-13 | With a secure field focused in the browser, moving there from Fixture Controls suspends, and nothing of the click is kept | not yet verified | | | | |
+| CA-14 | With the windows on different displays, one at scale 1 and one Retina if possible, points, bounds and images are right in each | not yet verified | | | | |
+| CA-15 | VoiceOver reads the chosen windows as checked or not, and "Add this window" in the panel | not yet verified | | | | |
 
 ## Fixture app
 

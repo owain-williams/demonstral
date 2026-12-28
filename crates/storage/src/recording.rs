@@ -4,7 +4,7 @@ use std::{collections::HashMap, io::Write, path::PathBuf};
 
 use demonstral_engine::{
     Action, Change, Event, EventSequence, Incomplete, Interruption, Lifecycle, SessionAction,
-    SessionState, Shot,
+    SessionState, Shot, WindowContext,
 };
 use demonstral_model::{AssetId, EventId};
 use sha2::{Digest, Sha256};
@@ -71,6 +71,24 @@ impl Recording {
         evidence: Vec<AssetId>,
     ) -> Result<EventId> {
         self.require_recording()?;
+        self.save_event(at_ms, action, evidence)
+    }
+
+    /// Saves that the user added a window. Also possible while paused, because that is when a
+    /// window outside the recording is active.
+    pub fn extend_scope(&mut self, at_ms: u64, added: WindowContext) -> Result<EventId> {
+        if !self.record.state.is_active() {
+            return Err(Error::WrongTime(self.record.state));
+        }
+        self.save_event(at_ms, Action::ScopeChange { added }, Vec::new())
+    }
+
+    fn save_event(
+        &mut self,
+        at_ms: u64,
+        action: Action,
+        evidence: Vec<AssetId>,
+    ) -> Result<EventId> {
         let id = self.events.next_id();
         let saved = self.journal.append(&Record::Event(Event {
             id,

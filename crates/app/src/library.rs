@@ -33,13 +33,13 @@ pub fn recording_availability() -> &'static str {
     match capture_support() {
         CaptureSupport::Clicks => {
             "This build records single clicks with the main mouse button, with screenshots of \
-             the chosen window. It cannot record scrolling, dragging or text entry yet."
+             the chosen windows, and changes between those windows. It cannot record scrolling, dragging or text entry yet."
         }
     }
 }
 
 /// Lists the sessions. A session is ready only while its setup screen is open, because the
-/// chosen window is not saved, so one that was left ready is a draft again.
+/// chosen windows are not saved, so one that was left ready is a draft again.
 fn load(store: &SessionStore) -> Result<Vec<SessionEntry>> {
     let sessions = store.list()?;
     let mut changed = false;

@@ -28,7 +28,7 @@ use objc2_core_graphics::{
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
-use crate::{Found, Guard};
+use crate::{Found, Guard, Selection};
 
 /// Everything the tap asks for: the main mouse button, and movement while it is held, which
 /// tells a drag from a click. No keyboard event type.
@@ -495,8 +495,8 @@ fn work(
 pub struct Observer(Arc<Shared>);
 
 impl Observer {
-    /// Looks up clicks in one window. `handler` decides whether each may be looked at.
-    pub fn start(id: u32, pid: i32, mut handler: Handler) -> Self {
+    /// Looks up clicks in the selected windows. `handler` decides whether each may be looked at.
+    pub fn start(selection: Selection, mut handler: Handler) -> Self {
         let shared = Arc::new(Shared::new());
         let (sender, queue) = sync_channel(QUEUE);
         let callback_shared = shared.clone();
@@ -509,7 +509,7 @@ impl Observer {
         });
         let worker_shared = shared.clone();
         thread::spawn(move || {
-            let mut guard = Guard::new(id, pid);
+            let mut guard = Guard::new(selection);
             work(
                 &worker_shared,
                 &queue,

@@ -92,6 +92,11 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 - **A closed window** that macOS keeps in its window list is recognised by its accessibility element having become invalid. The element is looked up from the first check on, even while another app is active. If the window closes before it could be identified, the guard looks for its frame among the windows the app still reports; a window on another desktop may be missing there and be called closed until it is back on screen.
 - **Panels of other apps** that take the keyboard without becoming the active app, such as Spotlight, are noticed only if they overlap the selected window, are at the menu level or turn on secure input.
 
+- **Several windows:** all guards of a recording share one list of selected windows. Each check compares the focused window of the active app with those of that app. A selected window in front of the active one does not count as covering it.
+- **Same frame:** a window is identified by its exact frame. Two windows of one app with the same frame, such as two that fill the screen, cannot be told apart, so recording suspends in them until one was moved while the other was not. Such a window is not offered for adding either.
+- **Which one closed:** the window that was active last is looked for again after the active window is known, so that closing it is not taken for a move to the next one. This is reported once, and then Resume is possible in another selected window.
+- **Adding a window:** the guard passes on only the number of an active, ordinary window of an app with a selected window. Its app and title are read after the user has pressed Add this window, and the change of scope is queued for saving before the window joins the list.
+
 ## Clicks during a recording
 
 `Observer` in `crates/platform/src/mouse.rs` owns the event tap, and `crates/platform/src/guard/look.rs` looks up the control. **No run with Accessibility or Input Monitoring granted has been made, so none of this is verified on a real Mac**; see CL-01 to CL-12 in the checklist. The only real run was an automated test on the trial Mac without those permissions: macOS made a disabled tap, the observer reported that it does not work, and no tap was left after it was dropped.
@@ -100,8 +105,9 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 - **Threads:** the callback copies the time, position and receiving window into a queue of 256 and returns. A second thread does the lookups. Saving is done elsewhere again.
 - **Late results:** each press carries the time it happened. It counts only if the current stretch of recording had begun by then, and is checked again when the button is released. If recording paused or stopped first, the target is dropped and only the time of the press is kept, as incomplete.
 - **Overflow:** a release carries the time of its press and is never paired with another one. If either half of a click is dropped, the time marked as incomplete starts at the press.
-- **Which window:** the event's field for the window that receives it (`kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent`) decides, if it is filled in. Whether a session tap gets it is unknown. If not, the window list and the process that owns the frontmost element at that point must both agree on the selected window. That is the only use of the system-wide accessibility element, and only its process ID is read.
+- **Which window:** the event's field for the window that receives it (`kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent`) decides, if it is filled in. Whether a session tap gets it is unknown. If not, the window list and the process that owns the frontmost element at that point must both agree on a selected window. That is the only use of the system-wide accessibility element, and only its process ID is read.
 - **What is read:** role, subrole, title, description, position and size of the control, and role and subrole of the elements above it, up to the window. Any secure one among them counts.
+- **Another selected window:** a click in one that is not active yet belongs to that window. Focus is then checked in its app as well as in the active one. The move is recorded at the time of the press; for 500 ms after it, a check that still finds the old window active is ignored, because macOS may not have finished.
 - **Areas are not controls:** a window, a web page, or an unlabelled group or scroll area means that the control itself is unknown, so the fallback applies.
 - **A disabled tap** counts as a lost permission, so recording suspends. The observer keeps trying to make a new one, and Resume works once it has.
 
@@ -114,6 +120,7 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 - **Presses:** a press counts from the time in the event, if that is plausible, not from when it was delivered. The header says only "roughly, nanoseconds since startup".
 - **Presses not looked up yet:** no click is given its image from after while one is waiting, and only 250 ms after the image was taken.
 - **Safety:** the guard's checks are repeated after each screenshot, before it is kept.
+- **Which window:** the selected one that is active. If another one is active once the image is there, it is dropped, because it is not known whether the first was still safe.
 - **Late replies:** after 1 second the screenshot counts as failed, and is dropped if it still comes.
 
 ## Sandboxing

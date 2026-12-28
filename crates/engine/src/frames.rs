@@ -22,7 +22,7 @@ const BEFORE: u64 = 1000;
 const SETTLE: u64 = 2000;
 /// How long after a frame it is certain that a click made before it has been reported, unless
 /// it is known to be waiting. Covers the time until a failing observer is noticed.
-const REPORTED: u64 = 250;
+pub const REPORTED: u64 = 250;
 
 /// Evidence chosen for a click, with pixels that are still to be saved.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,13 +45,18 @@ pub struct FinishedClick {
 /// The button is down.
 struct Pressed {
     at_ms: u64,
-    scope: Scope,
-    before: Chosen,
+    /// The last frame of each window that counts as from before. Which window was pressed is
+    /// only known later.
+    before: Vec<Arc<Frame>>,
+    /// Why there is no such frame, if there is none.
+    otherwise: NoImage,
 }
 
 /// A click that has no image from after it yet.
 struct Awaiting {
-    pressed: Pressed,
+    at_ms: u64,
+    scope: Scope,
+    before: Chosen,
     released_ms: u64,
     window: WindowContext,
     target: Target,
@@ -103,26 +108,36 @@ impl Frames {
         self.problem = Some(reason);
     }
 
-    /// The button was pressed. Keeps the last frame from before that.
-    pub fn press(&mut self, at_ms: u64, scope: Scope) {
-        let before = self
-            .samples
-            .iter()
-            .rev()
-            .find(|frame| {
-                frame.shot.scope == scope
-                    && frame.taken_until_ms < at_ms
-                    && at_ms - frame.taken_from_ms <= BEFORE
-            })
-            .cloned();
+    /// The button was pressed. Keeps the last frame of each window from before that.
+    pub fn press(&mut self, at_ms: u64) {
+        let mut before: Vec<Arc<Frame>> = Vec::new();
+        for frame in self.samples.iter().rev() {
+            let counts = frame.taken_until_ms < at_ms && at_ms - frame.taken_from_ms <= BEFORE;
+            if counts
+                && before
+                    .iter()
+                    .all(|kept| kept.shot.scope != frame.shot.scope)
+            {
+                before.push(frame.clone());
+            }
+        }
         self.pressed = Some(Pressed {
             at_ms,
-            scope,
-            before: before.map_or_else(
-                || Chosen::Unavailable(self.problem.unwrap_or(NoImage::NotInTime)),
-                Chosen::Captured,
-            ),
+            before,
+            otherwise: self.problem.unwrap_or(NoImage::NotInTime),
         });
+    }
+
+    /// The press was in this window, so frames of any other are not from before it.
+    pub fn pressed_in(&mut self, scope: Scope) {
+        if let Some(pressed) = &mut self.pressed {
+            pressed.before.retain(|frame| frame.shot.scope == scope);
+        }
+    }
+
+    /// When the button was pressed, if it is not known yet what became of that.
+    pub fn pressed_at(&self) -> Option<u64> {
+        self.pressed.as_ref().map(|pressed| pressed.at_ms)
     }
 
     /// The press turned out not to be a click that is recorded.
@@ -130,12 +145,13 @@ impl Frames {
         self.pressed = None;
     }
 
-    /// The press at `at_ms` was a click. Returns clicks that are finished, in order: one that
+    /// The press at `at_ms` was a click in the window `scope`. Returns clicks that are finished, in order: one that
     /// was still waiting, and this one if something else is known to have followed it.
     pub fn click(
         &mut self,
         at_ms: u64,
         released_ms: u64,
+        scope: Scope,
         window: WindowContext,
         target: Target,
     ) -> Vec<FinishedClick> {
@@ -145,8 +161,12 @@ impl Frames {
             debug_assert!(false, "a click without its press");
             return finished;
         };
+        let mut before = pressed.before.into_iter();
+        let before = before.find(|frame| frame.shot.scope == scope);
         self.awaiting = Some(Awaiting {
-            pressed,
+            at_ms,
+            scope,
+            before: before.map_or(Chosen::Unavailable(pressed.otherwise), Chosen::Captured),
             released_ms,
             window,
             target,
@@ -241,17 +261,17 @@ impl Frames {
 impl Awaiting {
     /// Whether a frame shows the window clicked, after the click and in time.
     fn is_after(&self, frame: &Frame) -> bool {
-        frame.shot.scope == self.pressed.scope
+        frame.shot.scope == self.scope
             && frame.taken_from_ms > self.released_ms
             && frame.taken_until_ms <= self.released_ms + SETTLE
     }
 
     fn finish(self, after: Chosen) -> FinishedClick {
         FinishedClick {
-            at_ms: self.pressed.at_ms,
+            at_ms: self.at_ms,
             window: self.window,
             target: self.target,
-            before: self.pressed.before,
+            before: self.before,
             after,
         }
     }
@@ -292,8 +312,9 @@ mod tests {
     }
 
     fn click(frames: &mut Frames, at: u64, released: u64) -> Vec<FinishedClick> {
-        frames.press(at, WINDOW);
-        frames.click(at, released, window(), target())
+        frames.press(at);
+        frames.pressed_in(WINDOW);
+        frames.click(at, released, WINDOW, window(), target())
     }
 
     fn window() -> WindowContext {
@@ -358,6 +379,29 @@ mod tests {
             frame(WINDOW, 850, 950, 3),
         ];
         assert_eq!(before(&taken, 900), Ok(1));
+    }
+
+    #[test]
+    fn a_press_keeps_the_last_frame_of_whichever_window_it_was_in() {
+        let taken = [
+            frame(WINDOW, 100, 200, 1),
+            frame(WINDOW, 300, 400, 2),
+            frame(OTHER, 500, 600, 3),
+        ];
+        for (scope, expected) in [(WINDOW, 2), (OTHER, 3)] {
+            let mut frames = Frames::default();
+            for frame in &taken {
+                assert!(frames.make_room());
+                frames.add(frame.clone());
+            }
+            frames.press(700);
+            frames.pressed_in(scope);
+            // The other window's frame is not held on to.
+            assert_eq!(frames.pressed.as_ref().unwrap().before.len(), 1);
+            frames.click(700, 700, scope, window(), target());
+            let before = frames.end(NoImage::Stopped).unwrap().before;
+            assert_eq!(shown(&before), Ok(expected));
+        }
     }
 
     #[test]
@@ -436,10 +480,10 @@ mod tests {
     #[test]
     fn a_missed_interaction_counts_even_if_it_is_reported_before_the_click() {
         let mut frames = Frames::default();
-        frames.press(1000, WINDOW);
+        frames.press(1000);
         assert_eq!(frames.missed(1300), None);
         sample(&mut frames, &[(1400, 1), (1900, 1)]);
-        let finished = frames.click(1000, 1050, window(), target());
+        let finished = frames.click(1000, 1050, WINDOW, window(), target());
         assert_eq!(finished.len(), 1);
         let after = shown(&finished[0].after);
         assert_eq!(after, Err(NoImage::NextInteraction));
@@ -479,7 +523,7 @@ mod tests {
     fn a_press_does_not_outlast_a_break() {
         let mut frames = Frames::default();
         sample(&mut frames, &[(500, 1)]);
-        frames.press(900, WINDOW);
+        frames.press(900);
         assert_eq!(frames.end(NoImage::Paused), None);
         frames.make_room();
         assert!(frames.in_memory.is_empty());

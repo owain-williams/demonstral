@@ -15,7 +15,7 @@ use std::{
 };
 
 use ax::{Attribute, Element, Secure};
-use demonstral_platform::{Camera, NoShot, secure_input};
+use demonstral_platform::{Camera, NoShot, Selected, Selection, secure_input};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_application_services::AXIsProcessTrusted;
 use objc2_core_foundation::{CFRunLoop, CGPoint, CGRect, kCFRunLoopDefaultMode};
@@ -498,7 +498,12 @@ impl Probe {
             return Ok(());
         }
         let started = Instant::now();
-        match Camera::new(id, self.pid).take() {
+        let only = Selected {
+            id,
+            pid: self.pid,
+            app: String::new(),
+        };
+        match Camera::new(Selection::new([only])).take(id) {
             Ok(shot) => println!(
                 "Screenshot of {what}: {}x{} pixels at scale {}, from ({:.0}, {:.0}), took {} ms",
                 shot.width,
