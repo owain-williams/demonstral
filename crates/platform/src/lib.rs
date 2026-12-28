@@ -1,6 +1,6 @@
 //! Platform adapter: the only crate allowed to contain macOS capture code.
 //!
-//! Clicks are observed only by an [`Observer`], and pixels are read only by a [`Camera`]. The
+//! Clicks, scrolls and drags are observed only by an [`Observer`], and pixels are read only by a [`Camera`]. The
 //! app creates both when the user starts recording. Everything else here does neither: the
 //! setup screen reads permission status and the window list and draws an outline, and the
 //! guard reports whether the selected window is safely in use.
@@ -25,12 +25,12 @@ pub use windows::{AppWindow, Frame, Window, app_windows, on_screen_windows};
 /// Whether this build can capture what the user does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureSupport {
-    /// Clicks with screenshots, and where the keyboard focus goes. No other interaction.
-    ClicksAndFocus,
+    /// Clicks, scrolls and drags with screenshots, and where the keyboard focus goes.
+    PointerAndFocus,
 }
 
 pub fn capture_support() -> CaptureSupport {
-    CaptureSupport::ClicksAndFocus
+    CaptureSupport::PointerAndFocus
 }
 
 #[cfg(test)]

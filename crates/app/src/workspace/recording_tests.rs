@@ -3,9 +3,9 @@
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 
 use demonstral_engine::{
-    Action, Bounds, Click, Gap, Image, IncompleteCause, Interruption, Label, LabelSource, Mapping,
-    NoImage, PauseReason, Scope, ScreenPoint, Screenshot, SessionAction, SessionState,
-    SuspendReason, Target, WindowContext,
+    Action, Bounds, Button, CutShort, Extent, Gap, Image, IncompleteCause, Interaction,
+    Interruption, Label, LabelSource, Mapping, NoImage, PauseReason, Place, Scope, ScreenArea,
+    ScreenPoint, Screenshot, SessionAction, SessionState, SuspendReason, Target, WindowContext,
 };
 use demonstral_model::AssetId;
 use demonstral_platform::{Focused, Found, Input, Missed, NoShot, Permission};
@@ -535,7 +535,7 @@ fn renders_the_panel_in_light_and_dark() {
 }
 
 fn approve() -> Found {
-    Found::Click {
+    Found::Inside {
         title: Some("Shopping".into()),
         target: Target::Accessibility {
             role: "AXButton".into(),
@@ -550,8 +550,18 @@ fn approve() -> Found {
                 height: 30.,
             }),
         },
+        place: Place {
+            window: WINDOW,
+            began_in: WINDOW,
+        },
     }
 }
+
+const WINDOW: ScreenArea = ScreenArea {
+    origin: ScreenPoint { x: 1., y: 50. },
+    width: 400.,
+    height: 300.,
+};
 
 impl Test {
     fn now(&self) -> std::time::Instant {
@@ -565,6 +575,62 @@ impl Test {
         was_seen
     }
 
+    /// Presses a button at 30, 50 in the chosen window, without releasing it.
+    fn down(&self, at: std::time::Instant, button: Button, look: &mut dyn FnMut() -> Found) {
+        self.mac.input(Input::Down {
+            at,
+            point: ScreenPoint { x: 31., y: 100. },
+            button,
+            is_second: false,
+            look,
+        });
+    }
+
+    fn up(&self, pressed_at: std::time::Instant) {
+        self.mac.input(Input::Up {
+            pressed_at,
+            at: self.now(),
+            open_until: self.now() + Duration::from_millis(500),
+        });
+        self.main.run_until_parked();
+    }
+
+    /// Moves the pointer to a place in the chosen window.
+    fn drag_to(&self, pressed_at: std::time::Instant, x: f64, y: f64) {
+        self.mac.input(Input::Dragged {
+            pressed_at,
+            at: self.now(),
+            point: ScreenPoint {
+                x: WINDOW.origin.x + x,
+                y: WINDOW.origin.y + y,
+            },
+        });
+        self.main.run_until_parked();
+    }
+
+    /// Scrolls 100 points down. Returns whether anyone looked at what was scrolled.
+    fn scroll(&self, is_new: bool, found: Found) -> bool {
+        let mut was_seen = false;
+        let now = self.now();
+        self.mac.input(Input::Scrolled {
+            from: now,
+            until: now,
+            extent: Extent::new(0., 100.),
+            is_new,
+            look: &mut || {
+                was_seen = true;
+                found.clone()
+            },
+        });
+        self.main.run_until_parked();
+        was_seen
+    }
+
+    fn actions(&self) -> Vec<Action> {
+        let events = self.session().journal.events.into_iter();
+        events.map(|event| event.action).collect()
+    }
+
     /// Where clicks may be missing.
     fn marked(&self) -> Vec<(u64, u64, IncompleteCause)> {
         let incomplete = self.session().journal.incomplete.into_iter();
@@ -573,7 +639,7 @@ impl Test {
             .collect()
     }
 
-    fn clicks(&self) -> Vec<(u64, Click)> {
+    fn clicks(&self) -> Vec<(u64, Interaction)> {
         let events = self.session().journal.events.into_iter();
         events
             .map(|event| match event.action {
@@ -607,7 +673,7 @@ fn a_click_becomes_one_saved_step(cx: &mut TestAppContext) {
         (event.id.to_string().as_str(), event.at_ms),
         ("event-001", 1200)
     );
-    let Found::Click { title, target } = approve() else {
+    let Found::Inside { title, target, .. } = approve() else {
         unreachable!()
     };
     let image = |taken_ms| {
@@ -625,7 +691,7 @@ fn a_click_becomes_one_saved_step(cx: &mut TestAppContext) {
             window: Some(ScreenPoint { x: 1., y: 50. }),
         })
     };
-    let expected = Click {
+    let expected = Interaction {
         window: WindowContext {
             app: Some("Notes".into()),
             title,
@@ -680,20 +746,13 @@ fn a_target_found_after_a_pause_is_discarded(cx: &mut TestAppContext) {
     let live = recorder.read_with(&test.main, |recorder, _| recorder.shared_live());
     // The pause comes during the lookup, and is over before the button is released.
     let pressed_at = test.now();
-    test.mac.input(Input::Down {
-        at: test.now(),
-        look: &mut || {
-            live.pause(test.now()).unwrap();
-            approve()
-        },
+    test.down(pressed_at, Button::Main, &mut || {
+        live.pause(test.now()).unwrap();
+        approve()
     });
     live.resume(test.now()).unwrap();
     test.wait(100);
-    test.mac.input(Input::Up {
-        pressed_at,
-        at: test.now(),
-        is_click: true,
-    });
+    test.up(pressed_at);
     test.wait(500);
     assert_eq!(test.status().steps, 0);
     test.click("stop");
@@ -725,29 +784,14 @@ fn what_was_missed_is_marked_and_nothing_takes_its_place(cx: &mut TestAppContext
     let mut test = Test::started(cx);
     test.wait(1000);
     test.press(Found::Unchecked);
-    // A drag, and a press whose release was dropped, followed by the release of another.
-    let mut look = approve;
-    let release = |pressed_at, is_click| Input::Up {
-        pressed_at,
-        at: pressed_at,
-        is_click,
-    };
-    let dragged = test.now();
-    test.mac.input(Input::Down {
-        at: dragged,
-        look: &mut look,
-    });
-    test.mac.input(release(dragged, false));
+    // A press whose release was dropped, followed by the release of another.
     let from = test.now();
-    test.mac.input(Input::Down {
-        at: from,
-        look: &mut look,
-    });
+    test.down(from, Button::Main, &mut approve);
     test.wait(500);
     let until = test.now();
     let cause = IncompleteCause::QueueFull;
     test.mac.input(Input::Missed(Missed { from, until, cause }));
-    test.mac.input(release(until, true));
+    test.up(until);
     test.click("stop");
     let session = test.session();
     assert!(session.journal.events.is_empty());
@@ -765,11 +809,7 @@ fn a_click_whose_release_was_queued_survives_an_overflow_after_it(cx: &mut TestA
     let mut test = Test::started(cx);
     test.wait(1000);
     let pressed_at = test.now();
-    let mut look = approve;
-    test.mac.input(Input::Down {
-        at: pressed_at,
-        look: &mut look,
-    });
+    test.down(pressed_at, Button::Main, &mut approve);
     test.wait(500);
     // Reported before the release, although it happened later.
     test.mac.input(Input::Missed(Missed {
@@ -777,11 +817,7 @@ fn a_click_whose_release_was_queued_survives_an_overflow_after_it(cx: &mut TestA
         until: test.now(),
         cause: IncompleteCause::QueueFull,
     }));
-    test.mac.input(Input::Up {
-        pressed_at,
-        at: test.now(),
-        is_click: true,
-    });
+    test.up(pressed_at);
     test.click("stop");
     assert_eq!(test.clicks().len(), 1);
     assert_eq!(test.marked(), [(1500, 1500, IncompleteCause::QueueFull)]);
@@ -1211,4 +1247,157 @@ fn all_of_the_time_in_which_text_entries_may_be_missing_is_marked(cx: &mut TestA
         assert!((began..=began + 100).contains(&start), "{start}");
         assert_eq!(end, ended);
     }
+}
+
+#[gpui::test]
+fn each_gesture_becomes_one_step_with_its_images(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(1200);
+    assert!(test.press(approve()));
+    test.wait(100);
+    let second = test.now();
+    test.mac.input(Input::Down {
+        at: second,
+        point: ScreenPoint { x: 31., y: 100. },
+        button: Button::Main,
+        is_second: true,
+        look: &mut approve,
+    });
+    test.up(second);
+    test.wait(2500);
+    let right = test.now();
+    test.down(right, Button::Right, &mut approve);
+    test.up(right);
+    test.wait(2500);
+    assert!(test.scroll(true, approve()));
+    for _ in 0..12 {
+        test.wait(200);
+        assert!(!test.scroll(false, approve()), "it is known already");
+    }
+    test.wait(2500);
+    let pressed_at = test.now();
+    test.down(pressed_at, Button::Main, &mut approve);
+    for (x, y) in [(40., 50.), (90., 80.), (130., 50.)] {
+        test.wait(100);
+        test.drag_to(pressed_at, x, y);
+    }
+    test.up(pressed_at);
+    test.wait(2500);
+    assert_eq!(test.status().steps, 4);
+    test.click("stop");
+
+    let actions = test.actions();
+    let [
+        Action::DoubleClick(_),
+        Action::RightClick(_),
+        Action::Scroll(scroll),
+        Action::Drag(drag),
+    ] = &actions[..]
+    else {
+        panic!("{actions:?}");
+    };
+    let start = test.session().journal.events[2].at_ms;
+    assert_eq!(scroll.end_ms - start, 2400);
+    assert_eq!(scroll.extent, Extent::new(0., 1300.));
+    let path: Vec<_> = drag.path.iter().map(|at| (at.x, at.y)).collect();
+    assert_eq!(path, [(30., 50.), (40., 50.), (90., 80.), (130., 50.)]);
+    for action in &actions {
+        assert_eq!(action.cut_short(), None);
+        let on = action.interaction().unwrap();
+        assert!(matches!(on.before, Image::Captured(_)), "{on:?}");
+        assert!(matches!(on.after, Image::Captured(_)), "{on:?}");
+    }
+    assert!(test.marked().is_empty());
+    let session = test.session();
+    let instructions: Vec<_> = session
+        .workflow
+        .steps()
+        .iter()
+        .map(|step| step.authored().instruction.clone())
+        .collect();
+    let expected = [
+        "Double-click “Approve” (button)",
+        "Right-click “Approve” (button)",
+        "Scroll 1300 points down with the pointer over “Approve” (button)",
+        "Drag “Approve” (button) 100 points right",
+    ];
+    assert_eq!(instructions, expected);
+}
+
+#[gpui::test]
+fn a_gesture_outside_the_window_or_during_a_pause_is_not_recorded(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(1200);
+    // Another window, such as the recorder panel.
+    let pressed_at = test.now();
+    test.down(pressed_at, Button::Right, &mut || Found::Elsewhere);
+    test.drag_to(pressed_at, 90., 90.);
+    test.up(pressed_at);
+    assert!(test.scroll(true, Found::Elsewhere));
+    test.wait(50);
+    assert!(!test.scroll(false, approve()), "it goes on over there");
+    test.click("pause");
+    test.wait(100);
+    assert!(!test.scroll(true, approve()));
+    let pressed_at = test.now();
+    test.down(pressed_at, Button::Main, &mut || panic!("nobody may look"));
+    test.drag_to(pressed_at, 90., 90.);
+    test.click("resume");
+    test.wait(100);
+    test.drag_to(pressed_at, 95., 95.);
+    test.up(pressed_at);
+    test.click("stop");
+    assert!(test.actions().is_empty());
+    assert!(test.marked().is_empty());
+}
+
+#[gpui::test]
+fn scope_loss_during_a_drag_or_scroll_keeps_only_what_came_before(cx: &mut TestAppContext) {
+    let away = Surroundings {
+        active: WindowOwnership::Unselected,
+        ..Surroundings::SAFE
+    };
+    let mut test = Test::started(cx);
+    test.wait(1200);
+    let pressed_at = test.now();
+    test.down(pressed_at, Button::Main, &mut approve);
+    test.wait(100);
+    test.drag_to(pressed_at, 90., 50.);
+    test.surround(away);
+    test.drag_to(pressed_at, 222., 50.);
+    test.up(pressed_at);
+    test.surround(Surroundings::SAFE);
+
+    // Checks are made every 100 ms, so the scroll is still going on when this one comes.
+    test.scroll(true, approve());
+    test.surround(away);
+    assert!(!test.scroll(false, approve()));
+    test.surround(Surroundings::SAFE);
+    // It goes on after recording did, which is a scroll of its own.
+    assert!(test.scroll(false, approve()));
+    test.wait(3000);
+
+    // The pointer leaves the window, and comes back.
+    let pressed_at = test.now();
+    test.down(pressed_at, Button::Main, &mut approve);
+    for x in [60., 500., 70.] {
+        test.wait(100);
+        test.drag_to(pressed_at, x, 50.);
+    }
+    test.up(pressed_at);
+    test.wait(2500);
+    test.click("stop");
+    let actions = test.actions();
+    let cut_short: Vec<_> = actions.iter().map(Action::cut_short).collect();
+    let (broke_off, left) = (Some(CutShort::BrokeOff), Some(CutShort::LeftWindow));
+    assert_eq!(cut_short, [broke_off, broke_off, None, left]);
+    for (index, end) in [(0, 90.), (3, 60.)] {
+        let Action::Drag(drag) = &actions[index] else {
+            panic!("{actions:?}");
+        };
+        let path: Vec<_> = drag.path.iter().map(|at| at.x).collect();
+        assert_eq!(path, [30., end]);
+    }
+    let journal = fs::read_to_string(test.dir().join("journal.jsonl")).unwrap();
+    assert!(!journal.contains("222"));
 }

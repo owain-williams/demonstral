@@ -3,8 +3,8 @@
 use std::{io, ops::Range, sync::Arc};
 
 use demonstral_engine::{
-    Action, CapturedText, Event, Image, LabelSource, Screenshot, SecureFieldCheck, Target,
-    role_name,
+    Action, Button, CapturedText, CutShort, Event, Image, LabelSource, Screenshot,
+    SecureFieldCheck, Target, role_name,
 };
 use demonstral_exporter::annotate;
 use demonstral_model::Annotations;
@@ -80,18 +80,22 @@ pub fn facts(event: &Event) -> Vec<Fact> {
                 Fact::captured("Label", event, label, "No label", str::to_owned),
             ];
         }
-        Action::Click(click) => ("Click", &click.target),
+        Action::Click(on) => ("Click", &on.target),
+        Action::DoubleClick(on) => ("Double-click", &on.target),
+        Action::RightClick(on) => ("Right-click", &on.target),
+        Action::Scroll(scroll) => ("Scroll", &scroll.on.target),
+        Action::Drag(drag) => ("Drag", &drag.on.target),
         Action::Focus(focus) => ("Focus change", &focus.target),
         Action::TextEntry(field) => ("Text entry", &field.target),
     };
     let app = CapturedText::App;
     let title = CapturedText::WindowTitle;
-    let mut facts = vec![
-        Fact::text("Action", action),
-        time,
+    let mut facts = vec![Fact::text("Action", action), time];
+    facts.extend(course(&event.action));
+    facts.extend([
         Fact::captured("App", event, app, "Not available", str::to_owned),
         Fact::captured("Window", event, title, "Untitled window", str::to_owned),
-    ];
+    ]);
     match target {
         Target::Accessibility {
             role,
@@ -135,7 +139,7 @@ pub fn facts(event: &Event) -> Vec<Fact> {
             ));
             facts.push(Fact::text(
                 "Source",
-                "Fallback evidence. The point shows where the click was, and does not identify \
+                "Fallback evidence. The point shows where the pointer was, and does not identify \
                  the control.",
             ));
             facts.push(Fact::text(
@@ -151,6 +155,56 @@ pub fn facts(event: &Event) -> Vec<Fact> {
              show it.",
         ));
     }
+    facts
+}
+
+/// How far a scroll or drag went, and when it ended. Nothing for any other action.
+fn course(action: &Action) -> Vec<Fact> {
+    let mut facts = Vec::new();
+    if let Some(end_ms) = action.end_ms() {
+        let name = if action.cut_short().is_some() {
+            "Recorded until"
+        } else {
+            "Ended at"
+        };
+        facts.push(Fact::trace_data(name, ui::format_moment(end_ms)));
+    }
+    let less = || "Less than a point".to_owned();
+    match action {
+        Action::Scroll(scroll) => {
+            let extent = scroll.extent.describe().unwrap_or_else(less);
+            facts.push(Fact::trace_data("Scrolled", extent));
+        }
+        Action::Drag(drag) => {
+            if drag.button == Button::Right {
+                facts.push(Fact::text("Button", "Right, or main with Control held"));
+            }
+            if let [start, .., end] = &drag.path[..] {
+                let way = format!(
+                    "From {:.0}, {:.0} to {:.0}, {:.0} from the window's top left",
+                    start.x, start.y, end.x, end.y
+                );
+                facts.push(Fact::trace_data("Path", way));
+            }
+            if let Some(distance) = drag.distance() {
+                let distance = distance.describe();
+                facts.push(Fact::trace_data(
+                    "Distance",
+                    distance.unwrap_or_else(|| "Back to where it began".into()),
+                ));
+            }
+        }
+        _ => {}
+    }
+    let why = action.cut_short().map(|cut_short| match cut_short {
+        CutShort::BrokeOff => {
+            "Recording paused, was suspended or stopped before this ended. It may have gone on."
+        }
+        CutShort::LeftWindow => {
+            "The pointer left the area of the window, so the rest of the drag was not recorded."
+        }
+    });
+    facts.extend(why.map(|why| Fact::text("Incomplete", why)));
     facts
 }
 
@@ -172,7 +226,11 @@ pub fn text_entry(event: Option<&Event>) -> String {
 /// Why an event has no images, if it is of a kind that never has any.
 pub fn no_images(event: &Event) -> Option<&'static str> {
     match event.action {
-        Action::Click(_) => None,
+        Action::Click(_)
+        | Action::DoubleClick(_)
+        | Action::RightClick(_)
+        | Action::Scroll(_)
+        | Action::Drag(_) => None,
         Action::Checkpoint { .. } => Some("No image is recorded for a checkpoint."),
         Action::Focus(_) => Some("No image is recorded for a change of focus."),
         Action::TextEntry(_) => {
@@ -181,12 +239,80 @@ pub fn no_images(event: &Event) -> Option<&'static str> {
     }
 }
 
-/// What was clicked.
-pub fn target(event: &Event) -> Option<&Target> {
-    match &event.action {
-        Action::Click(click) => Some(&click.target),
-        Action::Checkpoint { .. } | Action::Focus(_) | Action::TextEntry(_) => None,
+/// What to mark on an image of an event, and how to explain that below it.
+#[derive(Debug, Default)]
+pub struct Marks {
+    pub target: Option<Mark>,
+    /// The way of a drag from its start to its end, as fractions of the image's width and height.
+    /// Can lead out of a cropped image.
+    pub path: Vec<(f32, f32)>,
+    /// Names a point.
+    pub point: &'static str,
+    /// Names the last point of the path.
+    pub end: &'static str,
+    /// Empty if nothing is marked.
+    pub caption: String,
+}
+
+/// `None` if the event is not something done with the pointer.
+pub fn marks(event: &Event, screenshot: &Screenshot) -> Option<Marks> {
+    let target = mark(&event.action.interaction()?.target, screenshot);
+    let (what, point, of_point) = match &event.action {
+        Action::Scroll(_) => (
+            "what the pointer was over at the start of the scroll",
+            "Pointer",
+            "where the pointer was at the start of the scroll",
+        ),
+        Action::Drag(_) => ("what the drag began on", "Start", "where the drag began"),
+        Action::DoubleClick(_) => (
+            "the target of the double-click",
+            "Click point",
+            "the point that was clicked",
+        ),
+        Action::RightClick(_) => (
+            "the target of the right-click",
+            "Click point",
+            "the point that was clicked",
+        ),
+        _ => (
+            "the target of the click",
+            "Click point",
+            "the point that was clicked",
+        ),
+    };
+    let mut caption = match target {
+        Some(Mark::Area { .. }) => format!(" Outlined: {what}."),
+        Some(Mark::Point { .. }) => format!(" Marked: {of_point}."),
+        None => String::new(),
+    };
+    let mut path = Vec::new();
+    let mut end = "";
+    if let Action::Drag(drag) = &event.action
+        && drag.path.len() > 1
+    {
+        let place = |at| {
+            let (x, y) = screenshot.pixel_at(at);
+            let (width, height) = (screenshot.width, screenshot.height);
+            (
+                (x / f64::from(width)) as f32,
+                (y / f64::from(height)) as f32,
+            )
+        };
+        path = drag.path.iter().copied().map(place).collect();
+        end = if drag.cut_short.is_some() {
+            "Last recorded point"
+        } else {
+            "End"
+        };
+        caption.push_str(" Drawn: the path of the drag, from the dot to the ring.");
     }
+    Some(Marks {
+        target,
+        path,
+        point,
+        end,
+        caption,
+    })
 }
 
 /// When a screenshot was taken, and whether it can be relied on. Also returns where in the text
@@ -219,12 +345,12 @@ pub enum Mark {
         width: f32,
         height: f32,
     },
-    /// The control is unknown, so only the click itself can be shown.
+    /// The control is unknown, so only where the pointer was can be shown.
     Point { left: f32, top: f32 },
 }
 
 /// `None` if the position is unknown or not in the image.
-pub fn mark(target: &Target, screenshot: &Screenshot) -> Option<Mark> {
+fn mark(target: &Target, screenshot: &Screenshot) -> Option<Mark> {
     let across = |x: f64| (x / f64::from(screenshot.width)) as f32;
     let down = |y: f64| (y / f64::from(screenshot.height)) as f32;
     match target {
@@ -322,10 +448,10 @@ pub fn covered(
 #[cfg(test)]
 mod tests {
     use demonstral_engine::{
-        Bounds, Click, FocusedControl, Label, Mapping, NoImage, Point, Scope, ScreenPoint,
-        WindowContext,
+        Bounds, Drag, Extent, FocusedControl, Interaction, Label, Mapping, NoImage, Point, Scope,
+        ScreenPoint, Scroll, WindowContext,
     };
-    use demonstral_model::{AssetId, EventId};
+    use demonstral_model::{Area, AssetId, EventId};
 
     use super::*;
 
@@ -334,7 +460,7 @@ mod tests {
         Event {
             id: EventId(1),
             at_ms: 4210,
-            action: Action::Click(Box::new(Click {
+            action: Action::Click(Box::new(Interaction {
                 window: WindowContext {
                     app: Some("Fixture".into()),
                     title: Some("Fixture Controls".into()),
@@ -558,5 +684,88 @@ mod tests {
         assert!(problem(Ok(file[..20].to_vec()), (4, 2)).contains("damaged"));
         let missing = Error::Io("read", io::ErrorKind::NotFound.into());
         assert!(problem(Err(missing), (4, 2)).contains("missing"));
+    }
+
+    /// A drag over 100 points to the right in a window with the pointer in its corner.
+    fn drag(cut_short: Option<CutShort>) -> Event {
+        let mut event = event(Target::Fallback {
+            at: Point { x: 100., y: 150. },
+            secure_field_check: SecureFieldCheck::Unavailable,
+        });
+        let Action::Click(on) = event.action else {
+            unreachable!()
+        };
+        event.action = Action::Drag(Box::new(Drag {
+            on: *on,
+            button: Button::Main,
+            end_ms: 5300,
+            path: [(100., 150.), (200., 30.), (200., 150.)]
+                .map(|(x, y)| Point { x, y })
+                .into(),
+            cut_short,
+        }));
+        event
+    }
+
+    fn value<'a>(facts: &'a [Fact], name: &str) -> Option<&'a str> {
+        let fact = facts.iter().find(|fact| fact.name == name)?;
+        Some(&fact.value)
+    }
+
+    #[test]
+    fn a_scroll_is_described_with_its_direction_extent_and_end() {
+        let mut event = drag(None);
+        let Action::Drag(drag) = event.action else {
+            unreachable!()
+        };
+        let mut scroll = Scroll {
+            on: drag.on,
+            end_ms: 6100,
+            extent: Extent::new(0., 800.),
+            cut_short: None,
+        };
+        event.action = Action::Scroll(Box::new(scroll.clone()));
+        let whole = facts(&event);
+        assert_eq!(value(&whole, "Action"), Some("Scroll"));
+        assert_eq!(value(&whole, "Recorded at"), Some("0:04.2"));
+        assert_eq!(value(&whole, "Ended at"), Some("0:06.1"));
+        assert_eq!(value(&whole, "Scrolled"), Some("800 points down"));
+        assert_eq!(value(&whole, "Incomplete"), None);
+        let marks = marks(&event, &screenshot(800, 600)).unwrap();
+        assert!(marks.path.is_empty());
+        assert_eq!(marks.point, "Pointer");
+
+        scroll.cut_short = Some(CutShort::BrokeOff);
+        event.action = Action::Scroll(Box::new(scroll));
+        let cut_short = facts(&event);
+        assert_eq!(value(&cut_short, "Ended at"), None);
+        assert_eq!(value(&cut_short, "Recorded until"), Some("0:06.1"));
+        assert!(value(&cut_short, "Incomplete").unwrap().contains("paused"));
+    }
+
+    #[test]
+    fn the_path_of_a_drag_is_placed_on_the_image_even_if_that_is_cropped() {
+        let whole = screenshot(800, 600);
+        let marked = marks(&drag(None), &whole).unwrap();
+        assert_eq!(marked.path, [(0.25, 0.5), (0.5, 0.1), (0.5, 0.5)]);
+        assert_eq!((marked.point, marked.end), ("Start", "End"));
+        assert!(marked.caption.contains("path of the drag"));
+        let right_half = whole.cropped(Area {
+            x: 400,
+            y: 0,
+            width: 400,
+            height: 600,
+        });
+        let marked = marks(&drag(None), &right_half).unwrap();
+        assert_eq!(marked.target, None, "the start is outside");
+        assert_eq!(marked.path, [(-0.5, 0.5), (0., 0.1), (0., 0.5)]);
+
+        let left = drag(Some(CutShort::LeftWindow));
+        assert_eq!(marks(&left, &whole).unwrap().end, "Last recorded point");
+        let facts = facts(&left);
+        let path = "From 100, 150 to 200, 150 from the window's top left";
+        assert_eq!(value(&facts, "Path"), Some(path));
+        assert_eq!(value(&facts, "Distance"), None);
+        assert!(value(&facts, "Incomplete").unwrap().contains("left"));
     }
 }

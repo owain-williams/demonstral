@@ -11,9 +11,10 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Bounds, CapturedText, Click, FocusedControl, Image, Incomplete, IncompleteCause, Label,
-    LabelSource, Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck,
-    SessionAction, SessionState, Shot, Target, WindowContext,
+    Action, Bounds, Button, CapturedText, CutShort, Drag, Extent, FocusedControl, Image,
+    Incomplete, IncompleteCause, Interaction, Label, LabelSource, Mapping, NoImage, Point, Scope,
+    ScreenPoint, Screenshot, Scroll, SecureFieldCheck, SessionAction, SessionState, Shot, Target,
+    WindowContext,
 };
 use demonstral_model::{
     ApprovalGate, Area, BranchNote, Decision, Details, Kind, Mark, Parameter, ParameterType, Spot,
@@ -199,7 +200,7 @@ fn button(label: Option<&str>) -> Target {
 }
 
 fn click(recording: &mut Recording, at_ms: u64, target: Target, before: Image, after: Image) {
-    let click = Click {
+    let click = Interaction {
         window: WindowContext {
             app: Some("Fixture".into()),
             title: Some(TITLE.into()),
@@ -510,7 +511,7 @@ fn unknown_and_missing_things_are_named() {
     assert_eq!(recording["apps"], serde_json::json!(["Fixture"]));
     for part in [
         "success criterion",
-        "Some clicks or text entries can be missing",
+        "Some interactions can be missing",
         "suspended",
     ] {
         assert!(markdown.contains(part), "{part}");
@@ -545,6 +546,99 @@ fn typing() -> Fixture {
             recording.append(at_ms, action, vec![]).unwrap();
         }
     })
+}
+
+/// The button, where the pointer was used without images.
+fn used() -> Interaction {
+    Interaction {
+        window: WindowContext {
+            app: Some("Fixture".into()),
+            title: Some("Fixture Canvas".into()),
+        },
+        target: button(Some("Approve")),
+        before: Image::Unavailable(NoImage::NotInTime),
+        after: Image::Unavailable(NoImage::Stopped),
+    }
+}
+
+#[test]
+fn every_gesture_is_exported_with_how_far_it_went_and_whether_it_was_cut_short() {
+    let drag = |cut_short| {
+        Action::Drag(Box::new(Drag {
+            on: used(),
+            button: Button::Main,
+            end_ms: 4900,
+            path: [(10., 20.), (60., 25.), (110., 20.)]
+                .map(|(x, y)| Point { x, y })
+                .into(),
+            cut_short,
+        }))
+    };
+    let scroll = |cut_short| {
+        Action::Scroll(Box::new(Scroll {
+            on: used(),
+            end_ms: 3800,
+            extent: Extent::new(0., 640.),
+            cut_short,
+        }))
+    };
+    let fixture = Fixture::new(|recording| {
+        for (at_ms, action) in [
+            (1000, Action::DoubleClick(Box::new(used()))),
+            (2000, Action::RightClick(Box::new(used()))),
+            (3000, scroll(None)),
+            (4000, drag(None)),
+            (5000, scroll(Some(CutShort::BrokeOff))),
+            (6000, drag(Some(CutShort::LeftWindow))),
+        ] {
+            recording.append(at_ms, action, Vec::new()).unwrap();
+        }
+    });
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    assert!(!has(&bundle, "Fixture Canvas"));
+    let events = events(&bundle);
+    let action = |index: usize| &events[index]["action"];
+    let kinds: Vec<_> = (0..6).map(|index| action(index)["kind"].clone()).collect();
+    let expected = [
+        "double-click",
+        "right-click",
+        "scroll",
+        "drag",
+        "scroll",
+        "drag",
+    ];
+    assert_eq!(kinds, expected);
+    let extent = serde_json::json!({"up": 0.0, "down": 640.0, "left": 0.0, "right": 0.0});
+    assert_eq!(action(2)["extent"], extent);
+    assert_eq!(action(2)["cutShort"], Value::Null);
+    assert_eq!(action(4)["cutShort"], "recording-broke-off");
+    assert_eq!(
+        action(3)["path"][2],
+        serde_json::json!({"x": 110.0, "y": 20.0})
+    );
+    assert_eq!(action(3)["button"], "main");
+    assert_eq!(action(5)["cutShort"], "pointer-left-window");
+    let workflow = json(&bundle, "workflow.json");
+    let timing = serde_json::json!({"startMs": 3000, "endMs": 3800});
+    assert_eq!(workflow["steps"][2]["timing"], timing);
+    let limitations = |step: usize| workflow["steps"][step]["limitations"].to_string();
+    assert!(!limitations(2).contains("gone on"));
+    assert!(limitations(4).contains("gone on"));
+    assert!(limitations(5).contains("left the area of the window"));
+
+    let guide = markdown(&bundle);
+    for text in [
+        "Scroll, 640 points down, until 3800 ms, with the pointer over button",
+        "along the points 10, 20 → 60, 25 → 110, 20, beginning on button",
+        "recorded only until 4900 ms",
+        "Drag “Approve” (button) 100 points right",
+        "Drag “Approve” (button) (where it ended was not recorded)",
+    ] {
+        let plain = guide.replace('\\', "");
+        assert!(plain.contains(text), "{text}\n{guide}");
+    }
 }
 
 #[test]

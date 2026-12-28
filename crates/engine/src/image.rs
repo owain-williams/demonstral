@@ -64,7 +64,7 @@ impl fmt::Display for NoImage {
             Self::SystemTooOld => "screenshots of a single window need macOS 14.2 or later",
             Self::Failed => "macOS did not provide a screenshot",
             Self::Busy => "too many images were still being saved",
-            Self::NotInTime => "none was taken close enough to the click",
+            Self::NotInTime => "none was taken close enough to that moment",
             Self::NextInteraction => "the window was used again first",
             Self::Paused => "recording paused or was suspended first",
             Self::Stopped => "recording stopped first",

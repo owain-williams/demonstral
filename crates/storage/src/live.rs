@@ -8,9 +8,10 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Chosen, Click, FinishedClick, FocusedControl, Frame, Frames, Gate, Image, Incomplete,
-    IncompleteCause, Interruption, Interval, InvalidTransition, NoImage, NotRecording, PauseReason,
-    Scope, SessionAction, SessionState, Shot, SuspendReason, Target, WindowContext,
+    Action, Chosen, Extent, Finished, FocusedControl, Frame, Frames, Gate, Held, Image, Incomplete,
+    IncompleteCause, Interaction, Interruption, Interval, InvalidTransition, NoImage, NotRecording,
+    PauseReason, Point, Scope, SessionAction, SessionState, Shot, SuspendReason, Target,
+    WindowContext,
 };
 use demonstral_model::AssetId;
 use demonstral_policy::Surroundings;
@@ -38,7 +39,7 @@ pub struct Observation {
     pub action: Action,
 }
 
-/// A press of the button while recording. Whether it was a click is not known yet.
+/// A press of a button, or the start of a scroll, while recording. What it becomes is not known yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Press {
     during: Interval,
@@ -91,9 +92,14 @@ pub struct Status {
 /// several times a second for as long as the recording lasts, also while it is paused, and
 /// `expire` from somewhere that keeps running if the checks do not.
 ///
-/// Screenshots are kept in memory until a click needs them. Pausing, suspending or stopping
-/// drops them in the same call. A click is saved once its image from afterwards is known, for
-/// which `settle` has to be called several times a second.
+/// Screenshots are kept in memory until an interaction needs them. Pausing, suspending or stopping
+/// drops them in the same call. An interaction is saved once its image from afterwards is known,
+/// for which `settle` has to be called several times a second.
+///
+/// A click or drag is reported with `press`, `hold`, `drag_to` and `release`, and a scroll with
+/// `press_to_scroll`, `scroll` and `scroll_on`. If recording breaks off during a scroll or drag,
+/// what is known of it is kept and marked as cut short; for a press that could still have become
+/// anything, that moment is marked as incomplete.
 pub struct LiveRecording {
     started: Instant,
     live: Mutex<Live>,
@@ -129,7 +135,7 @@ enum Entry {
     /// Made by the user or by a check, so there are few of these.
     Change(SessionAction, u64),
     Action(u64, Action),
-    Click(Box<FinishedClick>),
+    Pointer(Box<Finished>),
     /// With the index of the stretch it is in.
     Incomplete(usize, Incomplete),
 }
@@ -175,10 +181,19 @@ impl LiveRecording {
         live.gate.interval().filter(|_| live.risk.is_none())
     }
 
-    /// The button was pressed in, or perhaps outside, the window recorded as `scope`. Keeps the
+    /// A button was pressed in, or perhaps outside, the window recorded as `scope`. Keeps the
     /// image from before that. `None` if `at` was before the current stretch of recording, even
     /// if it is only noticed now, or if nothing may be observed.
     pub fn press(&self, at: Instant, scope: Scope) -> Option<Press> {
+        self.begin(at, |frames, at_ms| frames.press(at_ms, scope))
+    }
+
+    /// The same for the start of a scroll.
+    pub fn press_to_scroll(&self, at: Instant, scope: Scope) -> Option<Press> {
+        self.begin(at, |frames, at_ms| frames.press_to_scroll(at_ms, scope))
+    }
+
+    fn begin(&self, at: Instant, begin: impl FnOnce(&mut Frames, u64)) -> Option<Press> {
         let at_ms = self.ms(at);
         let mut live = self.live();
         let during = live.gate.interval().filter(|_| live.risk.is_none())?;
@@ -187,25 +202,41 @@ impl LiveRecording {
         if at_ms <= began {
             return None;
         }
-        live.frames.press(at_ms, scope);
+        begin(&mut live.frames, at_ms);
         Some(Press { during, at_ms })
     }
 
-    /// The last press was not in the recorded window, or did not become a click. Returns whether
-    /// there is something to save.
+    /// The last press or scroll was not in the recorded window, or may not be recorded. Returns
+    /// whether there is something to save.
     pub fn forget_press(&self) -> bool {
         let mut live = self.live();
         live.frames.forget_press();
         live.queue_focus()
     }
 
-    /// The window was used at `at`, so what it shows from then on is no longer the result of the
-    /// click before. Returns whether there is something to save.
-    pub fn next_interaction(&self, at: Instant) -> bool {
+    /// Says what was pressed. What the window shows from then on is no longer the result of the
+    /// interaction before. Refused if recording broke off since the press. Returns whether there
+    /// is something to save.
+    pub fn hold(&self, press: Press, held: Held) -> Result<bool, Refused> {
+        let mut live = self.live();
+        live.gate
+            .admit(press.during)
+            .map_err(|NotRecording| Refused::NotRecording)?;
+        let finished = live.frames.hold(press.at_ms, held);
+        Ok(live.queue_finished(finished))
+    }
+
+    /// The button is still down and has moved far enough for a drag. `to` is relative to the
+    /// window, and `None` outside it. Does nothing if recording broke off since the press.
+    /// Returns whether there is something to save.
+    pub fn drag_to(&self, press: Press, at: Instant, to: Option<Point>) -> bool {
         let at_ms = self.ms(at);
         let mut live = self.live();
-        let finished = live.frames.next_interaction(at_ms);
-        live.queue_click(finished)
+        if live.gate.admit(press.during).is_err() {
+            return false;
+        }
+        let finished = live.frames.drag_to(press.at_ms, at_ms, to);
+        live.queue_finished(finished)
     }
 
     /// Asks to take a screenshot, which starts now. `None` if nothing may be captured, or if
@@ -240,14 +271,14 @@ impl LiveRecording {
         }
     }
 
-    /// Completes the click that waits for its image from afterwards, if that is known by now.
+    /// Completes the interaction that waits for its image from afterwards, if that is known by now.
     /// Call this only if every press so far has been passed on. Returns whether there is
     /// something to save.
     pub fn settle(&self, now: Instant) -> bool {
         let now_ms = self.ms(now);
         let mut live = self.live();
         let finished = live.frames.settle(now_ms);
-        live.queue_click(finished)
+        live.queue_finished(finished)
     }
 
     /// Suspends or resumes as the surroundings require. Returns whether that changed
@@ -314,7 +345,7 @@ impl LiveRecording {
         let (from, until) = (self.ms(from), self.ms(until));
         let mut live = self.live();
         let finished = live.frames.missed(from);
-        let is_finished = live.queue_click(finished);
+        let is_finished = live.queue_finished(finished);
         live.mark_incomplete(from, until, cause) || is_finished
     }
 
@@ -360,26 +391,62 @@ impl LiveRecording {
         Ok(())
     }
 
-    /// Accepts a click, or drops it like `offer` does. It is saved once its image from
-    /// afterwards is known.
-    pub fn offer_click(
+    /// The button was released, which makes it a click, unless it is a drag. Until
+    /// `open_until`, another click may make it a double-click. Accepts it, or drops it like
+    /// `offer` does. It is saved once its image from afterwards is known.
+    pub fn release(
         &self,
         press: Press,
         released: Instant,
+        open_until: Instant,
+    ) -> Result<(), Refused> {
+        let (released_ms, open_until_ms) = (self.ms(released), self.ms(open_until));
+        let mut live = self.live();
+        live.gate
+            .admit(press.during)
+            .map_err(|NotRecording| Refused::NotRecording)?;
+        if !live.frames.is_held(press.at_ms) {
+            // What was missed since includes its release, and is marked.
+            return Err(Refused::NotRecording);
+        }
+        // Otherwise it is part of what is waiting, which is still open.
+        if !live.frames.is_second_click(press.at_ms) {
+            live.admit_press(press)?;
+        }
+        let finished = live.frames.release(press.at_ms, released_ms, open_until_ms);
+        for finished in finished {
+            live.queue_finished(Some(finished));
+        }
+        Ok(())
+    }
+
+    /// The scroll that began with `press` is one that is recorded, and has come this far.
+    /// Accepts it like `release` does.
+    pub fn scroll(
+        &self,
+        press: Press,
+        until: Instant,
+        extent: Extent,
         window: WindowContext,
         target: Target,
     ) -> Result<(), Refused> {
-        let released_ms = self.ms(released);
+        let until_ms = self.ms(until);
         let mut live = self.live();
-        if let Err(refused) = live.admit(press.during, press.at_ms) {
-            live.frames.forget_press();
-            return Err(refused);
-        }
-        let finished = live.frames.click(press.at_ms, released_ms, window, target);
-        for click in finished {
-            live.queue_click(Some(click));
+        live.admit_press(press)?;
+        let finished = live
+            .frames
+            .scroll(press.at_ms, until_ms, extent, window, target);
+        for finished in finished {
+            live.queue_finished(Some(finished));
         }
         Ok(())
+    }
+
+    /// More was scrolled between these times. False if this does not belong to a scroll that is
+    /// still going on, also because recording broke off.
+    pub fn scroll_on(&self, from: Instant, until: Instant, more: Extent) -> bool {
+        let (from_ms, until_ms) = (self.ms(from), self.ms(until));
+        self.live().frames.scroll_on(from_ms, until_ms, more)
     }
 
     /// Accepts a change of focus, or drops it like `offer` does. If a click explains it, only a
@@ -398,7 +465,7 @@ impl LiveRecording {
         }
         if !is_explained {
             let finished = live.frames.focus_moved(from_ms, at_ms);
-            live.queue_click(finished);
+            live.queue_finished(finished);
         }
         live.require_room(at_ms)?;
         let control = Box::new(change.control);
@@ -421,7 +488,7 @@ impl LiveRecording {
             let Some(entry) = self.live().queue.pop_front() else {
                 return;
             };
-            let is_step = matches!(entry, Entry::Action(..) | Entry::Click(_));
+            let is_step = matches!(entry, Entry::Action(..) | Entry::Pointer(_));
             let saved = write(&mut writer, entry);
             let mut live = self.live();
             match saved {
@@ -440,7 +507,7 @@ impl LiveRecording {
                     debug_assert!(interrupted.is_ok());
                     live.queue.clear();
                     live.focus.clear();
-                    live.frames.end(NoImage::Stopped);
+                    live.frames.end(0, NoImage::Stopped);
                     live.problem = Some(error.to_string());
                 }
             }
@@ -464,11 +531,17 @@ impl Live {
             if let Some((_, ended)) = self.stretches.last_mut() {
                 ended.get_or_insert(at_ms);
             }
-            let finished = self.frames.end(match action {
+            // Whatever this would have become, it is not known.
+            if let Some(pressed_ms) = self.frames.undecided() {
+                self.mark(pressed_ms, pressed_ms, IncompleteCause::NotInTime);
+            }
+            let reason = match action {
                 SessionAction::Stop => NoImage::Stopped,
                 _ => NoImage::Paused,
-            });
-            self.queue_click(finished);
+            };
+            for finished in self.frames.end(at_ms, reason) {
+                self.queue_finished(Some(finished));
+            }
             self.end_focus_failure(at_ms);
         } else if self.risk.is_none() {
             self.stretches.push((at_ms, None));
@@ -477,14 +550,20 @@ impl Live {
         Ok(())
     }
 
-    /// Whether something observed in `during` can still be accepted. Finishes the click before
-    /// it, so that everything is saved in order.
+    /// Whether a click, scroll or drag can still be accepted. If not, forgets it.
+    fn admit_press(&mut self, press: Press) -> Result<(), Refused> {
+        self.admit(press.during, press.at_ms)
+            .inspect_err(|_| self.frames.forget_press())
+    }
+
+    /// Whether something observed in `during` can still be accepted. Finishes the interaction
+    /// before it, so that everything is saved in order.
     fn admit(&mut self, during: Interval, at_ms: u64) -> Result<(), Refused> {
         self.gate
             .admit(during)
             .map_err(|NotRecording| Refused::NotRecording)?;
         let finished = self.frames.next_interaction(at_ms);
-        self.queue_click(finished);
+        self.queue_finished(finished);
         self.require_room(at_ms)
     }
 
@@ -496,13 +575,14 @@ impl Live {
         Ok(())
     }
 
-    /// There is always room, because the click was admitted. Returns whether there is something
+    /// There is always room, because it was admitted, or there is at most one
+    /// that was cut short. Returns whether there is something
     /// to save.
-    fn queue_click(&mut self, finished: Option<FinishedClick>) -> bool {
+    fn queue_finished(&mut self, finished: Option<Finished>) -> bool {
         let is_finished = finished.is_some();
-        if let Some(click) = finished {
-            self.queue_focus_before(click.at_ms);
-            self.queue.push_back(Entry::Click(Box::new(click)));
+        if let Some(finished) = finished {
+            self.queue_focus_before(finished.at_ms);
+            self.queue.push_back(Entry::Pointer(Box::new(finished)));
         }
         self.queue_focus() || is_finished
     }
@@ -613,21 +693,22 @@ fn write(writer: &mut Option<Recording>, entry: Entry) -> Result<(), Error> {
         Entry::Change(action, at_ms) => recording.transition(action, at_ms),
         Entry::Incomplete(_, incomplete) => recording.mark_incomplete(incomplete),
         Entry::Action(at_ms, action) => recording.append(at_ms, action, Vec::new()).map(drop),
-        Entry::Click(click) => {
-            let before = save_image(recording, click.before)?;
-            let after = save_image(recording, click.after)?;
+        Entry::Pointer(finished) => {
+            let before = save_image(recording, finished.before)?;
+            let after = save_image(recording, finished.after)?;
             let mut evidence: Vec<AssetId> = [before, after]
                 .iter()
                 .filter_map(|image| Some(image.screenshot()?.asset))
                 .collect();
             evidence.dedup();
-            let action = Action::Click(Box::new(Click {
-                window: click.window,
-                target: click.target,
+            let on = Interaction {
+                window: finished.window,
+                target: finished.target,
                 before,
                 after,
-            }));
-            recording.append(click.at_ms, action, evidence).map(drop)
+            };
+            let action = finished.gesture.into_action(on);
+            recording.append(finished.at_ms, action, evidence).map(drop)
         }
     }
 }
@@ -683,7 +764,8 @@ mod tests {
     };
 
     use demonstral_engine::{
-        Change, Gap, Lifecycle, Mapping, Point, ScreenPoint, Screenshot, SecureFieldCheck,
+        Button, Change, CutShort, Gap, Lifecycle, Mapping, ScreenPoint, Screenshot,
+        SecureFieldCheck,
     };
     use demonstral_policy::{Focus, WindowOwnership};
 
@@ -1177,6 +1259,19 @@ mod tests {
         }
     }
 
+    /// What the pointer is used on.
+    fn on() -> (WindowContext, Target) {
+        let window = WindowContext {
+            app: Some("Fixture".into()),
+            title: None,
+        };
+        let target = Target::Fallback {
+            at: Point { x: 1.0, y: 1.0 },
+            secure_field_check: SecureFieldCheck::Unavailable,
+        };
+        (window, target)
+    }
+
     impl Fixture {
         /// Takes a screenshot between these times.
         fn sample(&self, from: u64, until: u64, shows: u8) {
@@ -1187,20 +1282,44 @@ mod tests {
         }
 
         fn click(&self, at: u64) -> Result<(), Refused> {
-            let press = self.live.press(self.at(at), WINDOW).unwrap();
+            let press = self.press(at, Button::Main, false);
             self.release(press, at + 50)
         }
 
+        /// Presses a button in the window.
+        fn press(&self, at: u64, button: Button, is_second: bool) -> Press {
+            let press = self.live.press(self.at(at), WINDOW).unwrap();
+            let (window, target) = on();
+            let held = Held {
+                button,
+                is_second,
+                window,
+                target,
+                start: Point { x: 1.0, y: 1.0 },
+            };
+            self.live.hold(press, held).unwrap();
+            press
+        }
+
         fn release(&self, press: Press, at: u64) -> Result<(), Refused> {
-            let window = WindowContext {
-                app: Some("Fixture".into()),
-                title: None,
-            };
-            let target = Target::Fallback {
-                at: Point { x: 1.0, y: 1.0 },
-                secure_field_check: SecureFieldCheck::Unavailable,
-            };
-            self.live.offer_click(press, self.at(at), window, target)
+            self.live.release(press, self.at(at), self.at(at + 500))
+        }
+
+        fn drag(&self, press: Press, at: u64, x: f64) {
+            let to = Point { x, y: 1.0 };
+            self.live.drag_to(press, self.at(at), Some(to));
+        }
+
+        fn scroll(&self, at: u64) -> Result<(), Refused> {
+            let press = self.live.press_to_scroll(self.at(at), WINDOW).unwrap();
+            let (window, target) = on();
+            let extent = Extent::new(0.0, 10.0);
+            self.live.scroll(press, self.at(at), extent, window, target)
+        }
+
+        fn scroll_on(&self, at: u64) -> bool {
+            let more = Extent::new(0.0, 10.0);
+            self.live.scroll_on(self.at(at), self.at(at), more)
         }
 
         /// The colours of all saved images, by asset.
@@ -1333,7 +1452,7 @@ mod tests {
                 // Also if it arrives only after recording went on.
                 test.live.check(SAFE, test.at(2000));
                 test.live.resume(test.at(2000)).unwrap();
-                let press = test.live.press(test.at(2050), WINDOW).unwrap();
+                let press = test.press(2050, Button::Main, false);
                 test.live.pause(test.at(2060)).unwrap();
                 test.live.resume(test.at(2070)).unwrap();
                 assert_eq!(test.release(press, 2080), Err(Refused::NotRecording));
@@ -1407,6 +1526,10 @@ mod tests {
                 .map(|event| {
                     let kind = match event.action {
                         Action::Click(_) => "click",
+                        Action::DoubleClick(_) => "double-click",
+                        Action::RightClick(_) => "right-click",
+                        Action::Scroll(_) => "scroll",
+                        Action::Drag(_) => "drag",
                         Action::Focus(_) => "focus",
                         Action::TextEntry(_) => "text entry",
                         Action::Checkpoint { .. } => "checkpoint",
@@ -1447,7 +1570,7 @@ mod tests {
     #[test]
     fn a_text_entry_waits_for_a_press_and_is_kept_if_that_was_no_click() {
         let test = Fixture::new();
-        let press = test.live.press(test.at(1000), WINDOW).unwrap();
+        let press = test.press(1000, Button::Main, false);
         assert_eq!(test.focus(950, 1100, true), Ok(false));
         test.release(press, 1200).unwrap();
         test.live.pause(test.at(1300)).unwrap();
@@ -1551,5 +1674,102 @@ mod tests {
         let images = test.images(2200);
         assert!(matches!(images[0].1, Image::Captured(_)), "{images:?}");
         assert_eq!(test.incomplete(), [(900, 2200)]);
+    }
+
+    #[test]
+    fn each_gesture_is_one_event() {
+        let test = Fixture::new();
+        test.click(1000).unwrap();
+        let second = test.press(1200, Button::Main, true);
+        test.release(second, 1250).unwrap();
+        let right = test.press(3000, Button::Right, false);
+        test.release(right, 3050).unwrap();
+        test.scroll(4000).unwrap();
+        assert!(test.scroll_on(4400) && test.scroll_on(4800));
+        assert!(!test.scroll_on(5300), "that is another one");
+        test.scroll(5300).unwrap();
+        let press = test.press(6000, Button::Main, false);
+        for (at, x) in [(6100, 9.0), (6200, 50.0)] {
+            test.drag(press, at, x);
+        }
+        test.release(press, 6300).unwrap();
+        let expected = [
+            (1000, "double-click"),
+            (3000, "right-click"),
+            (4000, "scroll"),
+            (5300, "scroll"),
+            (6000, "drag"),
+        ];
+        assert_eq!(test.kinds(9000), expected);
+        let journal = test.open().journal;
+        assert!(journal.incomplete.is_empty());
+        let events = &journal.events;
+        assert_eq!(events[2].action.end_ms(), Some(4800));
+        assert_eq!(events[4].action.end_ms(), Some(6200));
+        assert!(
+            events
+                .iter()
+                .all(|event| event.action.cut_short().is_none())
+        );
+    }
+
+    /// 200 stands for what is done after recording broke off.
+    #[test]
+    fn breaking_off_cuts_a_gesture_short_and_keeps_nothing_that_comes_later() {
+        let breaks: [BreakOff; 3] = [
+            &|live, now| live.pause(now).unwrap(),
+            &|live, now| assert!(live.check(AWAY, now)),
+            &|live, now| live.stop(now).unwrap(),
+        ];
+        for (index, break_off) in breaks.into_iter().enumerate() {
+            let test = Fixture::new();
+            test.live.check(SAFE, test.at(900));
+            test.scroll(1000).unwrap();
+            let press = test.press(1100, Button::Main, false);
+            test.drag(press, 1150, 9.0);
+            break_off(&test.live, test.at(1200));
+            test.drag(press, 1250, 200.0);
+            assert_eq!(test.release(press, 1260), Err(Refused::NotRecording));
+            if index < 2 {
+                test.live.check(SAFE, test.at(2000));
+                let _ = test.live.resume(test.at(2000));
+                assert!(test.live.interval().is_some());
+                test.drag(press, 2050, 200.0);
+                assert_eq!(test.release(press, 2060), Err(Refused::NotRecording));
+                // A scroll that goes on is cut short, and a press only marked.
+                test.scroll(2100).unwrap();
+                test.live.pause(test.at(2300)).unwrap();
+                assert!(!test.scroll_on(2310));
+                test.live.resume(test.at(2320)).unwrap();
+                assert!(!test.scroll_on(2330));
+                let press = test.press(2400, Button::Main, false);
+                test.live.stop(test.at(2500)).unwrap();
+                assert_eq!(test.release(press, 2600), Err(Refused::NotRecording));
+            }
+            test.live.save();
+            let journal = test.open().journal;
+            // The press ended the first scroll before the break did.
+            assert_eq!(journal.events[0].action.cut_short(), None);
+            let Action::Drag(drag) = &journal.events[1].action else {
+                panic!("{:?}", journal.events);
+            };
+            assert_eq!(drag.cut_short, Some(CutShort::BrokeOff));
+            assert_eq!((drag.path.len(), drag.path[1].x), (2, 9.0));
+            assert_eq!(drag.end_ms, 1150);
+            assert!(matches!(drag.on.after, Image::Unavailable(_)));
+            if index < 2 {
+                let scroll = &journal.events[2].action;
+                assert_eq!(scroll.cut_short(), Some(CutShort::BrokeOff));
+                assert_eq!(scroll.end_ms(), Some(2100));
+                let marked = Incomplete {
+                    start_ms: 2400,
+                    end_ms: 2400,
+                    cause: IncompleteCause::NotInTime,
+                };
+                assert_eq!(journal.incomplete, [marked]);
+                assert_eq!(journal.events.len(), 3);
+            }
+            assert!(!contains(&test.dir(), "200.0"));
+        }
     }
 }

@@ -1,7 +1,7 @@
 use std::{fs, path::Path, sync::Arc};
 
 use demonstral_engine::{
-    Action, Bounds, Click, Image, Incomplete, IncompleteCause, Label, LabelSource, Mapping,
+    Action, Bounds, Image, Incomplete, IncompleteCause, Interaction, Label, LabelSource, Mapping,
     NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction, SessionState,
     Shot, Target, WindowContext,
 };
@@ -283,7 +283,7 @@ fn record_synthetic_steps(recording: &mut Recording) {
                 bounds: Some(button),
             }
         };
-        let click = Click {
+        let click = Interaction {
             window: window.clone(),
             target,
             before: Image::Captured(screenshot(recording, at_ms - 300, false)),
@@ -418,7 +418,7 @@ fn renders_in_light_and_dark() {
             secure_field_check: SecureFieldCheck::Unavailable,
         },
     ] {
-        let action = Action::Click(Box::new(Click {
+        let action = Action::Click(Box::new(Interaction {
             window: WindowContext {
                 app: Some("Fixture".into()),
                 title: Some("Fixture Controls".into()),

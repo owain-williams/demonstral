@@ -282,7 +282,7 @@ fn annotations(name: &str, annotations: &[Annotation], lines: &mut Lines) {
 
 /// What was observed, with everything that was captured in quotation marks.
 fn describe(action: &Action) -> String {
-    let (what, app, window, target) = match action {
+    let (what, app, window, target): (String, _, _, _) = match action {
         Action::Checkpoint { label } => {
             return format!("Checkpoint, label {}.", quote(label));
         }
@@ -290,19 +290,61 @@ fn describe(action: &Action) -> String {
             app,
             window,
             target,
-        } => ("Click on", app, window, target),
+        } => ("Click on".into(), app, window, target),
+        Action::DoubleClick {
+            app,
+            window,
+            target,
+        } => ("Double-click on".into(), app, window, target),
+        Action::RightClick {
+            app,
+            window,
+            target,
+        } => ("Right-click on".into(), app, window, target),
+        Action::Scroll {
+            app,
+            window,
+            target,
+            end_ms,
+            extent,
+            cut_short,
+        } => {
+            let extent = extent.describe();
+            let extent = extent.unwrap_or_else(|| "less than a point".into());
+            let until = until(*end_ms, *cut_short);
+            let what = format!("Scroll, {extent}, {until}, with the pointer over");
+            (what, app, window, target)
+        }
+        Action::Drag {
+            app,
+            window,
+            target,
+            button,
+            end_ms,
+            path,
+            cut_short,
+        } => {
+            let points = path.iter().map(|at| format!("{:.0}, {:.0}", at.x, at.y));
+            let points: Vec<_> = points.collect();
+            let until = until(*end_ms, *cut_short);
+            let what = format!(
+                "Drag with the {button} mouse button, {until}, along the points {}, beginning on",
+                points.join(" → ")
+            );
+            (what, app, window, target)
+        }
         Action::FocusChange {
             app,
             window,
             target,
-        } => ("Keyboard focus moved to", app, window, target),
+        } => ("Keyboard focus moved to".into(), app, window, target),
         Action::TextEntry {
             app,
             window,
             target,
             ..
         } => (
-            "Text entry, typed text not recorded, in",
+            "Text entry, typed text not recorded, in".into(),
             app,
             window,
             target,
@@ -333,6 +375,13 @@ fn describe(action: &Action) -> String {
         ),
     };
     format!("{what} {target}, in app {}, {window}.", quote(app))
+}
+
+fn until(end_ms: u64, cut_short: Option<&str>) -> String {
+    match cut_short {
+        Some(_) => format!("recorded only until {end_ms} ms"),
+        None => format!("until {end_ms} ms"),
+    }
 }
 
 fn quote(text: &Text) -> String {

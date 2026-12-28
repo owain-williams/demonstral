@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and notes where the keyboard focus went and where text may have been entered, but never what was typed. Each of these becomes a step that you can review, edit, annotate, redact and permanently delete. A reviewed recording can be previewed and exported as a folder, a ZIP file or a single text-only Markdown file, which are readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps clicks, double-clicks, right-clicks, scrolls and drags, with screenshots of the chosen window from before and after, and notes where the keyboard focus went and where text may have been entered, but never what was typed. Each of these becomes a step that you can review, edit, annotate, redact and permanently delete. A reviewed recording can be previewed and exported as a folder, a ZIP file or a single text-only Markdown file, which are readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -120,22 +120,36 @@ A menu, sheet or dialog is recorded with the chosen window only if macOS Accessi
 - **Never tied:** menus of the menu bar, which belong to the whole app; dialogs that do not say which window they belong to; popovers and suggestion lists; other windows; and anything shown by another process. The last includes macOS security prompts, also inside a sheet of the app, and usually Open and Save panels. All of these suspend. Something another process shows is found if it is at least 40 points wide and high and not covered.
 - **Just opened:** a new window of the chosen app has a quarter of a second to become clear. Nothing is captured from it until then.
 
-### Clicks
+### Clicks, scrolls and drags
 
-From Start to Stop, Demonstral watches the main mouse button through a passive macOS event tap that asks for no keyboard events. For a click in the chosen window, or in something tied to it, it saves:
+From Start to Stop, Demonstral watches the main and right mouse buttons and scrolling through a passive macOS event tap that asks for no keyboard events, and for pointer movement only while a button is held. For each of them in the chosen window, or in something tied to it, it saves:
 
 - the time, the app and the window title
 - the control's role, label and bounds, measured from the window's top left corner even in a menu or sheet that extends beyond it, and that they came from macOS Accessibility
 - an image of the window from before and one from after, or the reason why there is none
 
+| Step | When | Also saved |
+|---|---|---|
+| Click | The main button is released within 4 points of where it was pressed | |
+| Double-click | macOS counts a second click in the same window, at the speed set in System Settings. It replaces the first click. A third is a click of its own | |
+| Right-click | The same as a click, with the right button or with Control held | |
+| Scroll | Something is scrolled. It ends after 500 ms without scrolling, or with a click. Momentum counts as scrolling | How far in each direction, in points as macOS reports them, and when it ended. The content may have reached its end before |
+| Drag | The pointer moves 4 points or more while a button is held | Which button, when it ended, and the path from start to end, simplified to at most 64 points |
+
+Other pointer movement is never observed. If recording pauses, is suspended or stops during a scroll or drag, what was known until then is saved and marked incomplete, and nothing after that is. The same happens if a drag leaves the area that the window, or the menu or sheet it began in, had at the start, also if the pointer returns. That includes moving or resizing a window that far. A press that was not a drag yet leaves only a mark that something may be missing at that moment.
+
 If the window is certain but no control can be identified, it saves the point within the window instead, marked as fallback evidence with "secure-field check unavailable". It never makes up a role or label.
 
-- **Not looked up:** a click in another window, on the recorder panel, or while paused or suspended.
-- **Secure fields:** the check comes first. A click in one suspends the recording, and nothing about the click is kept.
+- **Not looked up:** anything done in another window, on the recorder panel, or while paused or suspended.
+- **Secure fields:** the check comes first. A click in one suspends the recording, and so does starting to scroll or drag with the pointer over one. Nothing about it is kept.
 - **Not certain to be safe:** if the app does not answer, or the menu or sheet that was clicked has closed before it could be looked up, the click is left out and that moment is marked incomplete. The same happens if clicks arrive faster than they can be handled, macOS stops reporting them, or recording pauses or stops before a click has been checked. The session then says when clicks may be missing.
-- **Not recorded yet:** right-clicks, Control-clicks and drags of 4 points or more. A double-click is saved as two clicks. Pressing a control, dragging to an item of its menu and releasing there is a drag, so it is not recorded either.
+- **One at a time:** scrolling, or pressing the other button, while a button is held is not recorded. That moment is marked incomplete.
+- **Choosing from a menu by dragging:** pressing a control, dragging to an item of its menu and releasing there is one drag that begins on the control. The item is not named, so write it in the instruction.
+- **Modifier keys** other than Control are not noticed.
 
-Stopping gives each saved click a step, with a first instruction such as "Click “Approve” (button)".
+**This has only been tested with a stand-in for macOS.** See GS-01 to GS-13 in the [checklist](docs/real-mac-checklist.md).
+
+Stopping gives each of them a step, with a first instruction such as "Click “Approve” (button)".
 
 ### Text entry and focus
 
@@ -152,17 +166,17 @@ Demonstral does not observe the keyboard, and never reads the clipboard or what 
 
 ### Screenshots
 
-While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window about twice a second. It shows that window with the menus, sheets and dialogs tied to it, and nothing else: no other window, pointer or recorder panel. If one of them extends beyond the window, the image is larger and whatever none of them covers is blank. There is no image while the window and a menu are on displays of different scales. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of a click is written to disk.
+While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window about twice a second. It shows that window with the menus, sheets and dialogs tied to it, and nothing else: no other window, pointer or recorder panel. If one of them extends beyond the window, the image is larger and whatever none of them covers is blank. There is no image while the window and a menu are on displays of different scales. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of a click, scroll or drag is written to disk.
 
 - **Before:** the last one that was finished before the button went down, and begun no more than 1 second before that.
-- **After:** the first one, up to 2 seconds after the release, that is identical to the one before it. If there is none, or the window is clicked again or the focus moves without a click first, the last one in that time is kept and labelled "did not settle". A blinking text cursor or an animation is enough for that.
+- **After:** the first one, up to 2 seconds after the release or the last scrolling, that is identical to the one before it. If there is none, or the window is used again or the focus moves without a click first, the last one in that time is kept and labelled "did not settle". A blinking text cursor or an animation is enough for that.
 - **Unavailable:** if no screenshot qualifies, the step says why.
 
-Clicks, drags and focus changes that no click explains end the wait. Right-clicks, scrolling and typing are not observed, so an image from after a click can also show their effect.
+Clicks, scrolls, drags and focus changes that no click explains end the wait. Typing is not observed, so an image from after a click can also show its effect.
 
-Pausing, suspending or stopping drops every screenshot that is not evidence, and one being taken. A click that was still waiting is saved without its image from after. After each screenshot Demonstral also checks again whether the window is safely in use, and if not, drops it and suspends.
+Pausing, suspending or stopping drops every screenshot that is not evidence, and one being taken. What was still waiting is saved without its image from after. After each screenshot Demonstral also checks again whether the window is safely in use, and if not, drops it and suspends.
 
-A click is saved, and counted under Steps, once its image from after is known. That takes up to about 2.5 seconds, and a crash in that time loses the click.
+Each is saved, and counted under Steps, once its image from after is known. That takes up to about 2.5 seconds, or longer for a click if a slow double-click speed is set, and a crash in that time loses it.
 
 Images are PNG files without metadata, and identical ones share a file. The journal has the time, window number, size in pixels, scale and position on screen for each use. **Screenshots can show anything that was in the window, including text you typed.** On macOS 14.0 and 14.1 there are no images, because those versions cannot leave out other windows.
 
@@ -170,7 +184,7 @@ Images are PNG files without metadata, and identical ones share a file. The jour
 
 Opening a finished recording shows its steps on the left, the evidence of the selected step in the centre, and what you can edit on the right. In a window under 900 by 560 points they are stacked instead.
 
-- **Evidence:** the images from before and after, each with its time, or the reason why there is none; and the action, time, app, window and target. The target is outlined on the image from before, or on the one from after if that is the only one. Fallback evidence is marked as a point, not as a control. This outline is only on screen, not in exported images.
+- **Evidence:** the images from before and after, each with its time, or the reason why there is none; and the action, time, app, window and target. The target is outlined on the image from before, or on the one from after if that is the only one. Fallback evidence is marked as a point, not as a control. For a scroll there is also how far it went in each direction. The path of a drag is drawn on the same image, from a dot to a ring. If it was cut short, the ring is labelled as the last recorded point. None of these marks are in exported images; the path and extent are in the exported text.
 - **Text:** the goal, and for each step a title, instruction, rationale, expected outcome and observed outcome. Expected outcomes are labelled human-authored, and observed outcomes human-confirmed. Neither is ever filled in from the recording.
 - **Text entry:** the step has no instruction until you write what to enter, which is labelled human-authored. Until then it cannot be marked reviewed. Leave private values out. If the value changes each time, "Use {{name}}" below the instruction links the step to a named input, which writes "Enter {{name}}." for you. If nothing was entered, exclude it.
 - **Inputs:** named values that change each time the workflow is carried out. "Show inputs" under the goal opens them. Each has a name, a type (text, number, date, time, choice or yes/no), whether it is required, a description, and an optional example. A choice also lists its options. Write `{{name}}` in the goal, a workflow detail or any text of a step to refer to one.

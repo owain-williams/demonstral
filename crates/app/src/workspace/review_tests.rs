@@ -11,9 +11,9 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Bounds, Click, FocusedControl, Image, Label, LabelSource, Mapping, NoImage, Point,
-    Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction, SessionState, Shot, Target,
-    WindowContext,
+    Action, Bounds, Button, Drag, FocusedControl, Image, Interaction, Label, LabelSource, Mapping,
+    NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction, SessionState,
+    Shot, Target, WindowContext,
 };
 use demonstral_exporter::{Format, Preview};
 use demonstral_model::{Decision, Parameter, ParameterType, Step, Workflow};
@@ -127,7 +127,7 @@ fn record_click(
     before: Image,
     after: Image,
 ) {
-    let click = Click {
+    let click = Interaction {
         window: WindowContext {
             app: Some("Fixture".into()),
             title: Some("Fixture Controls".into()),
@@ -299,6 +299,48 @@ fn the_highlight_is_on_the_clicked_control_on_every_kind_of_display(cx: &mut Tes
             assert!(near(highlight.left() - image.left(), px(100.) * shown));
             assert!(near(highlight.top() - image.top(), px(60.) * shown));
         }
+    }
+}
+
+#[gpui::test]
+fn a_drag_is_drawn_where_it_was_on_every_kind_of_display(cx: &mut TestAppContext) {
+    let near = |a: Pixels, b: Pixels| (a - b).abs() < px(1.);
+    for (origin, scale) in [((-1920., 130.), 1.), ((200., -1080.5), 2.)] {
+        let origin = ScreenPoint {
+            x: origin.0,
+            y: origin.1,
+        };
+        let path = [(80., 60.), (150., 20.), (200., 90.)].map(|(x, y)| Point { x, y });
+        let fixture = Fixture::new(|recording| {
+            let before = screenshot(recording, 900, origin, scale, 40);
+            let drag = Drag {
+                on: Interaction {
+                    window: WindowContext {
+                        app: Some("Fixture".into()),
+                        title: None,
+                    },
+                    target: button(),
+                    before: Image::Captured(before),
+                    after: Image::Unavailable(NoImage::Stopped),
+                },
+                button: Button::Main,
+                end_ms: 1400,
+                path: path.into(),
+                cut_short: None,
+            };
+            let action = Action::Drag(Box::new(drag));
+            recording.append(1000, action, vec![before.asset]).unwrap();
+        });
+        let mut cx = cx.new_app();
+        let (_, cx) = fixture.open(&mut cx);
+        let image = cx.debug_bounds("image-before").unwrap();
+        let shown = image.size.width / px(WINDOW.0 as f32);
+        for (selector, at) in [("drag-start", path[0]), ("drag-end", path[2])] {
+            let drawn = cx.debug_bounds(selector).unwrap();
+            assert!(near(drawn.left() - image.left(), px(at.x as f32) * shown));
+            assert!(near(drawn.top() - image.top(), px(at.y as f32) * shown));
+        }
+        assert!(is_shown("highlight", cx));
     }
 }
 

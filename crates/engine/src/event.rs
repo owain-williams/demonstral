@@ -3,7 +3,7 @@
 use demonstral_model::{AssetId, EventId, literal};
 use serde::{Deserialize, Serialize};
 
-use crate::Image;
+use crate::{Button, CutShort, Extent, Image};
 
 /// One observed interaction. Authored steps refer to it by ID. Changed only to redact it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -41,8 +41,11 @@ impl Event {
             Action::Checkpoint { label } => {
                 return label.as_deref().filter(|_| which == CapturedText::Label);
             }
-            Action::Click(click) => (&click.window, &click.target),
             Action::Focus(focus) | Action::TextEntry(focus) => (&focus.window, &focus.target),
+            action => {
+                let on = action.interaction()?;
+                (&on.window, &on.target)
+            }
         };
         match (which, target) {
             (CapturedText::App, _) => window.app.as_deref(),
@@ -65,10 +68,12 @@ impl Event {
                 *label = replacement;
                 None
             }
-            Action::Click(click) => Some((&mut click.window, &mut click.target, replacement)),
             Action::Focus(focus) | Action::TextEntry(focus) => {
                 Some((&mut focus.window, &mut focus.target, replacement))
             }
+            action => action
+                .interaction_mut()
+                .map(|on| (&mut on.window, &mut on.target, replacement)),
         };
         if let Some((window, target, replacement)) = place {
             match (which, target) {
@@ -95,8 +100,8 @@ impl Event {
             }
         };
         self.evidence.iter_mut().for_each(&mut replace);
-        if let Action::Click(click) = &mut self.action {
-            for image in [&mut click.before, &mut click.after] {
+        if let Some(on) = self.action.interaction_mut() {
+            for image in [&mut on.before, &mut on.after] {
                 if let Some(screenshot) = image.screenshot_mut() {
                     replace(&mut screenshot.asset);
                 }
@@ -107,11 +112,8 @@ impl Event {
 
     /// Every asset it refers to. One can occur more than once.
     pub fn assets(&self) -> impl Iterator<Item = AssetId> {
-        let images = match &self.action {
-            Action::Click(click) => Some([click.before, click.after]),
-            Action::Checkpoint { .. } | Action::Focus(_) | Action::TextEntry(_) => None,
-        };
-        let shown = images.into_iter().flatten();
+        let on = self.action.interaction();
+        let shown = on.into_iter().flat_map(|on| [on.before, on.after]);
         self.evidence
             .iter()
             .copied()
@@ -123,12 +125,9 @@ impl Event {
 /// two can be of different events. Passes over events that never have images, such as checkpoints and
 /// text entries. `None` if there is nothing else.
 pub fn before_and_after(events: &[&Event]) -> Option<(Image, Image)> {
-    let mut clicks = events.iter().filter_map(|event| match &event.action {
-        Action::Click(click) => Some(click),
-        Action::Checkpoint { .. } | Action::Focus(_) | Action::TextEntry(_) => None,
-    });
-    let first = clicks.next()?;
-    let last = clicks.next_back().unwrap_or(first);
+    let mut shown = events.iter().filter_map(|event| event.action.interaction());
+    let first = shown.next()?;
+    let last = shown.next_back().unwrap_or(first);
     Some((first.before, last.after))
 }
 
@@ -139,7 +138,15 @@ pub enum Action {
     /// The user marked this moment by hand.
     Checkpoint { label: Option<String> },
     /// One press and release of the main mouse button, without dragging.
-    Click(Box<Click>),
+    Click(Box<Interaction>),
+    /// Two of them in quick succession.
+    DoubleClick(Box<Interaction>),
+    /// One press and release of the right button, or of the main one with Control held.
+    RightClick(Box<Interaction>),
+    /// Scrolling without a longer break.
+    Scroll(Box<Scroll>),
+    /// The pointer moved while a button was held.
+    Drag(Box<Drag>),
     /// The keyboard focus moved to a control, other than by clicking that control.
     Focus(Box<FocusedControl>),
     /// The keyboard focus came to an ordinary field that text can be entered in. Whether
@@ -156,13 +163,42 @@ pub struct FocusedControl {
     pub target: Target,
 }
 
+/// Where the pointer was used, and what the window showed before and after.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Click {
+pub struct Interaction {
     pub window: WindowContext,
     pub target: Target,
     pub before: Image,
     pub after: Image,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scroll {
+    /// The target is what the pointer was over at the start.
+    #[serde(flatten)]
+    pub on: Interaction,
+    /// When it was last scrolled. The event has the time of the start.
+    pub end_ms: u64,
+    pub extent: Extent,
+    /// Set if it may have gone on.
+    pub cut_short: Option<CutShort>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Drag {
+    /// The target is what the button was pressed on.
+    #[serde(flatten)]
+    pub on: Interaction,
+    pub button: Button,
+    /// When the last point was reached. The event has the time of the press.
+    pub end_ms: u64,
+    /// From the start to the end, simplified to at most `MOST_PATH_POINTS`.
+    pub path: Vec<Point>,
+    /// Set if it went on. The last point is then not where it ended.
+    pub cut_short: Option<CutShort>,
 }
 
 /// Where an interaction happened.
@@ -267,6 +303,43 @@ pub enum IncompleteCause {
 }
 
 impl Action {
+    /// What everything done with the pointer has in common. `None` for anything else.
+    pub fn interaction(&self) -> Option<&Interaction> {
+        match self {
+            Self::Click(on) | Self::DoubleClick(on) | Self::RightClick(on) => Some(on),
+            Self::Scroll(scroll) => Some(&scroll.on),
+            Self::Drag(drag) => Some(&drag.on),
+            Self::Checkpoint { .. } | Self::Focus(_) | Self::TextEntry(_) => None,
+        }
+    }
+
+    fn interaction_mut(&mut self) -> Option<&mut Interaction> {
+        match self {
+            Self::Click(on) | Self::DoubleClick(on) | Self::RightClick(on) => Some(on),
+            Self::Scroll(scroll) => Some(&mut scroll.on),
+            Self::Drag(drag) => Some(&mut drag.on),
+            Self::Checkpoint { .. } | Self::Focus(_) | Self::TextEntry(_) => None,
+        }
+    }
+
+    /// When a scroll or drag ended. Everything else has only one time.
+    pub fn end_ms(&self) -> Option<u64> {
+        match self {
+            Self::Scroll(scroll) => Some(scroll.end_ms),
+            Self::Drag(drag) => Some(drag.end_ms),
+            _ => None,
+        }
+    }
+
+    /// Why the end of a scroll or drag is not known, if it is not.
+    pub fn cut_short(&self) -> Option<CutShort> {
+        match self {
+            Self::Scroll(scroll) => scroll.cut_short,
+            Self::Drag(drag) => drag.cut_short,
+            _ => None,
+        }
+    }
+
     /// A first instruction for the step, made only of what was observed. `None` if only the user
     /// can say what to do. Braces in a label never refer to an input.
     pub fn instruction(&self) -> Option<String> {
@@ -274,10 +347,59 @@ impl Action {
             Self::Checkpoint { label: Some(label) } => label.clone(),
             Self::Checkpoint { label: None } => "Checkpoint".into(),
             Self::Click(click) => format!("Click {}", click.target.describe()),
+            Self::DoubleClick(on) => format!("Double-click {}", on.target.describe()),
+            Self::RightClick(on) => format!("Right-click {}", on.target.describe()),
+            Self::Scroll(scroll) => scroll.instruction(),
+            Self::Drag(drag) => drag.instruction(),
             Self::Focus(focus) => format!("Move the focus to {}", focus.target.describe()),
             Self::TextEntry(_) => return None,
         };
         Some(literal(&instruction))
+    }
+}
+
+impl Scroll {
+    fn instruction(&self) -> String {
+        let how_far = match self.cut_short {
+            None => self.extent.describe(),
+            // It may have gone on.
+            Some(_) => self
+                .extent
+                .directions()
+                .first()
+                .map(|(way, _)| (*way).into()),
+        };
+        let how_far = how_far.map(|how_far| format!(" {how_far}"));
+        format!(
+            "Scroll{} with the pointer over {}",
+            how_far.unwrap_or_default(),
+            self.on.target.describe()
+        )
+    }
+}
+
+impl Drag {
+    /// From the start to the end, however it went in between. `None` if the end is not known.
+    pub fn distance(&self) -> Option<Extent> {
+        let (start, end) = (self.path.first()?, self.path.last()?);
+        let distance = Extent::new(end.x - start.x, end.y - start.y);
+        self.cut_short.is_none().then_some(distance)
+    }
+
+    fn instruction(&self) -> String {
+        let with = match self.button {
+            Button::Main => "",
+            Button::Right => " with the right button",
+        };
+        let target = self.on.target.describe();
+        let where_to = match self.distance() {
+            Some(distance) => match distance.describe() {
+                Some(distance) => format!(" {distance}"),
+                None => " and back to where it began".into(),
+            },
+            None => " (where it ended was not recorded)".into(),
+        };
+        format!("Drag {target}{with}{where_to}")
     }
 }
 
@@ -329,7 +451,7 @@ mod tests {
 
     fn click(target: Target) -> Action {
         let none = Image::Unavailable(NoImage::NotSupported);
-        Action::Click(Box::new(Click {
+        Action::Click(Box::new(Interaction {
             window: WindowContext {
                 app: Some("Fixture".into()),
                 title: None,
@@ -390,6 +512,118 @@ mod tests {
         let label = Some("{{x}}".into());
         let checkpoint = Action::Checkpoint { label }.instruction();
         assert_eq!(checkpoint.as_deref(), Some(r"\{{x}}"));
+    }
+
+    fn slider() -> Interaction {
+        let target = Target::Accessibility {
+            role: "AXSlider".into(),
+            label: Some(Label {
+                text: "Volume".into(),
+                source: Some(LabelSource::Title),
+            }),
+            bounds: None,
+        };
+        let Action::Click(on) = click(target) else {
+            unreachable!()
+        };
+        *on
+    }
+
+    #[test]
+    fn scrolls_and_drags_are_stored_with_what_they_have_in_common_with_a_click() {
+        let scroll = Action::Scroll(Box::new(Scroll {
+            on: slider(),
+            end_ms: 900,
+            extent: Extent::new(0.0, 120.5),
+            cut_short: None,
+        }));
+        let drag = Action::Drag(Box::new(Drag {
+            on: slider(),
+            button: Button::Main,
+            end_ms: 700,
+            path: vec![Point { x: 1.0, y: 2.0 }, Point { x: 41.0, y: 2.0 }],
+            cut_short: Some(CutShort::LeftWindow),
+        }));
+        for (action, own) in [
+            (
+                &scroll,
+                serde_json::json!({
+                    "kind": "scroll",
+                    "endMs": 900,
+                    "extent": {"up": 0.0, "down": 120.5, "left": 0.0, "right": 0.0},
+                    "cutShort": null,
+                }),
+            ),
+            (
+                &drag,
+                serde_json::json!({
+                    "kind": "drag",
+                    "button": "main",
+                    "endMs": 700,
+                    "path": [{"x": 1.0, "y": 2.0}, {"x": 41.0, "y": 2.0}],
+                    "cutShort": "leftWindow",
+                }),
+            ),
+        ] {
+            let mut expected = serde_json::to_value(slider()).unwrap();
+            let expected_fields = expected.as_object_mut().unwrap();
+            expected_fields.extend(own.as_object().unwrap().clone());
+            let json = serde_json::to_value(action).unwrap();
+            assert_eq!(json, expected);
+            assert_eq!(&serde_json::from_value::<Action>(json).unwrap(), action);
+        }
+    }
+
+    #[test]
+    fn instructions_say_how_far_only_if_the_end_is_known() {
+        let scroll = |down, cut_short| {
+            Action::Scroll(Box::new(Scroll {
+                on: slider(),
+                end_ms: 900,
+                extent: Extent::new(0.0, down),
+                cut_short,
+            }))
+        };
+        let drag = |x, cut_short| {
+            Action::Drag(Box::new(Drag {
+                on: slider(),
+                button: Button::Main,
+                end_ms: 700,
+                path: [0.0, 90.0, x].map(|x| Point { x, y: 2.0 }).into(),
+                cut_short,
+            }))
+        };
+        let slider = "“Volume” (slider)";
+        let broke_off = Some(CutShort::BrokeOff);
+        for (action, expected) in [
+            (
+                Action::DoubleClick(Box::new(self::slider())),
+                format!("Double-click {slider}"),
+            ),
+            (
+                Action::RightClick(Box::new(self::slider())),
+                format!("Right-click {slider}"),
+            ),
+            (
+                scroll(120.0, None),
+                format!("Scroll 120 points down with the pointer over {slider}"),
+            ),
+            (
+                scroll(-120.0, broke_off),
+                format!("Scroll up with the pointer over {slider}"),
+            ),
+            (drag(40.0, None), format!("Drag {slider} 40 points right")),
+            (
+                drag(0.0, None),
+                format!("Drag {slider} and back to where it began"),
+            ),
+            (
+                drag(40.0, broke_off),
+                format!("Drag {slider} (where it ended was not recorded)"),
+            ),
+        ] {
+            assert_eq!(action.instruction(), Some(expected));
+        }
     }
 
     #[test]

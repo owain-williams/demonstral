@@ -19,10 +19,10 @@ use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Kind, Step, St
 use demonstral_storage::{Error, Session, SessionStore};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    HighlightStyle, KeyBinding, ObjectFit, Pixels, PromptButton, PromptLevel, RenderImage, Rgba,
-    Role, ScrollHandle, ScrollStrategy, SharedString, Stateful, StyledText, Subscription, Task,
-    Toggled, UniformListScrollHandle, Window, actions, div, img, point, prelude::*, px, relative,
-    text, uniform_list,
+    HighlightStyle, KeyBinding, ObjectFit, PathBuilder, Pixels, PromptButton, PromptLevel,
+    RenderImage, Rgba, Role, ScrollHandle, ScrollStrategy, SharedString, Stateful, StyledText,
+    Subscription, Task, Toggled, UniformListScrollHandle, Window, actions, canvas, div, img, point,
+    prelude::*, px, relative, text, uniform_list,
 };
 
 use crate::{
@@ -1275,23 +1275,21 @@ impl Review {
         let has_before =
             matches!(self.image(step, Side::Before), Some(before) if before.screenshot().is_some());
         // It would cover what the user is working on.
-        let mark = (!is_whole && (side == Side::Before || !has_before))
+        let marks = (!is_whole && (side == Side::Before || !has_before))
             .then(|| {
                 // Of the event that the image belongs to.
                 let events = self.events(step);
-                let mut targets = events.iter().filter_map(|event| evidence::target(event));
-                let target = match side {
-                    Side::Before => targets.next(),
-                    Side::After => targets.next_back(),
+                let mut used = events
+                    .iter()
+                    .filter(|event| event.action.interaction().is_some());
+                let event = match side {
+                    Side::Before => used.next(),
+                    Side::After => used.next_back(),
                 }?;
-                evidence::mark(target, &screenshot)
+                evidence::marks(event, &screenshot)
             })
-            .flatten();
-        let marked = match mark {
-            Some(Mark::Area { .. }) => " Outlined: the target of the click.",
-            Some(Mark::Point { .. }) => " Marked: the point that was clicked.",
-            None => "",
-        };
+            .flatten()
+            .unwrap_or_default();
         let (caption, time) = evidence::caption(image).unwrap_or_default();
         let assets = &self.session.journal.assets;
         let is_redacted = assets
@@ -1306,7 +1304,7 @@ impl Review {
             Some(annotations) if draft.is_none() => annotation::summary(annotations),
             _ => String::new(),
         };
-        let caption = SharedString::from(caption + marked + redacted + &annotated);
+        let caption = SharedString::from(caption + &marks.caption + redacted + &annotated);
         let (width, height) = (screenshot.width as f32, screenshot.height as f32);
         // Never larger than it was on screen.
         let natural = px(width / screenshot.mapping.scale as f32);
@@ -1329,7 +1327,10 @@ impl Review {
                             .children(picture.map(|picture| {
                                 img(picture).size_full().object_fit(ObjectFit::Fill)
                             }))
-                            .children(mark.map(|mark| highlight(mark, cx)))
+                            .children(marks.target.map(|mark| highlight(mark, marks.point, cx)))
+                            .when(marks.path.len() > 1, |image| {
+                                image.child(drag_path(marks.path, marks.end, cx))
+                            })
                             .children(draft.map(|draft| self.marked_areas(draft, cx)))
                             .children(
                                 annotating.map(|annotating| self.annotation_layer(annotating, cx)),
@@ -1712,7 +1713,8 @@ fn field(
 }
 
 /// Marks the target on an image that fills the parent element.
-fn highlight(mark: Mark, cx: &App) -> Div {
+/// `point` names one that stands for an unknown control.
+fn highlight(mark: Mark, point: &'static str, cx: &App) -> Div {
     let colors = theme::colors(cx);
     // Light and dark lines next to each other can be seen on any screenshot.
     let outline = |radius: Pixels| {
@@ -1790,9 +1792,86 @@ fn highlight(mark: Mark, cx: &App) -> Div {
                     .top(px(-12.))
                     .left(px(-12.))
                     .size(px(24.))
-                    .child(place(label("Click point"), top)),
+                    .child(place(label(point), top)),
             ),
     }
+}
+
+/// Draws the way of a drag on an image that fills the parent element: from a dot to a ring, which
+/// is labelled `end`. What is outside the image is cut off.
+fn drag_path(path: Vec<(f32, f32)>, end: &'static str, cx: &App) -> Div {
+    let colors = theme::colors(cx);
+    let (light, dark) = (colors.background, colors.link);
+    let (first, last) = (path[0], path[path.len() - 1]);
+    let line = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            // Both can be seen on any screenshot, as with the outline of a target.
+            for (width, color) in [(px(6.), light), (px(3.), dark)] {
+                let mut line = PathBuilder::stroke(width);
+                for (index, (x, y)) in path.iter().enumerate() {
+                    let at = bounds.origin + point(bounds.size.width * *x, bounds.size.height * *y);
+                    if index == 0 {
+                        line.move_to(at);
+                    } else {
+                        line.line_to(at);
+                    }
+                }
+                if let Ok(line) = line.build() {
+                    window.paint_path(line, color);
+                }
+            }
+        },
+    );
+    let at = |(x, y): (f32, f32), selector: &'static str| {
+        div()
+            .absolute()
+            .left(relative(x))
+            .top(relative(y))
+            .size(px(0.))
+            .debug_selector(move || selector.into())
+    };
+    let round = |size: Pixels| {
+        div()
+            .absolute()
+            .left(-size / 2.)
+            .top(-size / 2.)
+            .size(size)
+            .rounded(size / 2.)
+    };
+    let label = div()
+        .absolute()
+        .px(px(4.))
+        .bg(dark)
+        .text_color(light)
+        .text_size(px(TOKENS.type_size.caption))
+        .whitespace_nowrap()
+        .child(end);
+    // On the side where there is room.
+    let label = if last.0 > 0.8 {
+        label.right(px(12.))
+    } else {
+        label.left(px(12.))
+    };
+    let label = if last.1 > 0.5 {
+        label.bottom(px(4.))
+    } else {
+        label.top(px(4.))
+    };
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .child(line.absolute().inset_0().size_full())
+        .child(
+            at(first, "drag-start").child(round(px(12.)).bg(dark).border_2().border_color(light)),
+        )
+        .child(
+            at(last, "drag-end")
+                .child(round(px(18.)).border_4().border_color(light))
+                .child(round(px(16.)).border_2().border_color(dark))
+                .child(label),
+        )
 }
 
 /// A column that scrolls through its parts.
