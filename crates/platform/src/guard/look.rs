@@ -258,7 +258,10 @@ impl<S: Controls> Watch<S> {
         let mut label = None;
         for source in [LabelSource::Title, LabelSource::Description] {
             if let Some(text) = present(self.source.label(control, source))? {
-                label = Some(Label { text, source });
+                label = Some(Label {
+                    text,
+                    source: Some(source),
+                });
                 break;
             }
         }
@@ -351,7 +354,7 @@ mod tests {
                 role: "AXButton".into(),
                 label: Some(Label {
                     text: text.into(),
-                    source,
+                    source: Some(source),
                 }),
                 bounds: Some(Bounds {
                     x: 20.0,

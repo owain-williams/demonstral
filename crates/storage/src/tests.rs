@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, thread, time::Duration};
 
-use demonstral_engine::{Action, PauseReason, SuspendReason};
+use demonstral_engine::{
+    Action, Click, Frame, Image, Label, LabelSource, Mapping, NoImage, PauseReason, Scope,
+    ScreenPoint, Shot, SuspendReason, Target, WindowContext,
+};
 use demonstral_model::{ApprovalGate, AssetId, Decision, EventId};
 
 use super::*;
@@ -387,8 +390,8 @@ fn unreadable_sessions_are_explained_and_left_unchanged() {
         id
     };
     let newer = r#""schemaVersion": 99"#;
-    let session = r#""schemaVersion": 4"#;
-    let workflow = r#""schemaVersion": 3"#;
+    let session = r#""schemaVersion": 5"#;
+    let workflow = r#""schemaVersion": 4"#;
     let cases = [
         (damage("session.json", "{", ""), "session.json", true),
         (
@@ -585,11 +588,9 @@ fn session_with_secret(store: &SessionStore, is_finished: bool) -> SessionId {
 /// Deletes the step as the app does, stopping after `changes` changes to files.
 fn delete_secret(store: &SessionStore, id: SessionId, changes: u32) -> Result<()> {
     let mut session = store.open(id).unwrap();
-    let events = session.delete_step(StepId(2));
-    assert_eq!(events, [EventId(2)]);
-    files::crash::after(changes, || {
-        store.delete_events(id, &session.workflow, &events)
-    })
+    let removal = session.delete_step(StepId(2));
+    assert_eq!(removal.deleted_events, [EventId(2)]);
+    files::crash::after(changes, || store.remove(id, &session.workflow, removal))
 }
 
 fn contains_secret(store: &SessionStore, id: SessionId) -> bool {
@@ -651,8 +652,8 @@ fn deleting_the_last_steps_does_not_bring_any_back_or_reuse_an_id() {
     let id = session_with_secret(&store, false);
     for step in [3, 2, 1] {
         let mut session = store.open(id).unwrap();
-        let events = session.delete_step(StepId(step));
-        store.delete_events(id, &session.workflow, &events).unwrap();
+        let removal = session.delete_step(StepId(step));
+        store.remove(id, &session.workflow, removal).unwrap();
     }
     let mut session = store.open(id).unwrap();
     assert_eq!(step_and_event_ids(&session), (vec![], vec![]));
@@ -675,8 +676,8 @@ fn an_event_that_another_step_has_stays() {
     let copy = session.workflow.add_step("Copy", vec![EventId(2)]);
     assert!(session.delete_step(StepId(2)).is_empty());
     assert_eq!(session.journal.events.len(), 3);
-    assert_eq!(session.delete_step(copy), [EventId(2)]);
-    assert_eq!(session.delete_step(copy), []);
+    assert_eq!(session.delete_step(copy).deleted_events, [EventId(2)]);
+    assert!(session.delete_step(copy).is_empty());
 }
 
 #[test]
@@ -711,7 +712,7 @@ fn a_crash_while_deleting_leaves_all_of_the_old_or_all_of_the_new() {
                 mixed => panic!("after {changes}: {mixed:?}"),
             }
             assert!(!contains_secret(&store, id), "after {changes}");
-            assert!(!store.finish_deletion(id).unwrap(), "after {changes}");
+            assert!(!store.finish_removal(id).unwrap(), "after {changes}");
             let count = snapshot(&store.dir(id)).len();
             assert_eq!(count, 4, "after {changes}");
             let again = store.open(id).unwrap();
@@ -746,7 +747,7 @@ fn an_unfinished_deletion_shows_as_done_and_survives_other_changes() {
     assert!(contains_secret(&store, id));
 
     set_mode(0o700);
-    assert!(store.finish_deletion(id).unwrap());
+    assert!(store.finish_removal(id).unwrap());
     assert!(!contains_secret(&store, id));
     let session = store.open(id).unwrap();
     assert_eq!(session.workflow.goal.as_deref(), Some("Book a slot"));
@@ -758,12 +759,12 @@ fn a_damaged_journal_is_not_rewritten() {
     let store = SessionStore::new(root.path());
     let id = session_with_secret(&store, true);
     let mut session = store.open(id).unwrap();
-    let events = session.delete_step(StepId(2));
+    let removal = session.delete_step(StepId(2));
     let path = store.dir(id).join(JOURNAL_FILE);
     let journal = fs::read_to_string(&path).unwrap();
     fs::write(&path, journal.replace("event-003", "event-3")).unwrap();
     let before = snapshot(root.path());
-    let deleted = store.delete_events(id, &session.workflow, &events);
+    let deleted = store.remove(id, &session.workflow, removal);
     assert!(matches!(deleted, Err(Error::Damaged(_))));
     assert_eq!(snapshot(root.path()), before);
 }
@@ -792,10 +793,358 @@ fn the_session_stays_locked_while_its_journal_is_replaced() {
     let dir = store.dir(id);
     let read = || journal::open_locked(&dir, OpenOptions::new().read(true));
     let old = read().unwrap();
-    let new = journal::remove_records(&dir, &[EventId(2)], &[]).unwrap();
+    let removal = Removal {
+        deleted_events: vec![EventId(2)],
+        ..Removal::default()
+    };
+    let new = journal::rewrite(&dir, &removal, &[]).unwrap();
     // The old file no longer counts, and the new one was never free.
     drop(old);
     assert!(matches!(read(), Err(Error::InUse)));
     drop(new);
     read().unwrap();
+}
+
+const BLACK: [u8; 4] = [0, 0, 0, 255];
+/// The colour of the secret part of an image.
+const PRIVATE: [u8; 4] = [201, 73, 18, 255];
+
+/// An image of 4 by 2 pixels, of which the 2 in the middle of the first row are secret.
+fn private_shot(shows: u8) -> Shot {
+    let origin = ScreenPoint { x: 0., y: 0. };
+    let [o, p] = [[shows, 1, 1, 255], PRIVATE];
+    Shot {
+        scope: Scope::Window(1),
+        width: 4,
+        height: 2,
+        mapping: Mapping { origin, scale: 1. },
+        window: origin,
+        pixels: [o, p, p, o, o, o, o, o].concat(),
+    }
+}
+
+fn click(label: &str, title: &str, before: Image, after: Image) -> Action {
+    Action::Click(Box::new(Click {
+        window: WindowContext {
+            app: Some("Fixture".into()),
+            title: Some(title.into()),
+        },
+        target: Target::Accessibility {
+            role: "AXButton".into(),
+            label: Some(Label {
+                text: label.into(),
+                source: Some(LabelSource::Title),
+            }),
+            bounds: None,
+        },
+        before,
+        after,
+    }))
+}
+
+/// Three clicks. The first two share an image with a secret, and the secret is also the label of
+/// the second and part of the title of the third. Every step is reviewed.
+fn session_with_private_image(store: &SessionStore, is_finished: bool) -> SessionId {
+    let id = store
+        .create(&format!("About the {SECRET}"), "Synthetic")
+        .unwrap();
+    store.transition(id, SessionAction::MakeReady).unwrap();
+    let mut recording = store.start_recording(id).unwrap();
+    let mut save = |shows| {
+        let frame = Frame {
+            shot: private_shot(shows),
+            taken_from_ms: 0,
+            taken_until_ms: 1,
+        };
+        let asset = recording.save_shot(&frame.shot).unwrap();
+        Image::Captured(frame.screenshot(asset))
+    };
+    let (shared, other) = (save(1), save(2));
+    let none = Image::Unavailable(NoImage::NotInTime);
+    for (at_ms, label, title, before, after) in [
+        (1, "Next", "Window", none, shared),
+        (2, SECRET, "Window", shared, none),
+        (3, "Next", "The synthetic secret of today", other, none),
+    ] {
+        let evidence = [before, after];
+        let evidence = evidence.iter().filter_map(Image::screenshot);
+        let evidence = evidence.map(|screenshot| screenshot.asset).collect();
+        recording
+            .append(at_ms, click(label, title, before, after), evidence)
+            .unwrap();
+    }
+    if is_finished {
+        recording.finish(9).unwrap();
+    } else {
+        drop(recording);
+    }
+    let mut workflow = store.open(id).unwrap().workflow;
+    let steps: Vec<_> = workflow.steps().iter().map(|step| step.id).collect();
+    for step in steps {
+        workflow.decide(step, Decision::Reviewed).unwrap();
+    }
+    store.save_workflow(id, &workflow).unwrap();
+    id
+}
+
+fn private_area() -> Vec<MaskedArea> {
+    vec![MaskedArea {
+        x: 1,
+        y: 0,
+        width: 2,
+        height: 1,
+    }]
+}
+
+/// `None` for a file that was cut short.
+fn pixels(file: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = png::Decoder::new(io::Cursor::new(file)).read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    reader.next_frame(&mut pixels).ok()?;
+    Some(pixels)
+}
+
+/// How many files show the secret colour. Also counts temporary files.
+fn private_images(store: &SessionStore, id: SessionId) -> usize {
+    let files = snapshot(&store.dir(id).join(ASSETS_DIR)).into_values();
+    let shows = |file: &Vec<u8>| {
+        pixels(file).is_some_and(|pixels| pixels.chunks(4).any(|pixel| pixel == PRIVATE))
+    };
+    files.filter(shows).count()
+}
+
+fn undecided(session: &Session) -> Vec<u32> {
+    let undecided = session.workflow.undecided();
+    undecided.map(|step| step.id.0).collect()
+}
+
+/// The images each event uses, in order.
+fn images(session: &Session) -> Vec<Vec<u64>> {
+    let events = session.journal.events.iter();
+    events
+        .map(|event| event.assets().map(|asset| asset.0).collect())
+        .collect()
+}
+
+#[test]
+fn a_redacted_image_replaces_the_original_everywhere() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    for is_finished in [true, false] {
+        let id = session_with_private_image(&store, is_finished);
+        // A crash while recording can leave an image that nothing lists.
+        let assets = store.dir(id).join(ASSETS_DIR);
+        fs::copy(assets.join("asset-001.png"), assets.join("asset-009.png")).unwrap();
+        let mut session = store.open(id).unwrap();
+        let (new, removal) = session.redact_image(AssetId(1), private_area()).unwrap();
+        assert_eq!(new, AssetId(3));
+        store.remove(id, &session.workflow, removal).unwrap();
+
+        let reopened = store.open(id).unwrap();
+        assert_eq!(reopened.journal.events, session.journal.events);
+        assert_eq!(reopened.journal.assets, session.journal.assets);
+        assert_eq!(images(&reopened), [[3, 3], [3, 3], [2, 2]]);
+        assert_eq!(undecided(&reopened), [1, 2]);
+        let mut names: Vec<_> = snapshot(&assets).into_keys().collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["asset-002.png", "asset-003.png"].map(|name| assets.join(name))
+        );
+        let listed = &reopened.journal.assets;
+        let redacted: Vec<_> = listed.iter().map(|asset| asset.redacted).collect();
+        assert_eq!(redacted, [false, true]);
+        let shown = pixels(&store.read_image(id, &listed[1]).unwrap()).unwrap();
+        let o = [1, 1, 1, 255];
+        assert_eq!(shown, [o, BLACK, BLACK, o, o, o, o, o].concat());
+        // The other image was not redacted.
+        assert_eq!(private_images(&store, id), 1);
+    }
+}
+
+#[test]
+fn a_redacted_text_is_gone_from_every_file() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    for replacement in ["Submit", " "] {
+        let id = session_with_private_image(&store, true);
+        let mut session = store.open(id).unwrap();
+        session.workflow.set_goal("Use the synthetic secret");
+        let label = CapturedText::Label;
+        let contained = session.redact_text(EventId(2), label, "My synthetic secret");
+        assert_eq!(
+            contained.err(),
+            Some(RedactionRefused::ReplacementContainsOriginal)
+        );
+        assert!(undecided(&session).is_empty());
+        let removal = session.redact_text(EventId(2), label, replacement).unwrap();
+        store.remove(id, &session.workflow, removal).unwrap();
+        assert!(!contains_secret(&store, id));
+
+        let reopened = store.open(id).unwrap();
+        assert_eq!(reopened.journal.events, session.journal.events);
+        assert_eq!(reopened.summary.name, session.summary.name);
+        let shown = match replacement {
+            " " => "[removed]",
+            text => text,
+        };
+        assert_eq!(reopened.summary.name, format!("About the {shown}"));
+        assert_eq!(reopened.workflow.goal, Some(format!("Use the {shown}")));
+        let [first, second, third] = &reopened.journal.events[..] else {
+            panic!("events are missing");
+        };
+        assert!(first.redacted.is_empty());
+        assert_eq!(second.redacted, [label]);
+        let left = (replacement != " ").then_some("Submit");
+        assert_eq!(second.text(label), left);
+        assert_eq!(third.redacted, [CapturedText::WindowTitle]);
+        let title = format!("The {shown} of today");
+        assert_eq!(third.text(CapturedText::WindowTitle), Some(&*title));
+        let instruction = &reopened.workflow.steps()[1].authored().instruction;
+        assert_eq!(*instruction, format!("Click “{shown}” (button)"));
+        assert_eq!(undecided(&reopened), [2, 3]);
+        // The images are as they were.
+        assert_eq!(images(&reopened), [[1, 1], [1, 1], [2, 2]]);
+    }
+}
+
+/// Redacts the shared image, then the secret, and then the redacted image once more, all in one
+/// go.
+fn redact_all(store: &SessionStore, id: SessionId, changes: u32) -> Result<()> {
+    let mut session = store.open(id).unwrap();
+    let shared = session.journal.events[1].assets().next().unwrap();
+    let (new, mut removal) = session.redact_image(shared, private_area()).unwrap();
+    // Not there any more if this is not the first attempt.
+    if let Ok(text) = session.redact_text(EventId(2), CapturedText::Label, "") {
+        removal.then(text);
+    }
+    removal.then(session.redact_image(new, private_area()).unwrap().1);
+    files::crash::after(changes, || store.remove(id, &session.workflow, removal))
+}
+
+/// Stops redacting after every possible number of changes. Nothing may ever show a masked image
+/// and still keep the original.
+fn crash_while_redacting(is_finished: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let (mut old, mut new, mut unfinished) = (0, 0, 0);
+    for changes in 0.. {
+        let id = session_with_private_image(&store, is_finished);
+        let is_done = redact_all(&store, id, changes).is_ok();
+        let was_clean = private_images(&store, id) == 1;
+
+        let store = SessionStore::new(root.path());
+        let session = store.open(id).unwrap();
+        assert!(session.missing_assets.is_empty(), "after {changes}");
+        assert!(session.unfinished_removal.is_none(), "after {changes}");
+        let shared = images(&session)[1][0];
+        if shared == 1 {
+            // Nothing has happened yet, and the user sees that.
+            assert!(!is_done);
+            old += 1;
+            assert!(undecided(&session).is_empty(), "after {changes}");
+            let label = session.journal.events[1].text(CapturedText::Label);
+            assert_eq!(label, Some(SECRET));
+            redact_all(&store, id, u32::MAX).unwrap();
+        } else {
+            new += 1;
+            unfinished += usize::from(!was_clean);
+            assert_eq!(undecided(&session), [1, 2, 3], "after {changes}");
+        }
+        // Only the image that was never redacted is left, and no stray file.
+        assert_eq!(private_images(&store, id), 1, "after {changes}");
+        assert_eq!(snapshot(&store.dir(id)).len(), 5, "after {changes}");
+        assert!(!contains_secret(&store, id), "after {changes}");
+        assert!(!store.finish_removal(id).unwrap(), "after {changes}");
+        if is_done {
+            break;
+        }
+    }
+    assert!(
+        old > 0 && new > 1 && unfinished > 0,
+        "{old} {new} {unfinished}"
+    );
+}
+
+// Two tests, so that they run at the same time.
+#[test]
+fn a_crash_while_redacting_never_keeps_the_original_silently() {
+    crash_while_redacting(true);
+}
+
+#[test]
+fn a_crash_while_redacting_an_interrupted_recording_does_not_either() {
+    crash_while_redacting(false);
+}
+
+#[test]
+fn an_original_that_cannot_be_removed_yet_is_reported_until_it_is() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_private_image(&store, true);
+    let mut session = store.open(id).unwrap();
+    let (_, removal) = session.redact_image(AssetId(1), private_area()).unwrap();
+    // Far enough for the change to count, but not for the original to be removed.
+    let removed = (0..).find(|changes| {
+        let removal = removal.clone();
+        let removed =
+            files::crash::after(*changes, || store.remove(id, &session.workflow, removal));
+        assert!(removed.is_err());
+        !document::read_workflow(&store.dir(id))
+            .unwrap()
+            .removal
+            .is_empty()
+    });
+    assert!(removed.is_some());
+    assert_eq!(private_images(&store, id), 2);
+    let assets = store.dir(id).join(ASSETS_DIR);
+    let set_mode = |mode| fs::set_permissions(&assets, fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o500);
+    let mut session = store.open(id).unwrap();
+    assert_eq!(images(&session)[1], [3, 3]);
+    assert!(session.unfinished_removal.is_some());
+
+    // Redacting something else meanwhile neither loses it nor uses an ID twice.
+    set_mode(0o700);
+    let (new, removal) = session.redact_image(AssetId(2), private_area()).unwrap();
+    assert_eq!(new, AssetId(4));
+    store.remove(id, &session.workflow, removal).unwrap();
+    assert_eq!(private_images(&store, id), 0);
+    let session = store.open(id).unwrap();
+    assert!(session.unfinished_removal.is_none());
+    assert_eq!(images(&session), [[3, 3], [3, 3], [4, 4]]);
+}
+
+#[test]
+fn a_record_that_was_cut_short_does_not_swallow_a_redacted_image() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_private_image(&store, false);
+    let path = store.dir(id).join(JOURNAL_FILE);
+    let mut journal = OpenOptions::new().append(true).open(path).unwrap();
+    journal.write_all(br#"{"record":"event","id"#).unwrap();
+    drop(journal);
+    let mut session = store.open(id).unwrap();
+    let (new, removal) = session.redact_image(AssetId(1), private_area()).unwrap();
+    store.remove(id, &session.workflow, removal).unwrap();
+    let session = store.open(id).unwrap();
+    assert!(session.journal.ignored_last_record);
+    assert_eq!(session.journal.assets.last().unwrap().id, new);
+}
+
+#[test]
+fn an_image_that_cannot_be_read_is_not_redacted() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_private_image(&store, true);
+    let mut session = store.open(id).unwrap();
+    assert!(session.redact_image(AssetId(7), private_area()).is_none());
+    assert!(session.redact_image(AssetId(1), Vec::new()).is_none());
+    fs::write(store.dir(id).join("assets/asset-001.png"), "damaged").unwrap();
+    let before = snapshot(root.path());
+    let (_, removal) = session.redact_image(AssetId(1), private_area()).unwrap();
+    let removed = store.remove(id, &session.workflow, removal);
+    assert!(matches!(removed, Err(Error::Damaged(_))));
+    assert_eq!(snapshot(root.path()), before);
 }

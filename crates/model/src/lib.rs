@@ -67,6 +67,23 @@ impl Workflow {
             .map_or(Ok(false), |step| step.decide(decision))
     }
 
+    /// Follows a redaction: changes every text for which `rewrite` returns another. The steps
+    /// with a changed text or one of these changed events need review again, also excluded ones.
+    pub fn redact(&mut self, events: &[EventId], rewrite: impl Fn(&str) -> Option<String>) {
+        if let Some(goal) = self.goal.as_deref().and_then(&rewrite) {
+            self.set_goal(&goal);
+        }
+        for step in &mut self.steps {
+            let has_event = step
+                .source_events
+                .iter()
+                .any(|event| events.contains(event));
+            if step.rewrite(&rewrite) || has_event {
+                step.reopen();
+            }
+        }
+    }
+
     fn step_mut(&mut self, id: StepId) -> Option<&mut Step> {
         self.steps.iter_mut().find(|step| step.id == id)
     }

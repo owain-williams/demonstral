@@ -1,10 +1,10 @@
-//! Saves the authored workflow and deletes steps, one write at a time and always the latest
+//! Saves the authored workflow and removes what was deleted or redacted, one write at a time and always the latest
 //! version.
 
 use std::sync::{Mutex, MutexGuard};
 
-use demonstral_model::{EventId, Workflow};
-use demonstral_storage::{Result, SessionId, SessionStore};
+use demonstral_model::Workflow;
+use demonstral_storage::{Removal, Result, SessionId, SessionStore};
 
 pub struct Saver {
     store: SessionStore,
@@ -17,8 +17,8 @@ pub struct Saver {
 
 struct Unsaved {
     workflow: Workflow,
-    /// The recorded events of steps that were deleted from it.
-    deleted_events: Vec<EventId>,
+    /// What was deleted or redacted since the last save.
+    removal: Removal,
 }
 
 impl Saver {
@@ -33,18 +33,20 @@ impl Saver {
 
     /// Replaces what waits to be saved. Does not write anything.
     pub fn put(&self, workflow: Workflow) {
-        self.put_deletion(workflow, Vec::new());
+        self.put_removal(workflow, Removal::default());
     }
 
-    /// Does the same after a step was deleted, whose recorded events have to go as well.
-    pub fn put_deletion(&self, workflow: Workflow, mut events: Vec<EventId>) {
+    /// Does the same after something was deleted or redacted, which has to go from storage too.
+    pub fn put_removal(&self, workflow: Workflow, removal: Removal) {
         let mut waiting = self.waiting();
-        if let Some(earlier) = waiting.take() {
-            events.extend(earlier.deleted_events);
-        }
+        let mut all = waiting
+            .take()
+            .map(|earlier| earlier.removal)
+            .unwrap_or_default();
+        all.then(removal);
         *waiting = Some(Unsaved {
             workflow,
-            deleted_events: events,
+            removal: all,
         });
     }
 
@@ -52,12 +54,12 @@ impl Saver {
         self.waiting().is_some()
     }
 
-    /// Whether recorded events of a deleted step wait to be removed.
-    pub fn is_deletion_waiting(&self) -> bool {
+    /// Whether something that was deleted or redacted waits to be removed.
+    pub fn is_removal_waiting(&self) -> bool {
         let waiting = self.waiting();
         waiting
             .as_ref()
-            .is_some_and(|unsaved| !unsaved.deleted_events.is_empty())
+            .is_some_and(|unsaved| !unsaved.removal.is_empty())
     }
 
     /// Writes what is waiting, after any write under way. If that fails, it keeps waiting.
@@ -69,12 +71,16 @@ impl Saver {
         };
         let saved = self
             .store
-            .delete_events(self.id, &unsaved.workflow, &unsaved.deleted_events);
+            .remove(self.id, &unsaved.workflow, unsaved.removal.clone());
         if saved.is_err() {
             let mut waiting = self.waiting();
             match &mut *waiting {
-                // There is a later version by now, but the same events still have to go.
-                Some(later) => later.deleted_events.extend(unsaved.deleted_events),
+                // There is a later version by now, but the same still has to go first.
+                Some(later) => {
+                    let mut removal = unsaved.removal;
+                    removal.then(std::mem::take(&mut later.removal));
+                    later.removal = removal;
+                }
                 None => *waiting = Some(unsaved),
             }
         }

@@ -125,6 +125,34 @@ impl SessionView {
             return;
         }
         let review = review.clone();
+        if review.read(cx).has_marked_areas() {
+            // macOS presses the first button for Return, so that is the harmless one.
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                "Leave without applying the redaction?",
+                Some(
+                    "The areas you marked are not saved, and the stored image still shows what \
+                     is in them.",
+                ),
+                &[
+                    PromptButton::cancel("Stay"),
+                    PromptButton::new("Leave without applying"),
+                ],
+                cx,
+            );
+            self.leaving = Some(cx.spawn_in(window, async move |this, cx| {
+                let can_leave = answer.await == Ok(LEAVE);
+                this.update_in(cx, |this, window, cx| {
+                    this.leaving = None;
+                    if can_leave {
+                        review.update(cx, |review, cx| review.cancel_redaction(cx));
+                        this.close(next, window, cx);
+                    }
+                })
+                .ok();
+            }));
+            return;
+        }
         if *review.read(cx).saving() == Saving::Saved {
             cx.emit(SessionViewEvent::Closed(next));
             return;
@@ -138,11 +166,10 @@ impl SessionView {
                 let has_failed =
                     review.read_with(cx, |review, _| matches!(review.saving(), Saving::Failed(_)));
                 if has_failed {
-                    let is_deleting =
-                        review.read_with(cx, |review, _| review.is_deletion_waiting());
-                    let consequence = if is_deleting {
-                        "Your latest changes could not be saved, and would be lost. A step you \
-                         deleted may still be in Demonstral's storage."
+                    let is_removing = review.read_with(cx, |review, _| review.is_removal_waiting());
+                    let consequence = if is_removing {
+                        "Your latest changes could not be saved, and would be lost. What you \
+                         deleted or redacted may still be in Demonstral's storage."
                     } else {
                         "Your latest changes could not be saved, and would be lost."
                     };
@@ -428,6 +455,16 @@ fn problems(session: &Session) -> Vec<(&'static str, String)> {
             message.push_str(" The last entry was only partly written and has been left out.");
         }
         problems.push(("Recording interrupted", message));
+    }
+    if let Some(error) = &session.unfinished_removal {
+        problems.push((
+            "Private content not removed yet",
+            format!(
+                "Something you deleted or redacted is no longer shown, but the original may \
+                 still be in Demonstral's storage. {error} Demonstral tries again whenever the \
+                 library or this demonstration is opened."
+            ),
+        ));
     }
     if !session.journal.incomplete.is_empty() {
         let parts = session.journal.incomplete.iter();

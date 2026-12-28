@@ -2,6 +2,7 @@
 //! writes and decides about them on the right.
 
 mod evidence;
+mod redaction;
 mod saver;
 
 use std::{collections::HashMap, ops::Range, sync::Arc, thread, time::Duration};
@@ -24,6 +25,7 @@ use crate::{
     ui, workspace,
 };
 use evidence::Mark;
+use redaction::{Draft, TextEdit};
 use saver::Saver;
 
 /// How long to wait for more typing before saving.
@@ -65,6 +67,8 @@ pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
         KeyBinding::new("pageup", PageUp, evidence),
         KeyBinding::new("pagedown", PageDown, evidence),
     ]
+    .into_iter()
+    .chain(redaction::key_bindings())
 }
 
 /// A text the user can write about a step.
@@ -226,10 +230,15 @@ pub struct Review {
     /// Replacing this puts off saving.
     _autosave: Task<()>,
     goal: Entity<TextInput>,
+    _goal_edits: Subscription,
     editor: Option<Editor>,
     /// Those of the selected step only, because each can take up many megabytes.
     pictures: HashMap<AssetId, Picture>,
     shows_large_images: bool,
+    /// Present while an image is being redacted.
+    draft: Option<Draft>,
+    /// Present while a captured text is being replaced or removed.
+    text_edit: Option<TextEdit>,
     list_focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
     evidence_focus: FocusHandle,
@@ -246,14 +255,8 @@ pub struct Review {
 
 impl Review {
     pub fn new(store: SessionStore, session: Session, cx: &mut Context<Self>) -> Self {
-        let goal = session.workflow.goal.clone().unwrap_or_default();
-        let goal = cx.new(|cx| TextInput::wrapped("Goal", &goal, cx));
+        let (goal, goal_edits) = Self::goal_input(&session, cx);
         let subscriptions = vec![
-            cx.subscribe(&goal, |this, goal, _: &Edited, cx| {
-                if this.session.workflow.set_goal(goal.read(cx).text()) {
-                    this.changed(cx);
-                }
-            }),
             cx.on_app_quit(|this, _| {
                 this.save_before_exit();
                 async {}
@@ -272,9 +275,12 @@ impl Review {
             saving: Saving::Saved,
             _autosave: Task::ready(()),
             goal,
+            _goal_edits: goal_edits,
             editor: None,
             pictures: HashMap::new(),
             shows_large_images: false,
+            draft: None,
+            text_edit: None,
             list_focus: tab_stop(),
             list_scroll: UniformListScrollHandle::new(),
             evidence_focus: tab_stop(),
@@ -300,6 +306,25 @@ impl Review {
         review
     }
 
+    fn goal_input(session: &Session, cx: &mut Context<Self>) -> (Entity<TextInput>, Subscription) {
+        let goal = session.workflow.goal.as_deref().unwrap_or_default();
+        let input = cx.new(|cx| TextInput::wrapped("Goal", goal, cx));
+        let edits = cx.subscribe(&input, |this, goal, _: &Edited, cx| {
+            if this.session.workflow.set_goal(goal.read(cx).text()) {
+                this.changed(cx);
+            }
+        });
+        (input, edits)
+    }
+
+    /// Fills every text field again after a redaction changed what the user wrote.
+    fn show_written_again(&mut self, cx: &mut Context<Self>) {
+        (self.goal, self._goal_edits) = Self::goal_input(&self.session, cx);
+        if let Some(editor) = &self.editor {
+            self.edit_fields_of(editor.step, cx);
+        }
+    }
+
     pub fn session(&self) -> &Session {
         &self.session
     }
@@ -323,6 +348,7 @@ impl Review {
         if !self.saver.is_waiting() && self.saving == Saving::Saved {
             return Task::ready(true);
         }
+        let is_removing = self.saver.is_removal_waiting();
         let saver = self.saver.clone();
         let (store, id) = (self.store.clone(), self.session.id);
         let save = cx.background_spawn(async move {
@@ -342,6 +368,12 @@ impl Review {
                             this.session.summary.state = SessionState::Review;
                         }
                         this.session.modified = std::time::SystemTime::now();
+                        if is_removing {
+                            // A redacted image can have been looked for before it was there.
+                            this.pictures
+                                .retain(|_, picture| !matches!(picture, Picture::Problem(_)));
+                            this.load_pictures(cx);
+                        }
                         // Otherwise there were more edits meanwhile, and another save follows.
                         if !this.saver.is_waiting() {
                             this.saving = Saving::Saved;
@@ -390,11 +422,31 @@ impl Review {
         if self.editor.as_ref().is_some_and(|editor| editor.step == id) {
             return;
         }
+        // Going on would lose the marked areas, and could look as if they had been applied.
+        if self.has_marked_areas() {
+            return;
+        }
         let steps = self.session.workflow.steps();
         let Some(index) = steps.iter().position(|step| step.id == id) else {
             return;
         };
-        let authored = steps[index].authored();
+        self.draft = None;
+        self.text_edit = None;
+        self.edit_fields_of(id, cx);
+        self.list_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
+        for scroll in [&self.evidence_scroll, &self.details_scroll] {
+            scroll.set_offset(point(px(0.), px(0.)));
+        }
+        self.load_pictures(cx);
+        cx.notify();
+    }
+
+    fn edit_fields_of(&mut self, id: StepId, cx: &mut Context<Self>) {
+        let Some(step) = self.session.workflow.step(id) else {
+            return;
+        };
+        let authored = step.authored();
         let inputs: Vec<_> = Field::ALL
             .into_iter()
             .map(|field| cx.new(|cx| TextInput::wrapped(field.label(), field.read(authored), cx)))
@@ -414,13 +466,6 @@ impl Review {
             inputs,
             _edits: edits,
         });
-        self.list_scroll
-            .scroll_to_item(index, ScrollStrategy::Nearest);
-        for scroll in [&self.evidence_scroll, &self.details_scroll] {
-            scroll.set_offset(point(px(0.), px(0.)));
-        }
-        self.load_pictures(cx);
-        cx.notify();
     }
 
     fn edit(&mut self, id: StepId, edit: impl FnOnce(&mut Authored), cx: &mut Context<Self>) {
@@ -500,15 +545,12 @@ impl Review {
         let Some(index) = steps.iter().position(|step| step.id == id) else {
             return;
         };
-        let events = self.session.delete_step(id);
-        let workflow = self.session.workflow.clone();
-        let last = workflow.steps().len().checked_sub(1);
-        self.saver.put_deletion(workflow, events);
-        // A failure stays on screen until a save works.
-        if self.saving == Saving::Saved {
-            self.saving = Saving::Waiting;
-        }
-        self.save(cx).detach();
+        let removal = self.session.delete_step(id);
+        let last = self.session.workflow.steps().len().checked_sub(1);
+        self.save_removal(removal, cx);
+        // What was marked on its images goes with it.
+        self.draft = None;
+        self.text_edit = None;
 
         // The control that had the focus is about the deleted step.
         self.editor = None;
@@ -525,9 +567,9 @@ impl Review {
         cx.notify();
     }
 
-    /// Whether a step was deleted here, but perhaps not from storage.
-    pub fn is_deletion_waiting(&self) -> bool {
-        self.saver.is_deletion_waiting()
+    /// Whether something was deleted or redacted here, but perhaps not in storage.
+    pub fn is_removal_waiting(&self) -> bool {
+        self.saver.is_removal_waiting()
     }
 
     /// The next undecided step after the selected one, starting again from the top.
@@ -551,6 +593,9 @@ impl Review {
         let is_loading = |picture: &Picture| matches!(picture, Picture::Loading(_));
         if self.pictures.values().any(is_loading) {
             obstacles.push("Wait until the images are loaded.".into());
+        }
+        if self.has_marked_areas() {
+            obstacles.push("Apply or cancel the redaction.".into());
         }
         obstacles
     }
@@ -603,19 +648,39 @@ impl Review {
                     let load = cx.background_spawn(async move {
                         evidence::decode(store.read_image(session, &asset), &screenshot)
                     });
-                    Picture::Loading(cx.spawn(async move |this, cx| {
-                        let loaded = load.await;
-                        this.update(cx, |this, cx| {
-                            let picture = loaded.map_or_else(Picture::Problem, Picture::Shown);
-                            this.pictures.insert(id, picture);
-                            cx.notify();
-                        })
-                        .ok();
-                    }))
+                    self.loading(id, load, cx)
                 }
             };
             self.pictures.insert(id, picture);
         }
+    }
+
+    /// Shows an image as soon as it is there.
+    fn loading(
+        &self,
+        id: AssetId,
+        load: Task<Result<Arc<RenderImage>, &'static str>>,
+        cx: &Context<Self>,
+    ) -> Picture {
+        Picture::Loading(cx.spawn(async move |this, cx| {
+            let loaded = load.await;
+            this.update(cx, |this, cx| {
+                let picture = loaded.map_or_else(Picture::Problem, Picture::Shown);
+                this.pictures.insert(id, picture);
+                cx.notify();
+            })
+            .ok();
+        }))
+    }
+
+    /// Where the keyboard goes on after a control in the evidence is gone.
+    fn focus_evidence(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = if is_wide(window) {
+            &self.evidence_focus
+        } else {
+            &self.list_focus
+        };
+        window.focus(focus, cx);
     }
 
     fn scroll_evidence(&self, by: Pixels, cx: &mut Context<Self>) {
@@ -630,6 +695,12 @@ impl Review {
     fn page(&self) -> Pixels {
         self.evidence_scroll.bounds().size.height * 0.8
     }
+}
+
+/// Whether the three panes fit side by side.
+fn is_wide(window: &Window) -> bool {
+    let viewport = window.viewport_size();
+    viewport.width >= WIDE.0 && viewport.height >= WIDE.1
 }
 
 fn drop_picture(picture: Picture, cx: &mut App) {
@@ -838,7 +909,7 @@ impl Review {
 
         let is_side_by_side = !self.shows_large_images && width >= SIDE_BY_SIDE;
         let title = title.child(
-            ui::secondary_button(
+            redaction::small(ui::secondary_button(
                 "image-size",
                 if self.shows_large_images {
                     "Smaller images"
@@ -850,22 +921,29 @@ impl Review {
                     this.shows_large_images = !this.shows_large_images;
                     cx.notify();
                 }),
-            )
+            ))
             .debug_selector(|| "image-size".into()),
         );
         let images = div()
             .flex()
             .when(!is_side_by_side, |images| images.flex_col())
             .gap(px(16.))
-            .children([Side::Before, Side::After].map(|side| {
+            .children([Side::Before, Side::After].into_iter().filter_map(|side| {
+                // An image that is being redacted gets all the room.
+                if self.draft.as_ref().is_some_and(|draft| draft.side != side) {
+                    return None;
+                }
                 let frame = self.frame(step, side, cx);
-                if is_side_by_side {
+                Some(if is_side_by_side {
                     frame.flex_1().min_w_0()
                 } else {
                     frame.w_full()
-                }
+                })
             }));
-        let facts = events.into_iter().flat_map(evidence::facts);
+        let facts = events.into_iter().flat_map(|event| {
+            let facts = evidence::facts(event).into_iter();
+            facts.map(|fact| (event.id, fact))
+        });
         let facts = div()
             .id("facts")
             .role(Role::List)
@@ -874,16 +952,24 @@ impl Review {
             .flex()
             .flex_wrap()
             .gap_x(px(16.))
-            .children(facts.enumerate().map(|(index, fact)| {
+            .children(facts.enumerate().map(|(index, (event, fact))| {
+                let redact = self.redact_text_button(event, &fact, cx);
+                let form = self.text_form(event, &fact, cx);
                 div()
                     .id(("fact", index))
                     .role(Role::ListItem)
                     // Two columns where they fit, to keep all of it in view with the images.
-                    .flex_basis(px(if is_side_by_side { 200. } else { 400. }))
+                    .flex_basis(px(if is_side_by_side && form.is_none() {
+                        200.
+                    } else {
+                        400.
+                    }))
                     .flex_grow(1.)
                     .min_w_0()
                     .flex()
-                    .gap(px(12.))
+                    .flex_wrap()
+                    .gap_x(px(12.))
+                    .gap_y(px(8.))
                     .py(px(4.))
                     .border_t_1()
                     .border_color(colors.border)
@@ -903,11 +989,13 @@ impl Review {
                             })
                             .child(text!(id = "value", fact.value)),
                     )
+                    .children(redact)
+                    .children(form)
             }));
         vec![
             (None, title.into_any_element()),
             (None, images.into_any_element()),
-            (None, facts.into_any_element()),
+            (self.text_focus(cx), facts.into_any_element()),
         ]
     }
 
@@ -916,11 +1004,36 @@ impl Review {
         let colors = theme::colors(cx);
         let name = side.name();
         let image = self.image(step, side);
-        let frame = div().flex().flex_col().gap(px(8.)).child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .child(text!(id = name, name)),
-        );
+        let draft = self.draft.as_ref();
+        let can_redact = image.and_then(Image::screenshot).filter(|screenshot| {
+            let picture = self.pictures.get(&screenshot.asset);
+            draft.is_none() && matches!(picture, Some(Picture::Shown(_)))
+        });
+        let frame = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .child(text!(id = name, name)),
+                    )
+                    .children(can_redact.map(|image| self.redact_button(side, *image, cx))),
+            )
+            .children(draft.map(|draft| self.redaction_controls(draft, cx)))
+            .when(draft.is_some(), |frame| {
+                // Escape cancels this first, and only then leaves the screen.
+                frame.on_action(cx.listener(|this, _: &workspace::Back, window, cx| {
+                    this.cancel_redaction(cx);
+                    this.focus_evidence(window, cx);
+                }))
+            });
         let placeholder = |message: String| {
             div()
                 .p(px(16.))
@@ -957,7 +1070,8 @@ impl Review {
         // the only image there is.
         let has_before =
             matches!(self.image(step, Side::Before), Some(before) if before.screenshot().is_some());
-        let mark = (side == Side::Before || !has_before)
+        // It would cover what the user is looking at while redacting.
+        let mark = (draft.is_none() && (side == Side::Before || !has_before))
             .then(|| {
                 let events = self.events(step);
                 let target = evidence::target(events.first()?)?;
@@ -970,7 +1084,16 @@ impl Review {
             None => "",
         };
         let (caption, time) = evidence::caption(image).unwrap_or_default();
-        let caption = SharedString::from(caption + marked);
+        let assets = &self.session.journal.assets;
+        let is_redacted = assets
+            .binary_search_by_key(&screenshot.asset, |asset| asset.id)
+            .is_ok_and(|index| assets[index].redacted);
+        let redacted = if is_redacted {
+            " Redacted: the solid black areas were covered by you."
+        } else {
+            ""
+        };
+        let caption = SharedString::from(caption + marked + redacted);
         let (width, height) = (screenshot.width as f32, screenshot.height as f32);
         // Never larger than it was on screen.
         let natural = px(width / screenshot.mapping.scale as f32);
@@ -993,9 +1116,11 @@ impl Review {
                             .children(picture.map(|picture| {
                                 img(picture).size_full().object_fit(ObjectFit::Fill)
                             }))
-                            .children(mark.map(|mark| highlight(mark, cx))),
+                            .children(mark.map(|mark| highlight(mark, cx)))
+                            .children(draft.map(|draft| self.marked_areas(draft, cx))),
                     ),
             )
+            .children(draft.map(|draft| self.redaction_status(draft)))
             .child(
                 div()
                     .id((name, 2_usize))
@@ -1459,7 +1584,20 @@ impl Render for Review {
         };
         let colors = theme::colors(cx);
         let viewport = window.viewport_size();
-        let is_wide = viewport.width >= WIDE.0 && viewport.height >= WIDE.1;
+        let is_wide = is_wide(window);
+        let (lead, message) = if self.draft.is_some() {
+            (
+                "! Redaction not applied.",
+                "The stored image is unchanged. Apply or cancel the redaction before going to \
+                 another step.",
+            )
+        } else {
+            (
+                "! Check for confidential information.",
+                "Screenshots and labels can contain private details, including text you typed. \
+                 Demonstral cannot find all sensitive information automatically.",
+            )
+        };
         let warning = div()
             .id("warning")
             .flex_none()
@@ -1476,12 +1614,10 @@ impl Render for Review {
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
-                    .child(text!("! Check for confidential information.")),
+                    .child(text!(id = "lead", lead)),
             )
-            .child(text!(
-                "Screenshots and labels can contain private details, including text you typed. \
-                 Demonstral cannot find them for you."
-            ));
+            // Wraps where it does not fit.
+            .child(div().max_w_full().child(text!(id = "message", message)));
         let undecided = self.undecided(cx);
 
         if !is_wide {

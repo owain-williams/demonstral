@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::{Error, Result, While},
     files,
+    removal::Removal,
 };
 
 pub const JOURNAL_FILE: &str = "journal.jsonl";
@@ -36,6 +37,13 @@ pub struct Asset {
     pub id: AssetId,
     /// Relative to the session folder.
     pub path: String,
+    /// Parts of it were permanently covered.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redacted: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// Everything read back from a journal.
@@ -122,25 +130,33 @@ impl Journal {
         gaps(&self.lifecycle)
     }
 
-    /// The assets that would no longer be used without these events.
-    pub(crate) fn assets_only_in(&self, events: &[EventId]) -> Vec<Asset> {
-        let (deleted, kept): (Vec<_>, Vec<_>) = self
-            .events
-            .iter()
-            .partition(|event| events.contains(&event.id));
-        let ids = |events: Vec<&Event>| -> HashSet<_> {
-            events.into_iter().flat_map(Event::assets).collect()
-        };
-        let (deleted, kept) = (ids(deleted), ids(kept));
-        let is_unused = |asset: &&Asset| deleted.contains(&asset.id) && !kept.contains(&asset.id);
-        self.assets.iter().filter(is_unused).cloned().collect()
+    /// Carries out a removal here, without changing any file. Images that no event uses any more
+    /// are dropped. So are those that none ever used, because the user cannot see or redact
+    /// them.
+    pub(crate) fn remove(&mut self, removal: &Removal) {
+        if removal.is_empty() {
+            return;
+        }
+        for image in &removal.redacted_images {
+            if self.assets.iter().any(|asset| asset.id == image.old) {
+                self.assets.push(image.asset());
+            }
+        }
+        for event in &mut self.events {
+            removal.redact(event);
+        }
+        self.events
+            .retain(|event| !removal.deleted_events.contains(&event.id));
+        let used: HashSet<_> = self.events.iter().flat_map(Event::assets).collect();
+        self.assets.retain(|asset| used.contains(&asset.id));
+        self.assets.sort_by_key(|asset| asset.id);
     }
 
-    /// Forgets these events and the assets that only they use. Changes no file.
-    pub(crate) fn forget(&mut self, events: &[EventId]) {
-        let unused = self.assets_only_in(events);
-        self.assets.retain(|asset| !unused.contains(asset));
-        self.events.retain(|event| !events.contains(&event.id));
+    /// The highest asset ID that occurs anywhere.
+    pub(crate) fn last_asset(&self) -> AssetId {
+        let listed = self.assets.iter().map(|asset| asset.id);
+        let used = self.events.iter().flat_map(Event::assets);
+        listed.chain(used).max().unwrap_or(AssetId(0))
     }
 
     /// Every asset that is referred to but not on disk.
@@ -264,19 +280,57 @@ impl Sink for NoSink {
     }
 }
 
-/// Rewrites the journal in one step without these events and assets. Every other record keeps
-/// its exact bytes, including one that was cut short. The caller holds the lock of the old
-/// journal, and must also hold the returned file for as long as it needs the lock.
-pub fn remove_records(dir: &Path, events: &[EventId], assets: &[Asset]) -> io::Result<File> {
+/// Carries out a removal in the journal file, in one step. `assets` are the ones that remain,
+/// new ones included. Every record that is not affected keeps its exact bytes, including one that
+/// was cut short. The caller holds the lock of the old journal, and must also hold the returned
+/// file for as long as it needs the lock.
+pub fn rewrite(dir: &Path, removal: &Removal, assets: &[Asset]) -> io::Result<File> {
     let old = fs::read(dir.join(JOURNAL_FILE))?;
-    let is_kept = |line: &&[u8]| match serde_json::from_slice(line) {
-        Ok(Record::Event(event)) => !events.contains(&event.id),
-        Ok(Record::Asset(asset)) => !assets.contains(&asset),
-        _ => true,
-    };
-    let lines = old.split_inclusive(|byte| *byte == b'\n');
-    let new = lines.filter(is_kept).collect::<Vec<_>>().concat();
+    let mut new = Vec::new();
+    let mut listed = HashSet::new();
+    // Where the last whole record ends. New ones cannot follow one that was cut short.
+    let mut end = 0;
+    for line in old.split_inclusive(|byte| *byte == b'\n') {
+        let record = line
+            .strip_suffix(b"\n")
+            .and_then(|line| serde_json::from_slice(line).ok());
+        let is_whole = record.is_some();
+        match record {
+            Some(Record::Event(mut event)) => {
+                if removal.deleted_events.contains(&event.id) {
+                    continue;
+                }
+                if removal.redact(&mut event) {
+                    write_line(&mut new, &Record::Event(event))?;
+                } else {
+                    new.extend(line);
+                }
+            }
+            Some(Record::Asset(asset)) => {
+                if !assets.contains(&asset) {
+                    continue;
+                }
+                listed.insert(asset.id);
+                new.extend(line);
+            }
+            _ => new.extend(line),
+        }
+        if is_whole {
+            end = new.len();
+        }
+    }
+    let mut added = Vec::new();
+    for asset in assets.iter().filter(|asset| !listed.contains(&asset.id)) {
+        write_line(&mut added, &Record::Asset(asset.clone()))?;
+    }
+    new.splice(end..end, added);
     files::replace_locked(dir, JOURNAL_FILE, &new)
+}
+
+fn write_line(lines: &mut Vec<u8>, record: &Record) -> io::Result<()> {
+    serde_json::to_writer(&mut *lines, record)?;
+    lines.push(b'\n');
+    Ok(())
 }
 
 /// Opens and locks a session's journal.
@@ -286,7 +340,7 @@ pub fn open_locked(dir: &Path, options: &OpenOptions) -> Result<File> {
     loop {
         let file = options.open(&path).doing(DOING)?;
         lock(&file)?;
-        // Deleting a step may have replaced the file in between. The lock of the old one is
+        // Deleting or redacting may have replaced the file in between. The lock of the old one is
         // worth nothing.
         let held = file.metadata().doing(DOING)?;
         let current = fs::metadata(&path).doing(DOING)?;

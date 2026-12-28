@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Image;
 
-/// One observed interaction. Never edited; authored steps refer to it by ID.
+/// One observed interaction. Authored steps refer to it by ID. Changed only to redact it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
@@ -14,9 +14,87 @@ pub struct Event {
     pub at_ms: u64,
     pub action: Action,
     pub evidence: Vec<AssetId>,
+    /// Captured texts that the user replaced or removed. What is there now, if anything, comes
+    /// from a person, and the original is gone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redacted: Vec<CapturedText>,
+}
+
+/// A text that was captured with an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CapturedText {
+    App,
+    WindowTitle,
+    /// Of the target, or of a checkpoint.
+    Label,
+}
+
+impl CapturedText {
+    pub const ALL: [Self; 3] = [Self::App, Self::WindowTitle, Self::Label];
 }
 
 impl Event {
+    /// `None` if it was not captured, or was removed.
+    pub fn text(&self, which: CapturedText) -> Option<&str> {
+        let click = match &self.action {
+            Action::Checkpoint { label } => {
+                return label.as_deref().filter(|_| which == CapturedText::Label);
+            }
+            Action::Click(click) => click,
+        };
+        match (which, &click.target) {
+            (CapturedText::App, _) => click.window.app.as_deref(),
+            (CapturedText::WindowTitle, _) => click.window.title.as_deref(),
+            (CapturedText::Label, Target::Accessibility { label, .. }) => {
+                label.as_ref().map(|label| &*label.text)
+            }
+            (CapturedText::Label, Target::Fallback { .. }) => None,
+        }
+    }
+
+    /// Replaces a captured text by one from the user, or removes it. Does nothing if the event
+    /// has no such text.
+    pub fn redact_text(&mut self, which: CapturedText, replacement: Option<String>) {
+        if self.text(which).is_none() {
+            return;
+        }
+        match &mut self.action {
+            Action::Checkpoint { label } => *label = replacement,
+            Action::Click(click) => match (which, &mut click.target) {
+                (CapturedText::App, _) => click.window.app = replacement,
+                (CapturedText::WindowTitle, _) => click.window.title = replacement,
+                (CapturedText::Label, Target::Accessibility { label, .. }) => {
+                    *label = replacement.map(|text| Label { text, source: None });
+                }
+                (CapturedText::Label, Target::Fallback { .. }) => {}
+            },
+        }
+        if !self.redacted.contains(&which) {
+            self.redacted.push(which);
+        }
+    }
+
+    /// Refers to another image wherever it refers to `old`. Returns whether it did.
+    pub fn replace_asset(&mut self, old: AssetId, new: AssetId) -> bool {
+        let mut has_changed = false;
+        let mut replace = |asset: &mut AssetId| {
+            if *asset == old {
+                *asset = new;
+                has_changed = true;
+            }
+        };
+        self.evidence.iter_mut().for_each(&mut replace);
+        if let Action::Click(click) = &mut self.action {
+            for image in [&mut click.before, &mut click.after] {
+                if let Some(screenshot) = image.screenshot_mut() {
+                    replace(&mut screenshot.asset);
+                }
+            }
+        }
+        has_changed
+    }
+
     /// Every asset it refers to. One can occur more than once.
     pub fn assets(&self) -> impl Iterator<Item = AssetId> {
         let images = match &self.action {
@@ -54,7 +132,8 @@ pub struct Click {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowContext {
-    pub app: String,
+    /// `None` only if the user removed it.
+    pub app: Option<String>,
     /// The title at that moment, if there was one.
     pub title: Option<String>,
 }
@@ -88,7 +167,8 @@ pub enum Target {
 #[serde(rename_all = "camelCase")]
 pub struct Label {
     pub text: String,
-    pub source: LabelSource,
+    /// `None` if the user replaced the captured label by this one.
+    pub source: Option<LabelSource>,
 }
 
 /// The accessibility attribute that a label was read from.
@@ -204,7 +284,7 @@ mod tests {
         let none = Image::Unavailable(NoImage::NotSupported);
         Action::Click(Box::new(Click {
             window: WindowContext {
-                app: "Fixture".into(),
+                app: Some("Fixture".into()),
                 title: None,
             },
             target,
@@ -242,7 +322,7 @@ mod tests {
                 role: "AXPopUpButton".into(),
                 label: label.map(|text| Label {
                     text: text.into(),
-                    source: LabelSource::Title,
+                    source: Some(LabelSource::Title),
                 }),
                 bounds: None,
             })
@@ -255,6 +335,41 @@ mod tests {
             control(None).instruction(),
             "Click an unlabelled control (pop up button)"
         );
+    }
+
+    #[test]
+    fn a_redacted_text_is_marked_and_its_original_is_gone() {
+        let target = Target::Accessibility {
+            role: "AXButton".into(),
+            label: Some(Label {
+                text: "Secret".into(),
+                source: Some(LabelSource::Title),
+            }),
+            bounds: None,
+        };
+        let mut event = Event {
+            id: EventId(1),
+            at_ms: 5,
+            action: click(target),
+            evidence: Vec::new(),
+            redacted: Vec::new(),
+        };
+        assert!(!serde_json::to_string(&event).unwrap().contains("redacted"));
+        // It has no title, so there is nothing to mark.
+        event.redact_text(CapturedText::WindowTitle, Some("Title".into()));
+        event.redact_text(CapturedText::Label, Some("Submit".into()));
+        event.redact_text(CapturedText::App, None);
+        assert_eq!(event.redacted, [CapturedText::Label, CapturedText::App]);
+        assert_eq!(event.text(CapturedText::App), None);
+        let json = serde_json::to_value(&event).unwrap();
+        let label = serde_json::json!({"text": "Submit", "source": null});
+        assert_eq!(json["action"]["target"]["label"], label);
+        assert_eq!(json["redacted"], serde_json::json!(["label", "app"]));
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), event);
+
+        event.redact_text(CapturedText::Label, None);
+        assert_eq!(event.text(CapturedText::Label), None);
+        assert_eq!(event.redacted.len(), 2);
     }
 
     #[test]

@@ -180,6 +180,10 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and rev
 | RV-13 | "Delete step…" asks first and says that it cannot be undone and which copies it does not remove. Return and Escape do not delete | not yet verified | | | | |
 | RV-14 | After deleting a step, its events are gone from `journal.jsonl` and its images from `assets`, unless another step uses them, and that step still shows them. The same holds after reopening the app | not yet verified | | | | |
 | RV-15 | Force-quitting straight after confirming a deletion leaves a recording that opens with the step either whole or gone. If it is gone, so are its images once the library has opened | not yet verified | | | | |
+| RV-16 | Redacting an image: areas can be drawn, moved and resized with a mouse, a trackpad and the keyboard, and follow the pointer exactly, also with "Larger images", after scrolling and on a Retina display. Cancel and Escape leave `assets` unchanged | not yet verified | | | | |
+| RV-17 | "Apply redaction…" says that it is permanent. Return and Escape do not apply it. Afterwards the areas are solid black in the app and in the file in `assets`, in every step that used the image, and the old file is gone | not yet verified | | | | |
+| RV-18 | After redacting the label Approve, in turn with and without a replacement, searching the session's folder for "Approve" finds nothing, the step shows "human-provided" or "Removed by you", and every step that had it needs review | not yet verified | | | | |
+| RV-19 | Force-quitting straight after confirming a redaction leaves a recording that opens with either the original image and text, or the redacted ones and no original in the folder | not yet verified | | | | |
 
 ## Fixture app
 

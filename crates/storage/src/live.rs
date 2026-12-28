@@ -1063,7 +1063,7 @@ mod tests {
 
         fn release(&self, press: Press, at: u64) -> Result<(), Refused> {
             let window = WindowContext {
-                app: "Fixture".into(),
+                app: Some("Fixture".into()),
                 title: None,
             };
             let target = Target::Fallback {

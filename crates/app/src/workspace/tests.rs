@@ -254,7 +254,7 @@ fn record_synthetic_steps(recording: &mut Recording) {
         }
     };
     let window = WindowContext {
-        app: "Fixture".into(),
+        app: Some("Fixture".into()),
         title: Some("Fixture Controls".into()),
     };
     for index in 0..12 {
@@ -270,7 +270,7 @@ fn record_synthetic_steps(recording: &mut Recording) {
                 role: "AXButton".into(),
                 label: Some(Label {
                     text: "Approve".into(),
-                    source: LabelSource::Title,
+                    source: Some(LabelSource::Title),
                 }),
                 bounds: Some(button),
             }
@@ -351,7 +351,7 @@ fn renders_in_light_and_dark() {
         text: "Approve **bold** <b>tag</b> with a label that is far too long to fit on one line \
                of the list of steps, whatever its size"
             .into(),
-        source: LabelSource::Title,
+        source: Some(LabelSource::Title),
     };
     for target in [
         Target::Accessibility {
@@ -371,7 +371,7 @@ fn renders_in_light_and_dark() {
     ] {
         let action = Action::Click(Box::new(Click {
             window: WindowContext {
-                app: "Fixture".into(),
+                app: Some("Fixture".into()),
                 title: Some("Fixture Controls".into()),
             },
             target,
@@ -434,7 +434,7 @@ fn renders_in_light_and_dark() {
 
     type Show = fn(&mut Workspace, SessionId, &mut Window, &mut Context<Workspace>);
     let session: Show = |workspace, id, window, cx| workspace.show_session(id, window, cx);
-    let screens: [(&str, &Path, SessionId, Show); 13] = [
+    let screens: [(&str, &Path, SessionId, Show); 15] = [
         ("empty", empty.path(), draft, |_, _, _, _| {}),
         ("library", root.path(), draft, |_, _, _, _| {}),
         ("new", root.path(), draft, |workspace, _, window, cx| {
@@ -448,6 +448,8 @@ fn renders_in_light_and_dark() {
         ("review", root.path(), review, session),
         ("review-fallback", root.path(), review, session),
         ("review-tall", root.path(), review, session),
+        ("redact-image", root.path(), review, session),
+        ("redact-text", root.path(), review, session),
         ("review-narrow", root.path(), review, session),
         ("review-empty", root.path(), nothing, session),
     ];
@@ -461,7 +463,9 @@ fn renders_in_light_and_dark() {
         };
         let (width, height) = match name {
             "draft" | "setup" => (960., 1700.),
-            "review" | "review-fallback" | "interrupted" => (1280., 800.),
+            "review" | "review-fallback" | "redact-image" | "redact-text" | "interrupted" => {
+                (1280., 800.)
+            }
             "review-tall" => (1600., 1500.),
             "review-narrow" => (600., 2600.),
             _ => (960., 640.),
@@ -489,6 +493,21 @@ fn renders_in_light_and_dark() {
                     };
                     let setup = view.read(cx).setup().unwrap().clone();
                     setup.update(cx, |setup, cx| setup.select(1, cx));
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+            if let Some(what) = name.strip_prefix("redact-") {
+                cx.update_window(window.into(), |workspace, window, cx| {
+                    let workspace = workspace.downcast::<Workspace>().unwrap();
+                    let Screen::Session(view) = &workspace.read(cx).screen else {
+                        panic!("not opened");
+                    };
+                    let review = view.read(cx).review().unwrap().clone();
+                    review.update(cx, |review, cx| match what {
+                        "image" => review.mark_two_areas(window, cx),
+                        _ => review.redact_first_label(window, cx),
+                    });
                 })
                 .unwrap();
                 cx.run_until_parked();

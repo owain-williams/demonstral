@@ -5,9 +5,11 @@
 #![forbid(unsafe_code)]
 
 mod exclusion;
+mod redaction;
 mod surroundings;
 
 pub use exclusion::{App, BUILT_IN, BlockedApp, BlockedApps, BuiltIn, Exclusion};
+pub use redaction::{MaskedArea, RedactionRefused, TextRedaction, mask};
 pub use surroundings::{Focus, Surroundings, SuspendReason};
 
 /// Who a window belongs to, relative to the source scope the user selected.

@@ -112,7 +112,7 @@ impl Capture {
                     at,
                     press,
                     window: WindowContext {
-                        app: self.app.clone(),
+                        app: Some(self.app.clone()),
                         title,
                     },
                     target,
