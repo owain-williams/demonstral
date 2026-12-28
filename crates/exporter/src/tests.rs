@@ -933,6 +933,11 @@ fn an_interrupted_recording_says_so() {
     let recording = &json(&bundle, "manifest.json")["recording"];
     assert_eq!(recording["endedUnexpectedly"], true);
     assert!(markdown(&bundle).contains("ended unexpectedly"));
+    let text = fixture.export_as("export.md", Format::Text).unwrap();
+    let text = fs::read_to_string(text).unwrap();
+    let (_, gaps) = text.split_once("\n## Gaps in the recording\n").unwrap();
+    assert!(gaps.contains("the last actions, because the recording ended unexpectedly.\n"));
+    assert!(!gaps.contains("None known"), "{gaps}");
     assert_eq!(fixture.state(), SessionState::Completed);
 }
 

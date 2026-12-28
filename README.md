@@ -261,7 +261,7 @@ The parts of a folder or ZIP export:
 | `manifest.json` | Counts, how it was recorded, pauses, and the size and SHA-256 of every other file |
 | `screenshots/` | Images named after the step, such as `step-001-before.png`. One that several steps share is there once, named after the first of them |
 
-**Text only.** The file has everything that `workflow.md` has except the images. Where one would be, it gives the name that the image has in a folder export, its size and when it was taken. What `workflow.md` leaves to the manifest is in the file itself: when recording was paused, suspended or incomplete, and what positions are measured from. The last line is a comment with the ID of the workflow and a hash of the rest, by which Demonstral recognises the file and notices whether it was edited.
+**Text only.** The file has everything that `workflow.md` has except the images. Where one would be, it gives the name that the image has in a folder export, its size and when it was taken. What `workflow.md` leaves to the manifest is in the file itself: when recording was paused, suspended or incomplete, whether it ended unexpectedly, and what positions are measured from. The last line is a comment with the ID of the workflow and a hash of the rest, by which Demonstral recognises the file and notices whether it was edited.
 
 The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 

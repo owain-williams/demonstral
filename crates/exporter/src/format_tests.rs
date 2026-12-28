@@ -91,6 +91,10 @@ fn a_zip_expands_to_the_folder() {
     let expanded = unzip(&fixture.export_as("export.zip", Format::Zip).unwrap());
     let folder = fixture.export("folder").unwrap();
     assert_eq!(names(expanded.path()), names(&folder));
+    // Nor is there any gap, and the text says so.
+    let text = fixture.export_as("export.md", Format::Text).unwrap();
+    let text = fs::read_to_string(text).unwrap();
+    assert!(text.contains("\n## Gaps in the recording\n\n- None known.\n"));
 }
 
 #[test]

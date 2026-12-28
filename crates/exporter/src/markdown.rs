@@ -380,7 +380,14 @@ impl Lines<'_> {
                 words(part.reason)
             ));
         }
-        if recording.pauses.is_empty() && recording.incomplete.is_empty() {
+        if recording.ended_unexpectedly {
+            self.add(
+                "- **Something can be missing:** the last actions, because the recording ended \
+                 unexpectedly.",
+            );
+        }
+        let is_whole = recording.pauses.is_empty() && recording.incomplete.is_empty();
+        if is_whole && !recording.ended_unexpectedly {
             self.add("- None known.");
         }
     }
