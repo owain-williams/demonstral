@@ -6,11 +6,15 @@
 //! suspends or resumes it. While the recording is paused, its results are only used to decide
 //! whether Resume is allowed. Screenshots are taken in the background too, see `sampling`.
 
-use std::{sync::Arc, thread, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
 
-use demonstral_engine::{InvalidTransition, PauseReason, Scope, SessionState, SuspendReason};
-use demonstral_platform::AppWindow;
-use demonstral_storage::{LiveRecording, ResumeRefused, SessionId, Status};
+use demonstral_engine::{InvalidTransition, PauseReason, SessionState, SuspendReason};
+use demonstral_platform::{AppWindow, Input};
+use demonstral_storage::{LiveRecording, NotSuspended, ResumeRefused, SessionId, Status};
 use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Pixels,
     SharedString, Size, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle,
@@ -22,7 +26,8 @@ use crate::{
     focus::watch_focus,
     library::recording_availability,
     sampling::sample,
-    system::{Check, Observing, System, Watch},
+    scope::Windows,
+    system::{Check, Observing, Services, Waiting, Watch},
     theme::{self, CurrentAppearance, TOKENS},
     ui,
     workspace::{FocusNext, FocusPrevious},
@@ -35,7 +40,7 @@ const CHECK: Duration = Duration::from_millis(100);
 /// Distance between the panel and the edges of the display.
 const MARGIN: f32 = 24.;
 const PANEL_WIDTH: f32 = 320.;
-const PANEL_HEIGHT: f32 = 360.;
+const PANEL_HEIGHT: f32 = 460.;
 
 pub enum RecorderEvent {
     /// Nothing more will be recorded, and everything that could be saved is.
@@ -45,14 +50,24 @@ pub enum RecorderEvent {
 pub struct Recorder {
     pub id: SessionId,
     name: SharedString,
-    app: SharedString,
-    title: SharedString,
+    services: Services,
+    windows: Windows,
+    /// The window that the guard found in use although it is not being recorded, if the user can
+    /// add it.
+    unselected: Arc<Mutex<Option<u32>>>,
+    /// The same, as it is shown to the user.
+    offered: Option<u32>,
+    is_adding: bool,
+    /// Why the window that the user wanted to add is not being recorded.
+    not_added: Option<SharedString>,
     live: Arc<LiveRecording>,
     status: Status,
     /// Why the last press of Resume did nothing.
     refused: Option<SuspendReason>,
     /// Observes the mouse. `None` once the recording has ended.
     observer: Option<Box<dyn Observing>>,
+    /// Has another window recorded.
+    extend: Box<dyn Fn(&AppWindow)>,
     _guard: Task<()>,
     _sampling: Task<()>,
     _focus: Task<()>,
@@ -66,26 +81,35 @@ impl Recorder {
     pub fn new(
         id: SessionId,
         name: String,
-        window: &AppWindow,
+        windows: Vec<AppWindow>,
         live: Arc<LiveRecording>,
-        system: &dyn System,
+        services: Services,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut capture = Capture::new(
-            live.clone(),
-            window.app.name.clone(),
-            Scope::Window(window.id),
-            cx.background_executor().clone(),
-        );
+        let chosen = windows;
+        let windows = Windows::new(chosen.clone());
+        let executor = cx.background_executor().clone();
+        let mut capture = Capture::new(live.clone(), windows.clone(), executor);
+        let handler = Box::new(move |input: Input| capture.receive(input));
         let Watch {
             check,
+            waiting,
             camera,
             focus,
             observer,
-        } = system.watch(window, Box::new(move |input| capture.receive(input)));
-        let guard = guard(live.clone(), check, cx);
+            extend,
+        } = services.system.watch(&chosen, handler);
+        let unselected = Arc::default();
+        let guard = guard(
+            live.clone(),
+            windows.clone(),
+            Arc::clone(&unselected),
+            check,
+            waiting,
+            cx,
+        );
         let sampling = sample(live.clone(), camera, cx);
-        let focus = watch_focus(live.clone(), window.app.name.clone(), focus, cx);
+        let focus = watch_focus(live.clone(), windows.clone(), focus, cx);
         let tick = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
@@ -116,12 +140,17 @@ impl Recorder {
         Self {
             id,
             name: name.into(),
-            app: window.app.name.clone().into(),
-            title: ui::window_title(window),
+            services,
+            windows,
+            unselected,
+            offered: None,
+            is_adding: false,
+            not_added: None,
             status: live.status(cx.background_executor().now()),
             live,
             refused: None,
             observer: Some(observer),
+            extend,
             _guard: guard,
             _sampling: sampling,
             _focus: focus,
@@ -169,6 +198,48 @@ impl Recorder {
         self.live.stop(cx.background_executor().now())
     }
 
+    /// Has the window that was offered recorded from now on. Does nothing if another one is in use
+    /// by now, because the user has not seen an offer for that.
+    pub fn add_window(&mut self, id: u32, cx: &mut Context<Self>) {
+        let is_added = self.windows.all().iter().any(|window| window.id == id);
+        if self.is_adding || is_added || *lock(&self.unselected) != Some(id) {
+            self.refresh(cx);
+            return;
+        }
+        self.is_adding = true;
+        self.not_added = None;
+        let (services, windows) = (self.services.clone(), self.windows.clone());
+        let find = cx.background_spawn(async move { find_new(&services, &windows, id) });
+        cx.spawn(async move |this, cx| {
+            let found = find.await;
+            this.update(cx, |this, cx| {
+                this.is_adding = false;
+                let added = found.and_then(|window| {
+                    let context = this.windows.context_of_new(&window);
+                    let now = cx.background_executor().now();
+                    // Before anything can look at the window.
+                    this.live
+                        .extend_scope(context, now)
+                        .map_err(|NotSuspended| "Recording is no longer suspended here.")?;
+                    this.windows.add(window.clone());
+                    (this.extend)(&window);
+                    Ok(())
+                });
+                match added {
+                    // Until the guard has looked again.
+                    Ok(()) => *lock(&this.unselected) = None,
+                    Err(reason) => {
+                        this.not_added = Some(format!("The window was not added. {reason}").into());
+                    }
+                }
+                this.changed(added.is_ok(), cx);
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// `changed` is false if the recording ended after the button was drawn.
     fn changed(&mut self, changed: bool, cx: &mut Context<Self>) {
         if changed {
@@ -193,6 +264,14 @@ impl Recorder {
         if self.status.risk != self.refused {
             self.refused = None;
         }
+        let outside = PauseReason::Suspended(SuspendReason::OutsideScope);
+        let is_outside = self.status.state == SessionState::Paused(outside);
+        let offered = lock(&self.unselected).filter(|_| is_outside);
+        let is_other = offered.is_some() && offered != self.offered;
+        if is_other || self.status.state == SessionState::Recording {
+            self.not_added = None;
+        }
+        self.offered = offered;
         if matches!(self.status.state, SessionState::Stopping) || !self.is_active() {
             self.observer = None;
         }
@@ -221,6 +300,37 @@ impl Recorder {
         }
     }
 
+    /// The window in use, or the one that was used last. Before that is known, all of them.
+    fn current(&self) -> (SharedString, SharedString) {
+        if let Some(window) = &self.status.window {
+            let app = window.app.clone().unwrap_or_default();
+            let title = window.title.clone();
+            return (app.into(), ui::title_or_untitled(title));
+        }
+        match &self.windows.all()[..] {
+            [window] => (window.app.name.clone().into(), ui::window_title(window)),
+            windows => (
+                format!("{} windows", windows.len()).into(),
+                "None of them has been used yet".into(),
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn offered(&self) -> Option<u32> {
+        self.offered
+    }
+
+    #[cfg(test)]
+    pub fn shown_window(&self) -> (SharedString, SharedString) {
+        self.current()
+    }
+
+    #[cfg(test)]
+    pub fn not_added(&self) -> Option<SharedString> {
+        self.not_added.clone()
+    }
+
     #[cfg(test)]
     pub fn status(&self) -> &Status {
         &self.status
@@ -242,14 +352,63 @@ impl Recorder {
     }
 }
 
+fn lock(unselected: &Mutex<Option<u32>>) -> std::sync::MutexGuard<'_, Option<u32>> {
+    unselected
+        .lock()
+        .expect("nothing panics while holding this")
+}
+
+/// The window with this ID, if it may be recorded with the windows chosen before. Otherwise says
+/// why not. Can take a moment.
+fn find_new(services: &Services, windows: &Windows, id: u32) -> Result<AppWindow, &'static str> {
+    let mut open = services.system.windows().into_iter();
+    let window = open
+        .find(|window| window.id == id)
+        .ok_or("It has closed.")?;
+    // What the app is called is read again, and so is what the user has blocked.
+    let blocked = services
+        .blocked_apps
+        .load()
+        .map_err(|_| "Demonstral cannot tell which apps you blocked.")?;
+    if blocked.exclusion(&window.app).is_some() {
+        return Err("It belongs to an excluded app.");
+    }
+    let mut chosen = windows.all().into_iter();
+    if !chosen.any(|chosen| chosen.pid == window.pid) {
+        return Err("It does not belong to an app that you chose.");
+    }
+    Ok(window)
+}
+
 /// Checks the surroundings until the recording ends. A change takes effect at once, without
-/// waiting for the UI thread or the disk.
-fn guard(live: Arc<LiveRecording>, mut check: Check, cx: &App) -> Task<()> {
+/// waiting for the UI thread or the disk. `unselected` is kept up to date with the window that
+/// the user could add.
+fn guard(
+    live: Arc<LiveRecording>,
+    windows: Windows,
+    unselected: Arc<Mutex<Option<u32>>>,
+    mut check: Check,
+    waiting: Waiting,
+    cx: &App,
+) -> Task<()> {
     let executor = cx.background_executor().clone();
     cx.background_spawn(async move {
         while live.status(executor.now()).state.is_active() {
-            let surroundings = check();
-            if live.check(surroundings, executor.now()) {
+            let from = executor.now();
+            let checked = check();
+            let now = executor.now();
+            let mut has_changed = live.check(checked.surroundings, now);
+            *lock(&unselected) = checked.unselected;
+            // A press that made the window active has to be known first. It says so itself.
+            if waiting().is_none()
+                && let Some(active) = checked.active
+                && let Some(window) = windows.context(active.id, active.title)
+                && let Some(during) = live.interval()
+            {
+                // If there is no room, that is marked, and the next check tries again.
+                has_changed |= live.enter(during, &window, from, now).unwrap_or(true);
+            }
+            if has_changed {
                 let live = live.clone();
                 executor.spawn(async move { live.save() }).detach();
             }
@@ -290,6 +449,42 @@ fn state(state: SessionState, cx: &App) -> Div {
 fn explanation(recorder: &Recorder) -> Option<Div> {
     let text = recorder.explanation()?;
     Some(div().child(text!(id = "explanation", text)))
+}
+
+/// Offers to record the window in use as well.
+fn offer(recorder: &Entity<Recorder>, cx: &App) -> Option<Div> {
+    let this = recorder.read(cx);
+    let not_added = this.not_added.clone();
+    let id = this.offered;
+    if id.is_none() && not_added.is_none() {
+        return None;
+    }
+    let target = recorder.clone();
+    let button = id.map(|id| {
+        div().flex().child(
+            ui::primary_button("add-window", "Add this window", cx, move |_, _, cx| {
+                target.update(cx, |recorder, cx| recorder.add_window(id, cx));
+            })
+            .debug_selector(|| "add-window".into()),
+        )
+    });
+    // One or the other, so that both fit in the panel.
+    let about = id.filter(|_| not_added.is_none()).map(|_| {
+        text!(
+            id = "offer",
+            "The window you just went to belongs to an app you are recording, but you did not \
+             choose it. Nothing in it has been captured."
+        )
+    });
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(about)
+            .children(not_added.map(|reason| text!(id = "not-added", reason)))
+            .children(button),
+    )
 }
 
 fn figures(status: &Status, cx: &App) -> Div {
@@ -386,6 +581,21 @@ impl Render for RecordingScreen {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = theme::colors(cx).muted;
         let recorder = self.recorder.read(cx);
+        let used = recorder.status.window.as_ref().map(|used| used.number);
+        let windows = recorder.windows.all().into_iter().enumerate();
+        let windows = windows.map(|(index, window)| {
+            let number = index + 1;
+            let (app, title) = (&window.app.name, ui::window_title(&window));
+            let last = if used.is_some_and(|used| used as usize == number) {
+                " (used last)"
+            } else {
+                ""
+            };
+            text!(
+                id = ("window", index),
+                format!("{number}. {app}: {title}{last}")
+            )
+        });
         div()
             .flex()
             .flex_col()
@@ -393,17 +603,15 @@ impl Render for RecordingScreen {
             .child(ui::heading("title", 1, recorder.name.clone()))
             .child(state(recorder.status.state, cx))
             .children(explanation(recorder).map(|text| text.max_w(px(640.))))
+            .children(offer(&self.recorder, cx).map(|offer| offer.max_w(px(640.))))
             .child(
                 div()
                     .child(
                         div()
                             .text_color(muted)
-                            .child(text!("Window being recorded")),
+                            .child(text!("Windows being recorded")),
                     )
-                    .child(text!(
-                        id = "window",
-                        format!("{}: {}", recorder.app, recorder.title)
-                    )),
+                    .children(windows),
             )
             .child(figures(&recorder.status, cx))
             .child(controls(&self.recorder, &self.toggle_focus, cx))
@@ -499,22 +707,24 @@ impl Panel {
                 )
                 .into_any_element();
         }
+        let (app, title) = recorder.current();
         content
             .child(state(recorder.status.state, cx))
             .children(explanation(recorder))
+            .children(offer(&self.recorder, cx))
             .child(
                 div()
                     .child(
                         div()
                             .truncate()
                             .font_weight(FontWeight::BOLD)
-                            .child(text!(id = "app", recorder.app.clone())),
+                            .child(text!(id = "app", app)),
                     )
                     .child(
                         div()
                             .truncate()
                             .text_color(colors.muted)
-                            .child(text!(id = "title", recorder.title.clone())),
+                            .child(text!(id = "title", title)),
                     ),
             )
             .child(figures(&recorder.status, cx))

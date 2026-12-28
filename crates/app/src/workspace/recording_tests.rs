@@ -9,7 +9,7 @@ use demonstral_engine::{
 };
 use demonstral_model::AssetId;
 use demonstral_platform::{Focused, Found, Input, Missed, NoShot, Permission};
-use demonstral_policy::{Focus, Surroundings, WindowOwnership};
+use demonstral_policy::{BlockedApp, Focus, Surroundings, WindowOwnership};
 use demonstral_storage::{Session, SessionId, SessionStore, Status};
 use gpui::{
     HeadlessAppContext, Modifiers, MouseButton, TestAppContext, VisualTestContext,
@@ -469,7 +469,14 @@ fn renders_the_panel_in_light_and_dark() {
         "Notes",
         "A note with a title that is far too long to fit on one line of the panel",
     );
-    for state in ["recording", "paused", "suspended", "refused", "failed"] {
+    for state in [
+        "recording",
+        "paused",
+        "suspended",
+        "offer",
+        "refused",
+        "failed",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let store = SessionStore::new(root.path());
         let id = store.create("Book a slot", "").unwrap();
@@ -484,6 +491,7 @@ fn renders_the_panel_in_light_and_dark() {
         match state {
             // Those with the longest explanations.
             "suspended" => surroundings.active = WindowOwnership::Unknown,
+            "offer" => surroundings.active = WindowOwnership::Unselected,
             "refused" => surroundings.secure_input = true,
             _ => {}
         }
@@ -499,10 +507,13 @@ fn renders_the_panel_in_light_and_dark() {
         }
         let recorder = cx.update(|cx| {
             cx.set_global(CurrentAppearance(WindowAppearance::Light));
-            let mac = FakeMac::default();
+            let mac = Arc::new(FakeMac::default());
             mac.state().surroundings = surroundings;
+            mac.state().unselected = (state == "offer").then_some(2);
+            let services = services(root.path(), mac);
+            let windows = vec![scope.clone()];
             let recorder =
-                cx.new(|cx| Recorder::new(id, "Book a slot".into(), &scope, live, &mac, cx));
+                cx.new(|cx| Recorder::new(id, "Book a slot".into(), windows, live, services, cx));
             if state == "refused" {
                 recorder.update(cx, |recorder, cx| recorder.resume(cx));
             }
@@ -513,6 +524,9 @@ fn renders_the_panel_in_light_and_dark() {
                 cx.new(|cx| Panel::new(recorder, window, cx))
             })
             .unwrap();
+        cx.run_until_parked();
+        // The panel shows an offer when it next refreshes.
+        cx.advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
         for (suffix, appearance) in [
             ("light", WindowAppearance::Light),
@@ -536,6 +550,7 @@ fn renders_the_panel_in_light_and_dark() {
 
 fn approve() -> Found {
     Found::Inside {
+        window: 1,
         title: Some("Shopping".into()),
         target: Target::Accessibility {
             role: "AXButton".into(),
@@ -642,8 +657,9 @@ impl Test {
     fn clicks(&self) -> Vec<(u64, Interaction)> {
         let events = self.session().journal.events.into_iter();
         events
-            .map(|event| match event.action {
-                Action::Click(click) => (event.at_ms, *click),
+            .filter_map(|event| match event.action {
+                Action::Click(click) => Some((event.at_ms, *click)),
+                Action::WindowChange(_) => None,
                 other => panic!("{other:?}"),
             })
             .collect()
@@ -695,6 +711,7 @@ fn a_click_becomes_one_saved_step(cx: &mut TestAppContext) {
         window: WindowContext {
             app: Some("Notes".into()),
             title,
+            number: 1,
         },
         target,
         before: image(1000),
@@ -1063,6 +1080,8 @@ fn quitting_waits_until_the_last_click_and_its_image_are_saved(cx: &mut TestAppC
 fn at_control(role: &str, label: Option<&str>, at: std::time::Instant) -> Focused {
     Focused::Moved {
         at,
+        window: 1,
+        is_arrival: false,
         title: Some("Shopping".into()),
         target: Target::Accessibility {
             role: role.into(),
@@ -1400,4 +1419,288 @@ fn scope_loss_during_a_drag_or_scroll_keeps_only_what_came_before(cx: &mut TestA
     }
     let journal = fs::read_to_string(test.dir().join("journal.jsonl")).unwrap();
     assert!(!journal.contains("222"));
+}
+
+/// A window of another app than the first.
+fn browser() -> AppWindow {
+    AppWindow {
+        pid: 200,
+        ..window(2, "com.apple.Safari", "Safari", "Booking")
+    }
+}
+
+/// Another window of the first app.
+fn ideas() -> AppWindow {
+    window(3, "com.apple.Notes", "Notes", "Ideas")
+}
+
+/// What `approve` finds, but in this window.
+fn approve_in(clicked: &AppWindow) -> Found {
+    let Found::Inside { target, place, .. } = approve() else {
+        unreachable!()
+    };
+    Found::Inside {
+        window: clicked.id,
+        title: clicked.title.clone(),
+        target,
+        place,
+    }
+}
+
+const OUTSIDE: Surroundings = Surroundings {
+    active: WindowOwnership::Unselected,
+    ..Surroundings::SAFE
+};
+
+const SUSPENDED: SessionState =
+    SessionState::Paused(PauseReason::Suspended(SuspendReason::OutsideScope));
+
+impl Test {
+    /// Recording Notes and Safari.
+    fn started_with_two(cx: &mut TestAppContext) -> Self {
+        let mut test = Self::ready(cx);
+        test.mac.state().windows.push(browser());
+        test.wait(3000);
+        test.click("window-2");
+        test.click("start");
+        test.wait(500);
+        assert_eq!(test.mac.state().watched, [1, 2]);
+        test
+    }
+
+    /// The user goes to a selected window.
+    fn go_to(&self, id: u32) {
+        self.mac.state().active = id;
+        self.mac.state().unselected = None;
+        self.surround(Surroundings::SAFE);
+    }
+
+    /// The user goes to a window that is not selected.
+    fn leave_for(&self, id: u32) {
+        self.mac.state().unselected = Some(id);
+        self.surround(OUTSIDE);
+    }
+
+    fn shown_window(&self) -> (SharedString, SharedString) {
+        let recorder = self.recorder();
+        recorder.read_with(&self.main, |recorder, _| recorder.shown_window())
+    }
+
+    fn offered(&self) -> Option<u32> {
+        let recorder = self.recorder();
+        recorder.read_with(&self.main, |recorder, _| recorder.offered())
+    }
+
+    fn not_added(&self) -> Option<SharedString> {
+        let recorder = self.recorder();
+        recorder.read_with(&self.main, |recorder, _| recorder.not_added())
+    }
+
+    /// The kind and window number of every event, in order.
+    fn windows_used(&self) -> Vec<(&'static str, u32)> {
+        let kind = |action: &Action| match action {
+            Action::Click(_) => "click",
+            Action::WindowChange(_) => "window",
+            Action::ScopeChange(_) => "scope",
+            other => panic!("{other:?}"),
+        };
+        let actions = self.actions();
+        let used = actions.iter();
+        used.map(|action| (kind(action), action.window().unwrap().number))
+            .collect()
+    }
+
+    /// Whether any file of the session contains this text.
+    fn is_stored(&self, text: &str) -> bool {
+        let files = fs::read_dir(self.dir()).unwrap().map(|file| file.unwrap());
+        let mut files = files.filter(|file| file.file_type().unwrap().is_file());
+        files.any(|file| {
+            let content = fs::read(file.path()).unwrap();
+            String::from_utf8_lossy(&content).contains(text)
+        })
+    }
+}
+
+#[gpui::test]
+fn moving_between_chosen_windows_goes_on_recording(cx: &mut TestAppContext) {
+    let mut test = Test::started_with_two(cx);
+    assert_eq!(test.shown_window(), ("Notes".into(), "Shopping".into()));
+    test.go_to(2);
+    assert_eq!(test.status().state, SessionState::Recording);
+    assert_eq!(test.shown_window(), ("Safari".into(), "Booking".into()));
+    assert_eq!(test.status().steps, 1);
+    test.wait(3000);
+    assert_eq!(test.status().steps, 1, "one event for one change");
+    test.go_to(1);
+    assert_eq!(test.shown_window(), ("Notes".into(), "Shopping".into()));
+    assert_eq!(test.status().steps, 2);
+    test.click("stop");
+    assert_eq!(test.windows_used(), [("window", 2), ("window", 1)]);
+    let session = test.session();
+    assert!(session.journal.gaps().is_empty());
+    assert!(session.journal.incomplete.is_empty());
+    assert_eq!(session.workflow.steps().len(), 2);
+    assert_eq!(
+        session.journal.events[0].action.instruction().unwrap(),
+        "Switch to “Safari” (window 2 of the recording)"
+    );
+}
+
+#[gpui::test]
+fn an_image_from_before_is_never_of_the_window_used_earlier(cx: &mut TestAppContext) {
+    let mut test = Test::started_with_two(cx);
+    test.wait(1000);
+    // Clicking is what brings the other window to the front, so there is no image of it yet.
+    test.mac.state().active = 2;
+    test.mac.state().shows = 9;
+    assert!(test.press(approve_in(&browser())));
+    test.wait(3000);
+    // By now there is one.
+    assert!(test.press(approve_in(&browser())));
+    test.wait(3000);
+    test.click("stop");
+    let expected = [("window", 2), ("click", 2), ("click", 2)];
+    assert_eq!(test.windows_used(), expected);
+    let clicks = test.clicks();
+    let first = &clicks[0].1;
+    assert_eq!(first.before, Image::Unavailable(NoImage::NotInTime));
+    for image in [first.after, clicks[1].1.before, clicks[1].1.after] {
+        assert_eq!(image.screenshot().unwrap().scope, Scope::Window(2));
+    }
+}
+
+#[gpui::test]
+fn a_window_that_was_not_chosen_leaves_only_a_gap(cx: &mut TestAppContext) {
+    let mut test = Test::started_with_two(cx);
+    let secret = AppWindow {
+        pid: 300,
+        ..window(8, "com.example.Secret", "Secret App", "Secret Title")
+    };
+    test.mac.state().windows.push(secret.clone());
+    test.leave_for(8);
+    assert_eq!(test.status().state, SUSPENDED);
+    let shots = test.shots();
+    assert!(!test.press(approve_in(&secret)), "not even looked at");
+    test.wait(2000);
+    assert_eq!(test.shots(), shots);
+    // To another of the chosen windows than the one before.
+    test.go_to(2);
+    assert_eq!(test.status().state, SessionState::Recording);
+    test.click("stop");
+    assert_eq!(test.windows_used(), [("window", 2)]);
+    let gaps = test.session().journal.gaps();
+    let reasons: Vec<_> = gaps.iter().map(|gap| gap.reason).collect();
+    let outside = PauseReason::Suspended(SuspendReason::OutsideScope);
+    assert_eq!(reasons, [outside]);
+    assert!(!test.is_stored("Secret"));
+}
+
+#[gpui::test]
+fn a_new_window_is_recorded_only_once_the_user_has_added_it(cx: &mut TestAppContext) {
+    let mut test = Test::started_with_two(cx);
+    let mut panel = test.panel().unwrap();
+    assert!(panel.debug_bounds("add-window").is_none());
+    test.mac.state().windows.push(ideas());
+    test.leave_for(3);
+    assert_eq!(test.status().state, SUSPENDED);
+    assert_eq!(test.offered(), Some(3));
+    let shots = test.shots();
+    assert!(!test.press(approve_in(&ideas())), "not even looked at");
+    test.wait(2000);
+    assert_eq!(test.shots(), shots);
+    assert!(!test.is_stored("Ideas"));
+    assert_eq!(test.mac.state().watched, [1, 2]);
+
+    click(&mut panel, "add-window");
+    assert_eq!(test.mac.state().watched, [1, 2, 3]);
+    assert_eq!(test.offered(), None);
+    assert_eq!(test.status().steps, 1);
+    assert_eq!(
+        test.status().state,
+        SUSPENDED,
+        "until the user is back there"
+    );
+    test.go_to(3);
+    assert_eq!(test.status().state, SessionState::Recording);
+    assert_eq!(test.shown_window(), ("Notes".into(), "Ideas".into()));
+    test.wait(1000);
+    assert!(test.press(approve_in(&ideas())));
+    test.wait(3000);
+    test.click("stop");
+    let expected = [("scope", 3), ("window", 3), ("click", 3)];
+    assert_eq!(test.windows_used(), expected);
+    let session = test.session();
+    let events = &session.journal.events;
+    let gap = session.journal.gaps()[0];
+    assert!((gap.start_ms..=gap.end_ms.unwrap()).contains(&events[0].at_ms));
+    assert!(events[1].at_ms >= gap.end_ms.unwrap());
+    // All of them are steps to review.
+    assert_eq!(session.workflow.steps().len(), 3);
+    assert!(test.main.debug_bounds("step-0").is_some());
+    assert!(test.main.debug_bounds("step-2").is_some());
+}
+
+#[gpui::test]
+fn windows_of_excluded_and_other_apps_cannot_be_added(cx: &mut TestAppContext) {
+    let mut test = Test::started_with_two(cx);
+    let mut panel = test.panel().unwrap();
+    let add = |test: &Test, panel: &mut VisualTestContext, added: AppWindow| {
+        let id = added.id;
+        test.mac.state().windows.push(added);
+        test.leave_for(id);
+        click(panel, "add-window");
+        test.main.run_until_parked();
+        assert_eq!(test.mac.state().watched, [1, 2], "{id}");
+        assert_eq!(test.status().steps, 0, "{id}");
+        test.not_added().unwrap().to_string()
+    };
+    let passwords = window(4, "com.apple.Passwords", "Passwords", "All");
+    assert!(add(&test, &mut panel, passwords).contains("excluded app"));
+
+    let stranger = AppWindow {
+        pid: 300,
+        ..window(5, "com.example.Other", "Other", "Other")
+    };
+    assert!(add(&test, &mut panel, stranger).contains("does not belong"));
+
+    // The user blocked the app after the start.
+    let blocked_apps = test.workspace.read_with(&test.main, |workspace, _| {
+        workspace.services.blocked_apps.clone()
+    });
+    let app = BlockedApp {
+        bundle_id: ideas().app.bundle_id.unwrap(),
+        name: ideas().app.name,
+    };
+    blocked_apps.block(app).unwrap();
+    assert!(add(&test, &mut panel, ideas()).contains("excluded app"));
+
+    // It closed before it was added.
+    test.leave_for(6);
+    click(&mut panel, "add-window");
+    assert!(test.not_added().unwrap().contains("closed"));
+    assert_eq!(test.mac.state().watched, [1, 2]);
+    test.go_to(1);
+    assert_eq!(test.not_added(), None);
+    test.click("stop");
+    assert!(test.actions().is_empty());
+}
+
+#[gpui::test]
+fn a_closed_window_needs_resume_although_others_remain(cx: &mut TestAppContext) {
+    let mut test = Test::started_with_two(cx);
+    test.surround(Surroundings {
+        window_exists: false,
+        ..Surroundings::SAFE
+    });
+    let closed = SessionState::Paused(PauseReason::Suspended(SuspendReason::WindowClosed));
+    assert_eq!(test.status().state, closed);
+    test.go_to(2);
+    test.wait(2000);
+    assert_eq!(test.status().state, closed, "not by itself");
+    assert!(!test.press(approve_in(&browser())));
+    test.click("resume");
+    assert_eq!(test.status().state, SessionState::Recording);
+    test.wait(500);
+    test.click("stop");
+    assert_eq!(test.windows_used(), [("window", 2)]);
 }

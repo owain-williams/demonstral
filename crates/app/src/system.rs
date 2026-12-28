@@ -4,9 +4,9 @@ use std::{any::Any, path::Path, sync::Arc, time::Instant};
 
 use demonstral_engine::Shot;
 use demonstral_platform::{
-    AppWindow, Focused, Frame, Guard, Handler, Missed, NoShot, Observer, Outline, Permission,
+    AppWindow, Checked, Focused, Frame, Guard, Handler, Missed, NoShot, Observer, Outline,
+    Permission, Selection,
 };
-use demonstral_policy::Surroundings;
 use demonstral_storage::{BlockedAppsStore, SessionStore};
 
 #[derive(Clone)]
@@ -16,33 +16,37 @@ pub struct Services {
     pub system: Arc<dyn System>,
 }
 
-/// Checks once whether a selected window is safely in use. Can take a moment.
-pub type Check = Box<dyn FnMut() -> Surroundings + Send>;
+/// Checks once whether one of the selected windows is safely in use. Can take a moment.
+pub type Check = Box<dyn FnMut() -> Checked + Send>;
 
-/// What records one window.
+/// When the oldest press or scroll was that is still to be passed on. Never waits.
+pub type Waiting = Box<dyn Fn() -> Option<Instant> + Send>;
+
+/// What records the selected windows.
 pub struct Watch {
     pub check: Check,
+    pub waiting: Waiting,
     pub camera: Camera,
     pub focus: FocusWatch,
     /// The mouse is observed until this is dropped.
     pub observer: Box<dyn Observing>,
+    /// Has another window recorded from now on. Only for one that the user has added.
+    pub extend: Box<dyn Fn(&AppWindow)>,
 }
 
-/// Takes screenshots of one window. Everything here can be called from any thread.
+/// Takes screenshots of the selected window in use. Everything here can be called from any thread.
 pub struct Camera {
     /// Takes one now. Can take a moment.
     pub take: Box<dyn FnMut() -> Result<Shot, NoShot> + Send>,
     /// To be made after each one, before it is used.
     pub check: Check,
-    /// When the oldest press or scroll was that is still to be passed on. Never waits.
-    pub waiting: Box<dyn Fn() -> Option<Instant> + Send>,
+    pub waiting: Waiting,
 }
 
-/// Tells where the keyboard focus is in one window. Can be used from any thread.
+/// Tells where the keyboard focus is in the selected window in use. Can be used from any thread.
 pub struct FocusWatch {
     pub focus: Box<dyn Focusing>,
-    /// The same as for the camera.
-    pub waiting: Box<dyn Fn() -> Option<Instant> + Send>,
+    pub waiting: Waiting,
 }
 
 pub trait Focusing: Send {
@@ -83,10 +87,9 @@ pub trait System: Send + Sync {
     fn windows(&self) -> Vec<AppWindow>;
     /// Outlines an area of the screen until the result is dropped. Main thread only.
     fn outline(&self, frame: Frame, color: [f64; 3]) -> Option<Box<dyn Any>>;
-    /// Starts to observe the mouse in this window, and prepares to guard its recording and to take
-    /// screenshots of it. Only for
-    /// a recording that the user has started.
-    fn watch(&self, window: &AppWindow, handler: Handler) -> Watch;
+    /// Starts to observe the mouse in these windows, and prepares to guard their recording and to
+    /// take screenshots of them. Only for a recording that the user has started.
+    fn watch(&self, windows: &[AppWindow], handler: Handler) -> Watch;
     /// Shows a folder in Finder. Returns whether that was possible.
     fn reveal(&self, path: &Path) -> bool;
 }
@@ -110,32 +113,38 @@ impl System for Mac {
         Some(Box::new(Outline::new(frame, color)?))
     }
 
-    fn watch(&self, window: &AppWindow, handler: Handler) -> Watch {
-        let observer = Observer::start(window.id, window.pid, handler);
+    fn watch(&self, windows: &[AppWindow], handler: Handler) -> Watch {
+        let selection = Selection::new(windows.iter().map(|window| (window.id, window.pid)));
+        let observer = Observer::start(selection.clone(), handler);
         let check = || -> Check {
-            let mut guard = Guard::new(window.id, window.pid);
+            let mut guard = Guard::new(selection.clone());
             let is_working = observer.status();
             Box::new(move || {
-                let mut surroundings = guard.surroundings();
+                let mut checked = guard.check();
                 // macOS turns off the observer when a permission is withdrawn, which can show
                 // before the permission check does.
-                surroundings.has_permissions &= is_working();
-                surroundings
+                if !is_working() {
+                    checked.surroundings.has_permissions = false;
+                    checked.active = None;
+                }
+                checked
             })
         };
-        let mut camera = demonstral_platform::Camera::new(window.id, window.pid);
+        let mut camera = demonstral_platform::Camera::new(selection.clone());
         Watch {
             check: check(),
+            waiting: Box::new(observer.waiting()),
             camera: Camera {
                 take: Box::new(move || camera.take()),
                 check: check(),
                 waiting: Box::new(observer.waiting()),
             },
             focus: FocusWatch {
-                focus: Box::new(Guard::new(window.id, window.pid)),
+                focus: Box::new(Guard::new(selection.clone())),
                 waiting: Box::new(observer.waiting()),
             },
             observer: Box::new(observer),
+            extend: Box::new(move |window| selection.add(window.id, window.pid)),
         }
     }
 
@@ -153,8 +162,8 @@ pub mod fake {
     };
 
     use demonstral_engine::{Button, Mapping, Scope, ScreenPoint};
-    use demonstral_platform::{Found, Input};
-    use demonstral_policy::App;
+    use demonstral_platform::{ActiveWindow, Found, Input};
+    use demonstral_policy::{App, Surroundings};
 
     use super::*;
 
@@ -169,6 +178,12 @@ pub mod fake {
         pub outlines: Arc<Mutex<Vec<Frame>>>,
         /// What the guard finds.
         pub surroundings: Surroundings,
+        /// The window in use, if the surroundings are safe. Its title is that in `windows`.
+        pub active: u32,
+        /// The window in use instead of a selected one.
+        pub unselected: Option<u32>,
+        /// The windows being recorded.
+        pub watched: Vec<u32>,
         /// Present only while clicks are observed.
         handler: Arc<Mutex<Option<Handler>>>,
         /// Clicks that have not been dealt with.
@@ -201,6 +216,9 @@ pub mod fake {
                 windows: Vec::new(),
                 outlines: Arc::default(),
                 surroundings: Surroundings::SAFE,
+                active: 1,
+                unselected: None,
+                watched: Vec::new(),
                 handler: Arc::default(),
                 unfinished: Vec::new(),
                 focused: Focused::Nowhere,
@@ -268,7 +286,7 @@ pub mod fake {
             let shows = state.shows;
             state.shows = shows.wrapping_add(state.is_moving.into());
             Ok(Shot {
-                scope: Scope::Window(1),
+                scope: Scope::Window(state.active),
                 width: 4,
                 height: 2,
                 mapping: Mapping {
@@ -278,6 +296,21 @@ pub mod fake {
                 window: ScreenPoint { x: 1., y: 50. },
                 pixels: [shows, 0, 0, 255].repeat(8),
             })
+        }
+
+        fn check(&self) -> Checked {
+            let state = self.state();
+            let is_safe = state.surroundings.risk().is_none();
+            let mut windows = state.windows.iter();
+            let window = windows.find(|window| window.id == state.active);
+            Checked {
+                surroundings: state.surroundings,
+                active: is_safe.then(|| ActiveWindow {
+                    id: state.active,
+                    title: window.and_then(|window| window.title.clone()),
+                }),
+                unselected: state.unselected,
+            }
         }
 
         /// The outlines on screen now.
@@ -331,7 +364,7 @@ pub mod fake {
             Some(Box::new(Shown(outlines, frame)))
         }
 
-        fn watch(&self, _: &AppWindow, handler: Handler) -> Watch {
+        fn watch(&self, windows: &[AppWindow], handler: Handler) -> Watch {
             struct Observed(Arc<Mutex<Option<Handler>>>, Arc<Mutex<State>>);
             impl Observing for Observed {
                 fn unfinished(&self) -> Vec<Missed> {
@@ -343,14 +376,16 @@ pub mod fake {
                     *self.0.lock().unwrap() = None;
                 }
             }
+            self.state().watched = windows.iter().map(|window| window.id).collect();
             let observed = self.state().handler.clone();
             *observed.lock().unwrap() = Some(handler);
             let check = || -> Check {
-                let state = self.0.clone();
-                Box::new(move || state.lock().unwrap().surroundings)
+                let mac = Self(self.0.clone());
+                Box::new(move || mac.check())
             };
             let mac = Self(self.0.clone());
-            let waiting = || {
+            let extended = Self(self.0.clone());
+            let waiting = || -> Waiting {
                 let state = self.0.clone();
                 Box::new(move || {
                     let unfinished = &state.lock().unwrap().unfinished;
@@ -359,6 +394,7 @@ pub mod fake {
             };
             Watch {
                 check: check(),
+                waiting: waiting(),
                 camera: Camera {
                     take: Box::new(move || mac.take()),
                     check: check(),
@@ -369,6 +405,7 @@ pub mod fake {
                     waiting: waiting(),
                 },
                 observer: Box::new(Observed(observed, self.0.clone())),
+                extend: Box::new(move |window| extended.state().watched.push(window.id)),
             }
         }
 

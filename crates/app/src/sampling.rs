@@ -1,9 +1,9 @@
-//! Takes screenshots of the chosen window about twice a second while recording. They stay in
+//! Takes screenshots of the chosen window in use about twice a second while recording. They stay in
 //! memory, in the recording, which saves only those that belong to an interaction.
 
 use std::{sync::Arc, time::Duration};
 
-use demonstral_engine::NoImage;
+use demonstral_engine::{NoImage, Scope};
 use demonstral_platform::NoShot;
 use demonstral_policy::Surroundings;
 use demonstral_storage::LiveRecording;
@@ -35,17 +35,27 @@ pub fn sample(live: Arc<LiveRecording>, mut camera: Camera, cx: &App) -> Task<()
                 let shot = (camera.take)();
                 let taken = executor.now();
                 // The guard may not have noticed yet that something private is on screen.
-                let surroundings = match shot {
-                    Err(NoShot::Refused) => Surroundings {
-                        has_permissions: false,
-                        ..Surroundings::SAFE
-                    },
-                    _ => (camera.check)(),
+                let (surroundings, active) = match shot {
+                    Err(NoShot::Refused) => {
+                        let refused = Surroundings {
+                            has_permissions: false,
+                            ..Surroundings::SAFE
+                        };
+                        (refused, None)
+                    }
+                    _ => {
+                        let checked = (camera.check)();
+                        (checked.surroundings, checked.active)
+                    }
                 };
+                let in_use = active.map(|active| Scope::Window(active.id));
                 if surroundings.risk().is_some() {
                     if live.check(surroundings, executor.now()) {
                         save();
                     }
+                } else if shot.as_ref().is_ok_and(|shot| in_use != Some(shot.scope)) {
+                    // The user has gone on to another window, so this is dropped.
+                    due = executor.now();
                 } else {
                     let shot = shot.map_err(|problem| match problem {
                         NoShot::SystemTooOld => NoImage::SystemTooOld,

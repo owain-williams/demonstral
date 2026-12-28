@@ -31,8 +31,6 @@ use crate::{
 const HUMAN: &str = "human-authored";
 const REVIEWED: &str = "human-reviewed";
 const CONFIRMED: &str = "human-confirmed";
-/// A recording has exactly one window so far. Its title is never exported.
-const WINDOW: &str = "window-1";
 const NOTICES: Notices = Notices {
     captured_text: UNTRUSTED,
     permission: NO_PERMISSION,
@@ -40,7 +38,7 @@ const NOTICES: Notices = Notices {
 /// True of every bundle that this version writes.
 const ALWAYS: [&str; 1] = [
     "Only clicks, scrolling and dragging with the main and right mouse buttons, changes of \
-     keyboard focus and places where text can be entered are recorded. What was typed is never \
+     window and keyboard focus, and places where text can be entered are recorded. What was typed is never \
      recorded. Other actions can be missing.",
 ];
 
@@ -346,6 +344,8 @@ fn no_images(action: &engine::Action) -> NoImages {
     match action {
         engine::Action::Focus(_) => ("focus-change", "a change of focus has no images"),
         engine::Action::TextEntry(_) => ("text-entry", "it could show what was typed"),
+        engine::Action::WindowChange(_) => ("window-change", "a change of window has no images"),
+        engine::Action::ScopeChange(_) => ("scope-change", "adding a window has no images"),
         // Anything done with the pointer has images, or its own reason why there are none.
         _ => ("checkpoint", "a checkpoint has no images"),
     }
@@ -499,10 +499,24 @@ fn described(annotations: &Annotations, visible: Area, scale: f64) -> Vec<Annota
 
 /// Leaves out the window's title and everything else that is not part of the contract.
 fn action(event: &engine::Event) -> Action {
+    let app = || text(event, CapturedText::App, "system");
+    let reference = |window: &engine::WindowContext| format!("window-{}", window.number);
     let target = match &event.action {
         engine::Action::Checkpoint { .. } => {
             return Action::Checkpoint {
                 label: text(event, CapturedText::Label, "human-provided"),
+            };
+        }
+        engine::Action::WindowChange(to) => {
+            return Action::WindowChange {
+                app: app(),
+                window: reference(&to.window),
+            };
+        }
+        engine::Action::ScopeChange(added) => {
+            return Action::ScopeChange {
+                app: app(),
+                window: reference(&added.window),
             };
         }
         engine::Action::Focus(focus) | engine::Action::TextEntry(focus) => &focus.target,
@@ -537,8 +551,8 @@ fn action(event: &engine::Event) -> Action {
             secure_field_check: "unavailable",
         },
     };
-    let app = text(event, CapturedText::App, "system");
-    let window = WINDOW;
+    let app = app();
+    let window = event.action.window().map(reference).unwrap_or_default();
     let cut_short = event.action.cut_short().map(contract::cut_short);
     match &event.action {
         engine::Action::DoubleClick(_) => Action::DoubleClick {
@@ -579,7 +593,10 @@ fn action(event: &engine::Event) -> Action {
             target,
             typed_text: "not-recorded",
         },
-        engine::Action::Click(_) | engine::Action::Checkpoint { .. } => Action::Click {
+        engine::Action::Click(_)
+        | engine::Action::Checkpoint { .. }
+        | engine::Action::WindowChange(_)
+        | engine::Action::ScopeChange(_) => Action::Click {
             app,
             window,
             target,

@@ -1,4 +1,4 @@
-//! Screenshots of a single window, with the menus, sheets and dialogs that are tied to it.
+//! Screenshots of the selected window in use, with the menus, sheets and dialogs that are tied to it.
 //! macOS is asked for each of them alone, never for an area of the screen, so no image can
 //! contain anything else. Needs the Screen Recording permission.
 //!
@@ -27,7 +27,7 @@ use objc2_screen_capture_kit::{
     SCStreamErrorCode, SCStreamErrorDomain,
 };
 
-use crate::{Guard, Window};
+use crate::{Guard, Selection, Window};
 
 /// Longest wait for macOS.
 const TIMEOUT: Duration = Duration::from_secs(1);
@@ -50,13 +50,13 @@ impl NoShot {
 
 type Taken = Result<Shot, NoShot>;
 
-/// Takes screenshots of one window and what is tied to it, without any other window, the
-/// pointer or a shadow. Create it only once the user has started recording.
+/// Takes screenshots of the selected window that is in use and what is tied to it, without any
+/// other window, the pointer or a shadow. Create it only once the user has started recording.
 pub struct Camera(Guard);
 
 impl Camera {
-    pub fn new(id: u32, pid: i32) -> Self {
-        Self(Guard::new(id, pid))
+    pub fn new(selection: Selection) -> Self {
+        Self(Guard::new(selection))
     }
 
     /// Takes one now. Waits for macOS, so call it away from the UI thread.
@@ -369,7 +369,7 @@ mod tests {
 
     #[test]
     fn a_window_that_does_not_exist_gives_no_screenshot() {
-        let mut camera = Camera::new(1, std::process::id() as i32);
+        let mut camera = Camera::new(Selection::new([(1, std::process::id() as i32)]));
         assert!(camera.take().is_err());
     }
 }

@@ -44,11 +44,16 @@ pub enum Focused {
     Moved {
         /// When it was seen there.
         at: Instant,
-        /// The window's title.
+        /// The selected window, by its ID.
+        window: u32,
+        /// Its title.
         title: Option<String>,
         target: Target,
         /// Whether text can be entered there.
         is_text_entry: bool,
+        /// This is the first look since the user came to this window, so the focus may have been
+        /// there before.
+        is_arrival: bool,
     },
 }
 
@@ -67,45 +72,39 @@ impl Guard {
 
     /// Has the next look report the control that has the focus, even if it was reported before.
     pub fn forget_focus(&mut self) {
-        self.0.last_focused = None;
+        self.0.forget_focus();
     }
 }
 
 impl<S: Controls> Watch<S> {
-    fn focused(&mut self) -> Focused {
+    /// The control that has the focus and what is known about it, before it is certain that it
+    /// may be captured. An error if there is nothing more to find out.
+    pub(super) fn seek_focused(&mut self) -> Result<(S::Element, Focused), Box<Focused>> {
         let control = self.source.focused_element();
         let at = Instant::now();
         let control = match control {
             Ok(control) => control,
             Err(AXError::NoValue) => {
                 self.last_focused = None;
-                return Focused::Nowhere;
+                return Err(Focused::Nowhere.into());
             }
             Err(AXError::APIDisabled) => {
-                return Focused::Unsafe(Surroundings {
+                return Err(Box::new(Focused::Unsafe(Surroundings {
                     has_permissions: false,
                     ..Surroundings::SAFE
-                });
+                })));
             }
-            Err(_) => return Focused::Unchecked,
+            Err(_) => return Err(Focused::Unchecked.into()),
         };
         if self.last_focused.as_ref() == Some(&control) {
-            return Focused::Unchanged;
+            return Err(Focused::Unchanged.into());
         }
-        let found = self.describe_focused(&control, at);
-        // It can have moved on to a secure field, or to another window. Then nothing of this is
-        // kept.
-        let surroundings = self.check();
-        if surroundings.risk().is_some() {
-            self.last_focused = None;
-            return Focused::Unsafe(surroundings);
-        }
-        self.last_focused = found.is_ok().then_some(control);
-        match found {
+        let found = match self.describe_focused(&control, at) {
             Ok(found) => found,
             Err(Refused::Unsafe(surroundings)) => Focused::Unsafe(surroundings),
             Err(Refused::Unchecked) => Focused::Unchecked,
-        }
+        };
+        Ok((control, found))
     }
 
     /// An error if the next look has to ask about it again.
@@ -116,7 +115,7 @@ impl<S: Controls> Watch<S> {
         let Some(selected) = self.selected(&windows) else {
             return Err(Refused::Unchecked);
         };
-        let (frame, title) = (selected.frame, selected.title.clone());
+        let (frame, title) = (selected.frame, self.title(&windows));
         self.identify(frame);
         let role = match self.source.role(control) {
             Ok(role) => role,
@@ -143,9 +142,11 @@ impl<S: Controls> Watch<S> {
             .map_err(|_| Refused::Unchecked)?;
         Ok(target.map_or(Focused::Nowhere, |target| Focused::Moved {
             at,
-            title: title.filter(|title| !title.trim().is_empty()),
+            window: self.id,
+            title,
             target,
             is_text_entry: TEXT.contains(&&*role),
+            is_arrival: false,
         }))
     }
 
@@ -167,12 +168,15 @@ mod tests {
     use demonstral_policy::SuspendReason;
 
     use super::{
-        super::tests::{APP, Control, Fake, OTHER},
+        super::{
+            group::Group,
+            tests::{APP, Control, Fake, OTHER},
+        },
         *,
     };
 
     /// The focus is at the control, element 50 in window 1.
-    fn ready(control: Control) -> Watch<Fake> {
+    fn ready(control: Control) -> Group<Fake> {
         let watch = Fake::watched();
         watch.source.front.set(APP);
         watch.source.focused_element.set(Ok(50));
@@ -188,7 +192,7 @@ mod tests {
         }
     }
 
-    fn moved(watch: &mut Watch<Fake>) -> (Target, bool) {
+    fn moved(watch: &mut Group<Fake>) -> (Target, bool) {
         match watch.focused() {
             Focused::Moved {
                 target,

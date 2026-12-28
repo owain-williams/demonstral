@@ -24,7 +24,7 @@ pub enum SessionViewEvent {
     /// The user started recording this session.
     Started {
         name: String,
-        window: AppWindow,
+        windows: Vec<AppWindow>,
         live: Arc<LiveRecording>,
     },
 }
@@ -93,7 +93,7 @@ impl SessionView {
         cx.subscribe(&setup, move |_, _, started: &Started, cx| {
             cx.emit(SessionViewEvent::Started {
                 name: name.clone(),
-                window: started.window.clone(),
+                windows: started.windows.clone(),
                 live: started.live.clone(),
             });
         })

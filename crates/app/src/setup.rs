@@ -1,6 +1,6 @@
-//! Setting up a recording: permissions, the window to record and the excluded apps.
+//! Setting up a recording: permissions, the windows to record and the excluded apps.
 //!
-//! The screen reads permission status and the window list, and outlines the chosen window.
+//! The screen reads permission status and the window list, and outlines the chosen windows.
 //! Nothing is recorded until the user presses Start.
 
 use std::{any::Any, sync::Arc, time::Duration};
@@ -56,7 +56,8 @@ impl Snapshot {
 /// The user pressed Start, and the session is now being recorded.
 pub struct Started {
     pub live: Arc<LiveRecording>,
-    pub window: AppWindow,
+    /// In the order in which the user chose them.
+    pub windows: Vec<AppWindow>,
 }
 
 pub struct Setup {
@@ -66,11 +67,12 @@ pub struct Setup {
     snapshot: Option<Snapshot>,
     /// `None` until loaded. After an error no window can be chosen.
     blocked: Option<Result<BlockedApps>>,
-    selected: Option<AppWindow>,
+    /// In the order in which the user chose them, which is how they are numbered.
+    selected: Vec<AppWindow>,
     /// Why an earlier choice was dropped.
     deselected: Option<&'static str>,
-    /// The outline on screen, and where it is.
-    outline: Option<(Frame, Box<dyn Any>)>,
+    /// The outlines on screen, and where they are.
+    outlines: Vec<(Frame, Box<dyn Any>)>,
     /// Whether the session is saved as ready.
     is_ready: bool,
     /// Whether a change to `is_ready` is being saved.
@@ -86,7 +88,7 @@ pub struct Setup {
 impl EventEmitter<Started> for Setup {}
 
 impl Setup {
-    /// `is_ready` is how the session was saved. The window chosen then is not known, so
+    /// `is_ready` is how the session was saved. The windows chosen then are not known, so
     /// one has to be chosen again.
     pub fn new(services: Services, id: SessionId, is_ready: bool, cx: &mut Context<Self>) -> Self {
         let store = services.blocked_apps.clone();
@@ -122,9 +124,9 @@ impl Setup {
             id,
             snapshot: None,
             blocked: None,
-            selected: None,
+            selected: Vec::new(),
             deselected: None,
-            outline: None,
+            outlines: Vec::new(),
             is_ready,
             is_saving: false,
             save_problem: None,
@@ -153,7 +155,7 @@ impl Setup {
     /// Brings everything that depends on the snapshot, choice or blocked apps up to date.
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.check_selected();
-        self.update_outline(cx);
+        self.update_outlines(cx);
         self.save_readiness(cx);
         cx.notify();
     }
@@ -163,7 +165,14 @@ impl Setup {
         matches!(&self.blocked, Some(Ok(blocked)) if blocked.exclusion(&window.app).is_none())
     }
 
-    pub fn select(&mut self, id: u32, cx: &mut Context<Self>) {
+    /// Chooses a window, or takes it back if it was chosen.
+    pub fn toggle(&mut self, id: u32, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected.iter().position(|window| window.id == id) {
+            self.selected.remove(index);
+            self.deselected = None;
+            self.changed(cx);
+            return;
+        }
         let window = self
             .snapshot
             .iter()
@@ -171,46 +180,51 @@ impl Setup {
             .find(|window| window.id == id && self.may_select(window));
         // It may have closed, or been excluded, since it was drawn.
         if let Some(window) = window {
-            self.selected = Some(window.clone());
+            self.selected.push(window.clone());
             self.deselected = None;
             self.changed(cx);
         }
     }
 
-    /// Follows the chosen window, and drops it if it is gone or its app is excluded.
+    /// Follows the chosen windows, and drops those that are gone or whose app is excluded.
     fn check_selected(&mut self) {
-        let (Some(selected), Some(snapshot)) = (&self.selected, &self.snapshot) else {
+        let Some(snapshot) = &self.snapshot else {
             return;
         };
-        // macOS can reuse an ID, so the app has to be the same as well.
-        let current = snapshot.windows.iter().find(|window| {
-            window.id == selected.id
-                && window.pid == selected.pid
-                && window.app.bundle_id == selected.app.bundle_id
-        });
-        (self.selected, self.deselected) = match current {
-            None => (None, Some("The window you chose has closed.")),
-            Some(window) if !self.may_select(window) => (
-                None,
-                Some("The window you chose belongs to an app that is now excluded."),
-            ),
-            Some(window) => (Some(window.clone()), None),
-        };
+        let mut selected = Vec::new();
+        for chosen in &self.selected {
+            // macOS can reuse an ID, so the app has to be the same as well.
+            let current = snapshot.windows.iter().find(|window| {
+                window.id == chosen.id
+                    && window.pid == chosen.pid
+                    && window.app.bundle_id == chosen.app.bundle_id
+            });
+            match current {
+                None => self.deselected = Some("A window you chose has closed."),
+                Some(window) if !self.may_select(window) => {
+                    self.deselected =
+                        Some("A window you chose belongs to an app that is now excluded.");
+                }
+                Some(window) => selected.push(window.clone()),
+            }
+        }
+        self.selected = selected;
     }
 
-    fn update_outline(&mut self, cx: &Context<Self>) {
-        let frame = self
-            .selected
-            .as_ref()
-            .filter(|window| window.is_on_screen)
-            .map(|window| window.frame);
-        if self.outline.as_ref().map(|(shown, _)| *shown) == frame {
-            return;
-        }
+    fn update_outlines(&mut self, cx: &Context<Self>) {
         let color = theme::colors(cx).link;
         let color = [color.r, color.g, color.b].map(f64::from);
-        self.outline =
-            frame.and_then(|frame| Some((frame, self.services.system.outline(frame, color)?)));
+        let mut shown = std::mem::take(&mut self.outlines);
+        let on_screen = self.selected.iter().filter(|window| window.is_on_screen);
+        self.outlines = on_screen
+            .filter_map(|window| {
+                let frame = window.frame;
+                match shown.iter().position(|(shown, _)| *shown == frame) {
+                    Some(index) => Some(shown.swap_remove(index)),
+                    None => Some((frame, self.services.system.outline(frame, color)?)),
+                }
+            })
+            .collect();
     }
 
     /// What the user still has to do before recording can start. Empty when ready.
@@ -226,15 +240,18 @@ impl Setup {
         if blocked.is_err() {
             remaining.push("The list of blocked apps has to be readable.".into());
         } else {
-            match &self.selected {
-                None => remaining.push("Choose a window.".into()),
-                Some(window) if !window.is_on_screen => remaining.push(
-                    "Bring the chosen window back on screen. It is minimised, hidden or on \
-                     another desktop."
-                        .into(),
-                ),
-                Some(_) => {}
+            if self.selected.is_empty() {
+                remaining.push("Choose at least one window.".into());
             }
+            let hidden = self.selected.iter().filter(|window| !window.is_on_screen);
+            remaining.extend(hidden.map(|window| {
+                format!(
+                    "Bring “{}” ({}) back on screen, or remove it. It is minimised, hidden or on \
+                     another desktop.",
+                    ui::window_title(window),
+                    window.app.name
+                )
+            }));
         }
         remaining
     }
@@ -297,16 +314,18 @@ impl Setup {
             let snapshot = cx
                 .background_spawn(async move { Snapshot::read(&*system) })
                 .await;
-            let window = this.update(cx, |this, cx| {
+            let windows = this.update(cx, |this, cx| {
+                let chosen = this.selected.len();
                 this.refreshed(snapshot, cx);
-                if this.remaining().is_empty() {
-                    return this.selected.clone();
+                // Never starts with fewer windows than the user was shown.
+                if this.remaining().is_empty() && this.selected.len() == chosen {
+                    return Some(this.selected.clone());
                 }
                 this.is_starting = false;
                 this.changed(cx);
                 None
             });
-            let Ok(Some(window)) = window else {
+            let Ok(Some(windows)) = windows else {
                 return;
             };
             let executor = cx.background_executor().clone();
@@ -320,7 +339,7 @@ impl Setup {
             let shown = this.update(cx, |this, cx| {
                 this.is_starting = false;
                 match started {
-                    Ok(live) => cx.emit(Started { live, window }),
+                    Ok(live) => cx.emit(Started { live, windows }),
                     Err(error) => this.failed_to_start(&error, cx),
                 }
             });
@@ -461,12 +480,13 @@ impl Setup {
 
     fn windows(&self, snapshot: &Snapshot, blocked: &BlockedApps, cx: &Context<Self>) -> Div {
         let colors = theme::colors(cx);
-        let section = section("window", "Window to record").child(
-            div().max_w(px(640.)).text_color(colors.muted).child(text!(
-                "Choose one window. Demonstral outlines it on screen so that you can check \
-                     it is the right one. Nothing on this screen records or takes screenshots."
-            )),
-        );
+        let section =
+            section("window", "Windows to record")
+                .child(div().max_w(px(640.)).text_color(colors.muted).child(text!(
+                "Choose one or more windows, of one app or several. Demonstral outlines them on \
+                 screen so that you can check they are the right ones. Choose a window again to \
+                 remove it. Nothing on this screen records or takes screenshots."
+            )));
         // Without it macOS withholds titles, so windows could not be told apart.
         if snapshot.is_missing(Permission::ScreenRecording) {
             return section.child(text!(
@@ -474,12 +494,12 @@ impl Setup {
             ));
         }
 
-        let selected = self.selected.as_ref().map(|window| window.id);
+        let is_selected = |id| self.selected.iter().any(|window| window.id == id);
         let mut apps: Vec<(&AppWindow, Vec<&AppWindow>)> = Vec::new();
         let mut excluded: Vec<&str> = Vec::new();
         for window in &snapshot.windows {
-            // A minimised window stays listed only if it is the chosen one.
-            if !window.is_on_screen && selected != Some(window.id) {
+            // A minimised window stays listed only if it is chosen.
+            if !window.is_on_screen && !is_selected(window.id) {
                 continue;
             }
             if blocked.exclusion(&window.app).is_some() {
@@ -503,8 +523,8 @@ impl Setup {
         } else {
             div()
                 .id("window-list")
-                .role(Role::RadioGroup)
-                .aria_label("Window to record")
+                .role(Role::Group)
+                .aria_label("Windows to record")
                 .flex()
                 .flex_col()
                 .gap(px(24.))
@@ -517,7 +537,7 @@ impl Setup {
         section
             .children(
                 self.deselected
-                    .map(|reason| ui::notice("deselected", "Choose again", reason, cx)),
+                    .map(|reason| ui::notice("deselected", "Check your choice", reason, cx)),
             )
             .child(list)
             .children((!excluded.is_empty()).then(|| {
@@ -577,14 +597,12 @@ impl Setup {
         let colors = theme::colors(cx);
         let ring = ui::focus_ring(cx);
         let id = window.id;
-        let is_selected = self
-            .selected
-            .as_ref()
-            .is_some_and(|selected| selected.id == id);
+        let index = self.selected.iter().position(|window| window.id == id);
+        let is_selected = index.is_some();
         let title = ui::window_title(window);
         div()
             .id(("window", id as usize))
-            .role(Role::RadioButton)
+            .role(Role::CheckBox)
             .aria_label(format!("{title}, {}", window.app.name))
             .aria_toggled(if is_selected {
                 Toggled::True
@@ -608,16 +626,19 @@ impl Setup {
             .rounded(px(TOKENS.radius.control))
             .cursor_pointer()
             .focus_visible(move |style| style.shadow(ring))
-            .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(id, cx)))
             .debug_selector(move || format!("window-{id}"))
             .child(div().min_w_0().truncate().child(text!(id = "title", title)))
-            .when(is_selected, |row| {
+            .when_some(index, |row, index| {
                 row.child(
                     div()
                         .flex_none()
                         .font_weight(FontWeight::BOLD)
                         .text_color(colors.link)
-                        .child(text!(id = "selected", "Selected")),
+                        .child(text!(
+                            id = "selected",
+                            format!("Selected, window {}", index + 1)
+                        )),
                 )
             })
             .into_any_element()
@@ -632,8 +653,8 @@ impl Setup {
         };
         section("start", "Start recording")
             .child(div().max_w(px(640.)).child(text!(
-                "While recording is active, Demonstral looks at the chosen window about twice a \
-                 second and keeps up to 3 recent frames in memory. This lets it show what was \
+                "While recording is active, Demonstral looks at the chosen window in use about \
+                 twice a second and keeps up to 3 recent frames in memory. This lets it show what was \
                  there before you clicked. Frames that are not used as evidence are never \
                  written to disk. Those that are can show private information, including text \
                  you typed."
@@ -756,7 +777,7 @@ fn name(permission: Permission) -> &'static str {
 fn reason(permission: Permission) -> &'static str {
     match permission {
         Permission::ScreenRecording => {
-            "To take screenshots of the window you choose, and to read window titles. System \
+            "To take screenshots of the windows you choose, and to read window titles. System \
              Settings may call it Screen & System Audio Recording; Demonstral never records audio."
         }
         Permission::Accessibility => {
@@ -764,7 +785,7 @@ fn reason(permission: Permission) -> &'static str {
              what is typed, and to notice password fields so that recording can be suspended."
         }
         Permission::InputMonitoring => {
-            "To notice clicks, drags and scrolling in the window you choose. Demonstral never \
+            "To notice clicks, drags and scrolling in the windows you choose. Demonstral never \
              listens to the keyboard."
         }
     }

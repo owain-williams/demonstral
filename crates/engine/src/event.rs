@@ -37,23 +37,16 @@ impl CapturedText {
 impl Event {
     /// `None` if it was not captured, or was removed.
     pub fn text(&self, which: CapturedText) -> Option<&str> {
-        let (window, target) = match &self.action {
-            Action::Checkpoint { label } => {
-                return label.as_deref().filter(|_| which == CapturedText::Label);
-            }
-            Action::Focus(focus) | Action::TextEntry(focus) => (&focus.window, &focus.target),
-            action => {
-                let on = action.interaction()?;
-                (&on.window, &on.target)
-            }
-        };
-        match (which, target) {
-            (CapturedText::App, _) => window.app.as_deref(),
-            (CapturedText::WindowTitle, _) => window.title.as_deref(),
-            (CapturedText::Label, Target::Accessibility { label, .. }) => {
-                label.as_ref().map(|label| &*label.text)
-            }
-            (CapturedText::Label, Target::Fallback { .. }) => None,
+        if let Action::Checkpoint { label } = &self.action {
+            return label.as_deref().filter(|_| which == CapturedText::Label);
+        }
+        match which {
+            CapturedText::App => self.action.window()?.app.as_deref(),
+            CapturedText::WindowTitle => self.action.window()?.title.as_deref(),
+            CapturedText::Label => match self.action.target()? {
+                Target::Accessibility { label, .. } => label.as_ref().map(|label| &*label.text),
+                Target::Fallback { .. } => None,
+            },
         }
     }
 
@@ -63,27 +56,27 @@ impl Event {
         if self.text(which).is_none() {
             return;
         }
-        let place = match &mut self.action {
+        let (window, target) = match &mut self.action {
             Action::Checkpoint { label } => {
-                *label = replacement;
-                None
+                *label = replacement.clone();
+                (None, None)
             }
             Action::Focus(focus) | Action::TextEntry(focus) => {
-                Some((&mut focus.window, &mut focus.target, replacement))
+                (Some(&mut focus.window), Some(&mut focus.target))
             }
+            Action::WindowChange(to) | Action::ScopeChange(to) => (Some(&mut to.window), None),
             action => action
                 .interaction_mut()
-                .map(|on| (&mut on.window, &mut on.target, replacement)),
+                .map(|on| (&mut on.window, &mut on.target))
+                .unzip(),
         };
-        if let Some((window, target, replacement)) = place {
-            match (which, target) {
-                (CapturedText::App, _) => window.app = replacement,
-                (CapturedText::WindowTitle, _) => window.title = replacement,
-                (CapturedText::Label, Target::Accessibility { label, .. }) => {
-                    *label = replacement.map(|text| Label { text, source: None });
-                }
-                (CapturedText::Label, Target::Fallback { .. }) => {}
+        match (which, window, target) {
+            (CapturedText::App, Some(window), _) => window.app = replacement,
+            (CapturedText::WindowTitle, Some(window), _) => window.title = replacement,
+            (CapturedText::Label, _, Some(Target::Accessibility { label, .. })) => {
+                *label = replacement.map(|text| Label { text, source: None });
             }
+            _ => {}
         }
         if !self.redacted.contains(&which) {
             self.redacted.push(which);
@@ -152,6 +145,18 @@ pub enum Action {
     /// The keyboard focus came to an ordinary field that text can be entered in. Whether
     /// anything was entered, and what, is never observed.
     TextEntry(Box<FocusedControl>),
+    /// The user went on in another selected window.
+    WindowChange(Box<WindowUsed>),
+    /// While recording was suspended, the user chose to have another window recorded too. Says
+    /// nothing about what the window shows.
+    ScopeChange(Box<WindowUsed>),
+}
+
+/// The window that the user went to, or added. Has no images, because nothing was done in it yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowUsed {
+    pub window: WindowContext,
 }
 
 /// The control that got the keyboard focus. Has no images, because those could show what is then
@@ -209,6 +214,14 @@ pub struct WindowContext {
     pub app: Option<String>,
     /// The title at that moment, if there was one.
     pub title: Option<String>,
+    /// Tells the windows of a recording apart: 1 for the first that was selected, and so on.
+    /// Recordings from before there could be several have only the first.
+    #[serde(default = "first")]
+    pub number: u32,
+}
+
+fn first() -> u32 {
+    1
 }
 
 /// The control that was used, told apart by where the information comes from.
@@ -303,13 +316,34 @@ pub enum IncompleteCause {
 }
 
 impl Action {
+    /// The window it happened in, or that it is about. `None` for a checkpoint.
+    pub fn window(&self) -> Option<&WindowContext> {
+        match self {
+            Self::Focus(focus) | Self::TextEntry(focus) => Some(&focus.window),
+            Self::WindowChange(to) | Self::ScopeChange(to) => Some(&to.window),
+            action => action.interaction().map(|on| &on.window),
+        }
+    }
+
+    /// The control it was done to, if it was done to one.
+    pub fn target(&self) -> Option<&Target> {
+        match self {
+            Self::Focus(focus) | Self::TextEntry(focus) => Some(&focus.target),
+            action => action.interaction().map(|on| &on.target),
+        }
+    }
+
     /// What everything done with the pointer has in common. `None` for anything else.
     pub fn interaction(&self) -> Option<&Interaction> {
         match self {
             Self::Click(on) | Self::DoubleClick(on) | Self::RightClick(on) => Some(on),
             Self::Scroll(scroll) => Some(&scroll.on),
             Self::Drag(drag) => Some(&drag.on),
-            Self::Checkpoint { .. } | Self::Focus(_) | Self::TextEntry(_) => None,
+            Self::Checkpoint { .. }
+            | Self::Focus(_)
+            | Self::TextEntry(_)
+            | Self::WindowChange(_)
+            | Self::ScopeChange(_) => None,
         }
     }
 
@@ -318,7 +352,11 @@ impl Action {
             Self::Click(on) | Self::DoubleClick(on) | Self::RightClick(on) => Some(on),
             Self::Scroll(scroll) => Some(&mut scroll.on),
             Self::Drag(drag) => Some(&mut drag.on),
-            Self::Checkpoint { .. } | Self::Focus(_) | Self::TextEntry(_) => None,
+            Self::Checkpoint { .. }
+            | Self::Focus(_)
+            | Self::TextEntry(_)
+            | Self::WindowChange(_)
+            | Self::ScopeChange(_) => None,
         }
     }
 
@@ -353,8 +391,22 @@ impl Action {
             Self::Drag(drag) => drag.instruction(),
             Self::Focus(focus) => format!("Move the focus to {}", focus.target.describe()),
             Self::TextEntry(_) => return None,
+            Self::WindowChange(to) => format!("Switch to {}", to.window.describe()),
+            Self::ScopeChange(to) => format!(
+                "Nothing to do. From here on, {} was recorded too",
+                to.window.describe()
+            ),
         };
         Some(literal(&instruction))
+    }
+}
+
+impl WindowContext {
+    fn describe(&self) -> String {
+        match &self.app {
+            Some(app) => format!("“{app}” (window {} of the recording)", self.number),
+            None => format!("window {} of the recording", self.number),
+        }
     }
 }
 
@@ -455,6 +507,7 @@ mod tests {
             window: WindowContext {
                 app: Some("Fixture".into()),
                 title: None,
+                number: 1,
             },
             target,
             before: none,
@@ -471,7 +524,7 @@ mod tests {
         let json = serde_json::to_value(&action).unwrap();
         let expected = serde_json::json!({
             "kind": "click",
-            "window": {"app": "Fixture", "title": null},
+            "window": {"app": "Fixture", "title": null, "number": 1},
             "target": {
                 "source": "fallback",
                 "at": {"x": 12.5, "y": 40.0},
@@ -632,6 +685,7 @@ mod tests {
             window: WindowContext {
                 app: Some("Fixture".into()),
                 title: Some("Fixture Controls".into()),
+                number: 1,
             },
             target: Target::Accessibility {
                 role: "AXTextField".into(),
@@ -654,7 +708,7 @@ mod tests {
         let json = serde_json::to_value(&event.action).unwrap();
         let expected = serde_json::json!({
             "kind": "textEntry",
-            "window": {"app": "Fixture", "title": "Fixture Controls"},
+            "window": {"app": "Fixture", "title": "Fixture Controls", "number": 1},
             "target": {
                 "source": "accessibility",
                 "role": "AXTextField",
@@ -666,6 +720,42 @@ mod tests {
         event.redact_text(CapturedText::WindowTitle, None);
         assert_eq!(event.text(CapturedText::WindowTitle), None);
         assert_eq!(event.redacted, [CapturedText::WindowTitle]);
+    }
+
+    #[test]
+    fn a_change_of_window_names_the_app_and_leaves_the_title_out() {
+        let used = |number| {
+            Box::new(WindowUsed {
+                window: WindowContext {
+                    app: Some("Preview".into()),
+                    title: Some("Private title".into()),
+                    number,
+                },
+            })
+        };
+        let mut event = Event {
+            id: EventId(1),
+            at_ms: 5,
+            action: Action::WindowChange(used(2)),
+            evidence: Vec::new(),
+            redacted: Vec::new(),
+        };
+        let expected = "Switch to “Preview” (window 2 of the recording)";
+        assert_eq!(event.action.instruction().as_deref(), Some(expected));
+        let added = Action::ScopeChange(used(3)).instruction().unwrap();
+        assert!(added.contains("window 3") && !added.contains("Private"));
+        assert_eq!(event.text(CapturedText::Label), None);
+        event.redact_text(CapturedText::WindowTitle, None);
+        event.redact_text(CapturedText::App, None);
+        let expected = serde_json::json!({
+            "kind": "windowChange",
+            "window": {"app": null, "title": null, "number": 2},
+        });
+        assert_eq!(serde_json::to_value(&event.action).unwrap(), expected);
+        // From before windows were numbered.
+        let old = serde_json::json!({"app": "Notes", "title": null});
+        let old: WindowContext = serde_json::from_value(old).unwrap();
+        assert_eq!(old.number, 1);
     }
 
     #[test]

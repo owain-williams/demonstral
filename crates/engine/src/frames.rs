@@ -53,6 +53,8 @@ pub struct Finished {
 /// What a button was pressed on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Held {
+    /// The window it is in.
+    pub scope: Scope,
     pub button: Button,
     /// macOS counts this press as the second of a double-click.
     pub is_second: bool,
@@ -65,8 +67,10 @@ pub struct Held {
 /// A button is down, or a scroll is being looked at.
 struct Pressed {
     at_ms: u64,
-    scope: Scope,
-    before: Chosen,
+    /// The last frame from before it of each window. Only a look can tell which one was pressed.
+    before: Vec<Arc<Frame>>,
+    /// Why there is no image from before it, if none of them shows its window.
+    missing: NoImage,
     is_scroll: bool,
     /// Known once it was looked at.
     held: Option<Held>,
@@ -144,34 +148,29 @@ impl Frames {
         self.problem = Some(reason);
     }
 
-    /// A button was pressed. Keeps the last frame from before that.
-    pub fn press(&mut self, at_ms: u64, scope: Scope) {
-        self.begin(at_ms, scope, false);
+    /// A button was pressed. Keeps the last frame of each window from before that.
+    pub fn press(&mut self, at_ms: u64) {
+        self.begin(at_ms, false);
     }
 
     /// The same for the start of a scroll.
-    pub fn press_to_scroll(&mut self, at_ms: u64, scope: Scope) {
-        self.begin(at_ms, scope, true);
+    pub fn press_to_scroll(&mut self, at_ms: u64) {
+        self.begin(at_ms, true);
     }
 
-    fn begin(&mut self, at_ms: u64, scope: Scope, is_scroll: bool) {
-        let before = self
-            .samples
-            .iter()
-            .rev()
-            .find(|frame| {
-                frame.shot.scope == scope
-                    && frame.taken_until_ms < at_ms
-                    && at_ms - frame.taken_from_ms <= BEFORE
-            })
-            .cloned();
+    fn begin(&mut self, at_ms: u64, is_scroll: bool) {
+        let mut before: Vec<Arc<Frame>> = Vec::new();
+        for frame in self.samples.iter().rev() {
+            let is_in_time = frame.taken_until_ms < at_ms && at_ms - frame.taken_from_ms <= BEFORE;
+            let is_known = before.iter().any(|on| on.shot.scope == frame.shot.scope);
+            if is_in_time && !is_known {
+                before.push(frame.clone());
+            }
+        }
         self.pressed = Some(Pressed {
             at_ms,
-            scope,
-            before: before.map_or_else(
-                || Chosen::Unavailable(self.problem.unwrap_or(NoImage::NotInTime)),
-                Chosen::Captured,
-            ),
+            before,
+            missing: self.problem.unwrap_or(NoImage::NotInTime),
             is_scroll,
             held: None,
             drag: None,
@@ -189,6 +188,7 @@ impl Frames {
     pub fn hold(&mut self, at_ms: u64, held: Held) -> Option<Finished> {
         let is_second = held.is_second;
         if let Some(pressed) = self.pressed.as_mut().filter(|p| p.at_ms == at_ms) {
+            pressed.before.retain(|on| on.shot.scope == held.scope);
             pressed.held = Some(held);
         }
         let click = self.awaiting.as_ref();
@@ -277,8 +277,8 @@ impl Frames {
         };
         self.awaiting = Some(Awaiting {
             at_ms,
-            scope: pressed.scope,
-            before: pressed.before,
+            scope: held.scope,
+            before: pressed.before(held.scope),
             released_ms,
             window: held.window,
             target: held.target,
@@ -298,6 +298,7 @@ impl Frames {
         at_ms: u64,
         end_ms: u64,
         extent: Extent,
+        scope: Scope,
         window: WindowContext,
         target: Target,
     ) -> Vec<Finished> {
@@ -310,8 +311,8 @@ impl Frames {
         };
         self.awaiting = Some(Awaiting {
             at_ms,
-            scope: pressed.scope,
-            before: pressed.before,
+            scope,
+            before: pressed.before(scope),
             released_ms: end_ms,
             window,
             target,
@@ -479,14 +480,14 @@ impl Frames {
             awaiting.cut_scroll_short(at_ms, CutShort::BrokeOff);
             awaiting.finish(Chosen::Unavailable(reason))
         });
-        let dragged = pressed.and_then(|pressed| {
-            let (held, mut drag) = (pressed.held?, pressed.drag?);
+        let dragged = pressed.and_then(|mut pressed| {
+            let (held, mut drag) = (pressed.held.take()?, pressed.drag.take()?);
             drag.cut_short.get_or_insert(CutShort::BrokeOff);
             Some(Finished {
                 at_ms: pressed.at_ms,
                 window: held.window,
                 target: held.target,
-                before: pressed.before,
+                before: pressed.before(held.scope),
                 after: Chosen::Unavailable(reason),
                 gesture: drag.finish(held.button),
             })
@@ -514,6 +515,19 @@ impl Frames {
             .filter(|(first, second)| awaiting.is_after(first) && awaiting.is_after(second))
             .find(|(first, second)| first.shot == second.shot)
             .map(|(_, second)| second.clone());
+    }
+}
+
+impl Pressed {
+    /// The image from before it, if there is one of the window that it was in. One of another
+    /// window never counts.
+    fn before(&self, scope: Scope) -> Chosen {
+        let mut before = self.before.iter();
+        before
+            .find(|frame| frame.shot.scope == scope)
+            .map_or(Chosen::Unavailable(self.missing), |frame| {
+                Chosen::Captured(frame.clone())
+            })
     }
 }
 
@@ -600,8 +614,9 @@ mod tests {
     }
 
     fn press(frames: &mut Frames, at: u64, button: Button, is_second: bool) -> Option<Finished> {
-        frames.press(at, WINDOW);
+        frames.press(at);
         let held = Held {
+            scope: WINDOW,
             button,
             is_second,
             window: window(),
@@ -621,6 +636,7 @@ mod tests {
         WindowContext {
             app: Some("Fixture".into()),
             title: None,
+            number: 1,
         }
     }
 
@@ -930,9 +946,9 @@ mod tests {
     }
 
     fn start_scroll(frames: &mut Frames, at: u64) -> Vec<Finished> {
-        frames.press_to_scroll(at, WINDOW);
+        frames.press_to_scroll(at);
         let extent = Extent::new(0.0, 10.0);
-        frames.scroll(at, at, extent, window(), target())
+        frames.scroll(at, at, extent, WINDOW, window(), target())
     }
 
     #[test]
@@ -996,7 +1012,7 @@ mod tests {
             for is_early in [false, true] {
                 let mut frames = Frames::default();
                 let finished = if is_early {
-                    frames.press_to_scroll(1000, WINDOW);
+                    frames.press_to_scroll(1000);
                     assert_eq!(frames.missed(at), None);
                     start_scroll(&mut frames, 1000).pop()
                 } else {
@@ -1026,7 +1042,7 @@ mod tests {
     #[test]
     fn a_scroll_does_not_explain_that_the_focus_moved() {
         let mut frames = Frames::default();
-        frames.press_to_scroll(1000, WINDOW);
+        frames.press_to_scroll(1000);
         assert!(!frames.explains_focus(950, 1050));
         start_scroll(&mut frames, 1000);
         assert!(!frames.explains_focus(950, 1050));

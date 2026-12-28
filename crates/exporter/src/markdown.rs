@@ -286,6 +286,15 @@ fn describe(action: &Action) -> String {
         Action::Checkpoint { label } => {
             return format!("Checkpoint, label {}.", quote(label));
         }
+        Action::WindowChange { app, window } => {
+            return format!("Change to {window}, in app {}.", quote(app));
+        }
+        Action::ScopeChange { app, window } => {
+            return format!(
+                "Another window was added to the recording: {window}, in app {}.",
+                quote(app)
+            );
+        }
         Action::Click {
             app,
             window,

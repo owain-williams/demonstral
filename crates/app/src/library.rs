@@ -33,7 +33,7 @@ pub fn recording_availability() -> &'static str {
     match capture_support() {
         CaptureSupport::PointerAndFocus => {
             "This build records clicks, double-clicks, right-clicks, scrolling and dragging, with \
-             screenshots of the chosen window. It marks where text may have been entered, but never \
+             screenshots of the chosen windows. It marks where text may have been entered, but never \
              records what is typed."
         }
     }

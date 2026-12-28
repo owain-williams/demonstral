@@ -10,11 +10,11 @@ use demonstral_platform::{Found, Input, Missed};
 use demonstral_storage::{LiveRecording, Press, Refused};
 use gpui::BackgroundExecutor;
 
+use crate::scope::Windows;
+
 pub struct Capture {
     live: Arc<LiveRecording>,
-    /// The name of the app being recorded.
-    app: String,
-    scope: Scope,
+    windows: Windows,
     executor: BackgroundExecutor,
     /// The press under way, until the button is released.
     pressed: Option<Pressed>,
@@ -28,8 +28,9 @@ struct Pressed {
     place: Place,
 }
 
-/// What was found in the chosen window.
+/// What was found in one of the chosen windows.
 struct Inside {
+    scope: Scope,
     window: WindowContext,
     target: Target,
     place: Place,
@@ -38,16 +39,10 @@ struct Inside {
 type Look<'a> = &'a mut dyn FnMut() -> Found;
 
 impl Capture {
-    pub fn new(
-        live: Arc<LiveRecording>,
-        app: String,
-        scope: Scope,
-        executor: BackgroundExecutor,
-    ) -> Self {
+    pub fn new(live: Arc<LiveRecording>, windows: Windows, executor: BackgroundExecutor) -> Self {
         Self {
             live,
-            app,
-            scope,
+            windows,
             executor,
             pressed: None,
             ignores_scroll: false,
@@ -122,17 +117,22 @@ impl Capture {
         look: Look,
     ) -> Option<Pressed> {
         // Before looking: what is clicked during a pause is none of our business.
-        let Some(press) = self.live.press(at, self.scope) else {
+        let Some(press) = self.live.press(at) else {
             // Unless it was made while recording, this marks nothing.
             self.missed_one(at, IncompleteCause::NotInTime);
             return None;
         };
         let Inside {
+            scope,
             window,
             target,
             place,
         } = self.look(at, look)?;
+        if !self.enter(press, at, &window) {
+            return None;
+        }
         let held = Held {
+            scope,
             button,
             is_second,
             window,
@@ -156,18 +156,52 @@ impl Capture {
 
     /// A scroll begins, or goes on after recording broke off.
     fn scroll(&mut self, from: Instant, until: Instant, extent: Extent, look: Look) {
-        let Some(press) = self.live.press_to_scroll(from, self.scope) else {
+        let Some(press) = self.live.press_to_scroll(from) else {
             self.missed_one(from, IncompleteCause::NotInTime);
             return;
         };
-        let Some(Inside { window, target, .. }) = self.look(from, look) else {
+        let Some(Inside {
+            scope,
+            window,
+            target,
+            ..
+        }) = self.look(from, look)
+        else {
             // If recording was suspended, the rest is not looked at anyway.
             self.ignores_scroll = self.live.interval().is_some();
             return;
         };
-        match self.live.scroll(press, until, extent, window, target) {
+        if !self.enter(press, from, &window) {
+            return;
+        }
+        let scrolled = self
+            .live
+            .scroll(press, until, extent, scope, window, target);
+        match scrolled {
             Ok(()) | Err(Refused::QueueFull) => self.save(),
             Err(Refused::NotRecording) => self.missed_one(from, IncompleteCause::NotInTime),
+        }
+    }
+
+    /// If the press or scroll at `at` was in another window than the last one, records that first.
+    /// Returns whether recording still goes on.
+    fn enter(&self, press: Press, at: Instant, window: &WindowContext) -> bool {
+        match self.live.enter_by_press(press, window, self.executor.now()) {
+            Ok(has_entered) => {
+                if has_entered {
+                    self.save();
+                }
+                true
+            }
+            Err(refused) => {
+                self.live.forget_press();
+                if refused == Refused::NotRecording {
+                    self.missed_one(at, IncompleteCause::NotInTime);
+                }
+                // If too much is waiting, that is marked already.
+                self.save();
+                false
+            }
         }
     }
 
@@ -175,19 +209,21 @@ impl Capture {
     fn look(&self, at: Instant, look: Look) -> Option<Inside> {
         match look() {
             Found::Inside {
+                window: id,
                 title,
                 target,
                 place,
-            } => {
-                return Some(Inside {
-                    window: WindowContext {
-                        app: Some(self.app.clone()),
-                        title,
-                    },
-                    target,
-                    place,
-                });
-            }
+            } => match self.windows.context(id, title) {
+                Some(window) => {
+                    return Some(Inside {
+                        scope: Scope::Window(id),
+                        window,
+                        target,
+                        place,
+                    });
+                }
+                None => debug_assert!(false, "only chosen windows are looked at"),
+            },
             Found::Elsewhere => {}
             Found::Unsafe(surroundings) => {
                 // Does not wait for the guard to notice.

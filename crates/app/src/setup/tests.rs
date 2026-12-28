@@ -91,9 +91,10 @@ impl Screen {
         self.cx.run_until_parked();
     }
 
-    fn selected(&self) -> Option<u32> {
-        self.setup
-            .read_with(&self.cx, |setup, _| Some(setup.selected.as_ref()?.id))
+    fn selected(&self) -> Vec<u32> {
+        self.setup.read_with(&self.cx, |setup, _| {
+            setup.selected.iter().map(|window| window.id).collect()
+        })
     }
 
     fn remaining(&self) -> Vec<String> {
@@ -109,12 +110,12 @@ impl Screen {
 #[gpui::test]
 fn choosing_a_window_makes_the_draft_ready_and_outlines_it(cx: &mut TestAppContext) {
     let mut screen = Screen::new(cx);
-    assert_eq!(screen.remaining(), ["Choose a window."]);
+    assert_eq!(screen.remaining(), ["Choose at least one window."]);
     assert_eq!(screen.saved_state(), SessionState::Draft);
     assert!(screen.mac.outlines().is_empty());
 
     screen.click("window-1");
-    assert_eq!(screen.selected(), Some(1));
+    assert_eq!(screen.selected(), [1]);
     assert!(screen.remaining().is_empty());
     assert_eq!(screen.saved_state(), SessionState::Ready);
     let frame = screen.mac.state().windows[0].frame;
@@ -126,21 +127,63 @@ fn choosing_a_window_makes_the_draft_ready_and_outlines_it(cx: &mut TestAppConte
     assert_eq!(screen.mac.outlines(), [Frame { x: 500., ..frame }]);
     screen.mac.state().windows.remove(0);
     screen.wait_for_refresh();
-    assert_eq!(screen.selected(), None);
+    assert!(screen.selected().is_empty());
     assert!(screen.mac.outlines().is_empty());
     assert_eq!(screen.saved_state(), SessionState::Draft);
 }
 
 #[gpui::test]
-fn only_one_window_is_chosen_at_a_time(cx: &mut TestAppContext) {
+fn several_windows_of_one_or_more_apps_can_be_chosen_and_removed(cx: &mut TestAppContext) {
     let mut screen = Screen::new(cx);
-    let other = window(9, "com.apple.Notes", "Notes", "Ideas");
-    screen.mac.state().windows.push(other.clone());
+    let ideas = window(9, "com.apple.Notes", "Notes", "Ideas");
+    let page = window(5, "com.apple.Safari", "Safari", "Booking");
+    let more = [ideas.clone(), page.clone()];
+    screen.mac.state().windows.extend(more);
+    screen.wait_for_refresh();
+    for selector in ["window-9", "window-1", "window-5"] {
+        screen.click(selector);
+    }
+    assert_eq!(screen.selected(), [9, 1, 5]);
+    let shopping = screen.mac.state().windows[0].frame;
+    assert_eq!(screen.mac.outlines(), [ideas.frame, shopping, page.frame]);
+
+    screen.click("window-1");
+    assert_eq!(screen.selected(), [9, 5]);
+    assert_eq!(screen.mac.outlines(), [ideas.frame, page.frame]);
+    assert_eq!(screen.saved_state(), SessionState::Ready);
+
+    // One that closes is dropped, and the others stay.
+    screen.mac.state().windows.retain(|window| window.id != 9);
+    screen.wait_for_refresh();
+    assert_eq!(screen.selected(), [5]);
+    assert_eq!(screen.mac.outlines(), [page.frame]);
+    let reason = screen
+        .setup
+        .read_with(&screen.cx, |setup, _| setup.deselected);
+    assert_eq!(reason, Some("A window you chose has closed."));
+    screen.click("window-5");
+    assert!(screen.selected().is_empty());
+    assert_eq!(screen.saved_state(), SessionState::Draft);
+}
+
+#[gpui::test]
+fn starting_never_leaves_out_a_window_that_has_just_closed(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(cx);
+    let page = window(5, "com.apple.Safari", "Safari", "Booking");
+    screen.mac.state().windows.push(page);
     screen.wait_for_refresh();
     screen.click("window-1");
-    screen.click("window-9");
-    assert_eq!(screen.selected(), Some(9));
-    assert_eq!(screen.mac.outlines(), [other.frame]);
+    screen.click("window-5");
+    screen.mac.state().windows.remove(0);
+    screen.click("start");
+    assert_eq!(screen.selected(), [5]);
+    assert_eq!(screen.saved_state(), SessionState::Ready, "not started");
+    screen.click("start");
+    assert_eq!(
+        screen.saved_state(),
+        SessionState::Interrupted,
+        "nobody took it over"
+    );
 }
 
 #[gpui::test]
@@ -149,7 +192,7 @@ fn a_window_that_is_not_on_screen_has_to_come_back(cx: &mut TestAppContext) {
     screen.click("window-1");
     screen.mac.state().windows[0].is_on_screen = false;
     screen.wait_for_refresh();
-    assert_eq!(screen.selected(), Some(1));
+    assert_eq!(screen.selected(), [1]);
     assert_eq!(screen.remaining().len(), 1);
     assert!(screen.mac.outlines().is_empty());
     assert_eq!(screen.saved_state(), SessionState::Draft);
@@ -164,7 +207,7 @@ fn a_reused_window_id_is_not_mistaken_for_the_chosen_window(cx: &mut TestAppCont
     screen.click("window-1");
     screen.mac.state().windows[0].pid = 101;
     screen.wait_for_refresh();
-    assert_eq!(screen.selected(), None);
+    assert!(screen.selected().is_empty());
 }
 
 #[gpui::test]
@@ -234,8 +277,8 @@ fn excluded_and_own_windows_cannot_be_chosen(cx: &mut TestAppContext) {
         // Not even by a click that was already on its way.
         screen
             .setup
-            .update(&mut screen.cx, |setup, cx| setup.select(id, cx));
-        assert_eq!(screen.selected(), None);
+            .update(&mut screen.cx, |setup, cx| setup.toggle(id, cx));
+        assert!(screen.selected().is_empty());
     }
     assert!(
         !screen.shows("unblock-0"),
@@ -248,7 +291,7 @@ fn a_blocked_app_stays_blocked_until_it_is_unblocked(cx: &mut TestAppContext) {
     let mut screen = Screen::new(cx);
     screen.click("window-1");
     screen.click("block-com.apple.Notes");
-    assert_eq!(screen.selected(), None);
+    assert!(screen.selected().is_empty());
     assert!(screen.mac.outlines().is_empty());
     assert!(!screen.shows("window-1"));
     assert_eq!(screen.saved_state(), SessionState::Draft);
@@ -257,7 +300,7 @@ fn a_blocked_app_stays_blocked_until_it_is_unblocked(cx: &mut TestAppContext) {
     assert!(!screen.shows("window-1"));
     screen.click("unblock-0");
     screen.click("window-1");
-    assert_eq!(screen.selected(), Some(1));
+    assert_eq!(screen.selected(), [1]);
 }
 
 #[gpui::test]
@@ -270,8 +313,8 @@ fn nothing_can_be_chosen_while_the_blocked_apps_are_unreadable(cx: &mut TestAppC
     assert!(!screen.shows("window-1"));
     screen
         .setup
-        .update(&mut screen.cx, |setup, cx| setup.select(1, cx));
-    assert_eq!(screen.selected(), None);
+        .update(&mut screen.cx, |setup, cx| setup.toggle(1, cx));
+    assert!(screen.selected().is_empty());
     assert_eq!(screen.saved_state(), SessionState::Draft);
 }
 
@@ -281,6 +324,6 @@ fn a_session_saved_as_ready_needs_a_window_again(cx: &mut TestAppContext) {
     screen.click("window-1");
     assert_eq!(screen.saved_state(), SessionState::Ready);
     screen.reopen();
-    assert_eq!(screen.remaining(), ["Choose a window."]);
+    assert_eq!(screen.remaining(), ["Choose at least one window."]);
     assert_eq!(screen.saved_state(), SessionState::Draft);
 }

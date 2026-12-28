@@ -80,6 +80,15 @@ pub fn facts(event: &Event) -> Vec<Fact> {
                 Fact::captured("Label", event, label, "No label", str::to_owned),
             ];
         }
+        Action::WindowChange(_) => return window_facts("Window change", event, time),
+        Action::ScopeChange(_) => {
+            let mut facts = window_facts("Scope change", event, time);
+            facts.push(Fact::text(
+                "Added",
+                "By you, with “Add this window”. Nothing in this window was captured before.",
+            ));
+            return facts;
+        }
         Action::Click(on) => ("Click", &on.target),
         Action::DoubleClick(on) => ("Double-click", &on.target),
         Action::RightClick(on) => ("Right-click", &on.target),
@@ -88,14 +97,9 @@ pub fn facts(event: &Event) -> Vec<Fact> {
         Action::Focus(focus) => ("Focus change", &focus.target),
         Action::TextEntry(field) => ("Text entry", &field.target),
     };
-    let app = CapturedText::App;
-    let title = CapturedText::WindowTitle;
     let mut facts = vec![Fact::text("Action", action), time];
     facts.extend(course(&event.action));
-    facts.extend([
-        Fact::captured("App", event, app, "Not available", str::to_owned),
-        Fact::captured("Window", event, title, "Untitled window", str::to_owned),
-    ]);
+    facts.extend(window(event));
     match target {
         Target::Accessibility {
             role,
@@ -155,6 +159,24 @@ pub fn facts(event: &Event) -> Vec<Fact> {
              show it.",
         ));
     }
+    facts
+}
+
+/// The window that something happened in.
+fn window(event: &Event) -> [Fact; 2] {
+    let (app, title) = (CapturedText::App, CapturedText::WindowTitle);
+    [
+        Fact::captured("App", event, app, "Not available", str::to_owned),
+        Fact::captured("Window", event, title, "Untitled window", str::to_owned),
+    ]
+}
+
+/// Includes the number that the window has in the export.
+fn window_facts(action: &'static str, event: &Event, time: Fact) -> Vec<Fact> {
+    let mut facts = vec![Fact::text("Action", action), time];
+    facts.extend(window(event));
+    let number = event.action.window().map(|window| window.number);
+    facts.extend(number.map(|number| Fact::text("Window number", number.to_string())));
     facts
 }
 
@@ -234,6 +256,8 @@ pub fn no_images(event: &Event) -> Option<&'static str> {
         | Action::Drag(_) => None,
         Action::Checkpoint { .. } => Some("No image is recorded for a checkpoint."),
         Action::Focus(_) => Some("No image is recorded for a change of focus."),
+        Action::WindowChange(_) => Some("No image is recorded for a change of window."),
+        Action::ScopeChange(_) => Some("No image is recorded when a window is added."),
         Action::TextEntry(_) => {
             Some("No image is recorded for a text entry, because it could show what was typed.")
         }
@@ -465,6 +489,7 @@ mod tests {
                 window: WindowContext {
                     app: Some("Fixture".into()),
                     title: Some("Fixture Controls".into()),
+                    number: 1,
                 },
                 target,
                 before: none,
@@ -513,6 +538,36 @@ mod tests {
         ];
         let facts: Vec<_> = facts.iter().map(|fact| (fact.name, &*fact.value)).collect();
         assert_eq!(facts, expected);
+    }
+
+    #[test]
+    fn changes_of_window_and_scope_name_the_window_and_say_why_there_is_no_image() {
+        let mut event = event(Target::Fallback {
+            at: Point { x: 1., y: 2. },
+            secure_field_check: SecureFieldCheck::Unavailable,
+        });
+        let mut window = event.action.window().unwrap().clone();
+        window.number = 2;
+        let used = Box::new(demonstral_engine::WindowUsed { window });
+        for (action, name) in [
+            (Action::WindowChange(used.clone()), "Window change"),
+            (Action::ScopeChange(used), "Scope change"),
+        ] {
+            event.action = action;
+            let facts = facts(&event);
+            let values: Vec<_> = facts.iter().map(|fact| (fact.name, &*fact.value)).collect();
+            assert_eq!(
+                values[..5],
+                [
+                    ("Action", name),
+                    ("Recorded at", "0:04.2"),
+                    ("App", "Fixture"),
+                    ("Window", "Fixture Controls"),
+                    ("Window number", "2"),
+                ]
+            );
+            assert!(no_images(&event).is_some());
+        }
     }
 
     #[test]
