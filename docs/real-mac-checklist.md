@@ -99,11 +99,12 @@ Record Fixture Controls with all three permissions on, unless the item says othe
 | AS-13 | Minimising the chosen window, hiding its app and going to another desktop each suspend, and returning resumes | not yet verified | | | | |
 | AS-14 | After Pause, leaving the chosen window and returning does not resume. The same after pressing Pause during a suspension for another window | not yet verified | | | | |
 | AS-15 | Pressing Resume in Demonstral's main window after a pause shows "Suspended" until the chosen window is active | not yet verified | | | | |
-| AS-16 | While the app of the chosen window is frozen (`kill -STOP` its process, then `-CONT`), recording is suspended | not yet verified | | | | |
+| AS-16 | While the app of the chosen window is frozen (`kill -STOP` its process, then `-CONT`), recording is suspended because the window can't be confirmed, and it resumes by itself afterwards. Try about one second and about ten | not yet verified | | | | |
 | AS-17 | After locking and unlocking the screen, and after sleep, note the state and whether Resume works | not yet verified | | | | |
-| AS-18 | Opening Spotlight, Notification Center and a macOS password prompt: note whether each suspends | not yet verified | | | | |
+| AS-18 | Opening Spotlight over the chosen window and typing in it suspends, and closing it resumes. The same with a password manager's quick-access panel or another launcher, if installed, and with a macOS password prompt, which may need Resume. Note what Notification Center does | not yet verified | | | | |
 | AS-19 | After all of these, `journal.jsonl` holds only times and reasons, with no app name, window title or typed text | not yet verified | | | | |
 | AS-20 | VoiceOver reads the explanation in the main window and the panel, in light and dark every explanation fits, and Pause or Resume and Stop stay visible | not yet verified | | | | |
+| AS-21 | Ordinary use of a page in Safari and in Chrome, including typing in an ordinary field and clicking where nothing takes focus, stays "Recording" | not yet verified | | | | |
 
 ## Fixture app
 

@@ -40,7 +40,7 @@ use journal::JOURNAL_FILE;
 pub use blocked_apps::BlockedAppsStore;
 pub use error::{Error, Result};
 pub use journal::{Asset, Journal, MissingAsset};
-pub use live::{CannotResume, LiveRecording, Observation, Refused, Status};
+pub use live::{CHECK_LIMIT, CannotResume, LiveRecording, Observation, Refused, Status};
 pub use recording::Recording;
 
 const ASSETS_DIR: &str = "assets";

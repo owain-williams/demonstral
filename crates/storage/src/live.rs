@@ -18,7 +18,7 @@ use crate::{Error, Recording};
 /// Observations that may wait to be saved. Beyond this, more are refused.
 const QUEUE: usize = 64;
 /// How long recording may go on without a new check of the surroundings.
-const CHECK_LIMIT: Duration = Duration::from_secs(1);
+pub const CHECK_LIMIT: Duration = Duration::from_secs(1);
 
 /// An interaction and its evidence, on the way to being saved.
 #[derive(Debug)]

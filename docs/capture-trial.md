@@ -42,7 +42,7 @@ Bindings are the `objc2` family at 0.3.2 (`objc2` itself at 0.6), which GPUI alr
 | Secure field | `AXSubrole` is `AXSecureTextField`, on the clicked element and on `AXFocusedUIElement` after an `AXFocusedUIElementChanged` notification | `objc2-application-services` | Accessibility |
 | System secure input | `IsSecureEventInputEnabled` (Carbon), polled | One `extern "C"` declaration | None |
 | Menu, sheet and dialog ownership | Find the new window in the window list, hit-test its centre, follow `AXParent` to an `AXWindow` and compare that with the selected one | `objc2-application-services` | Accessibility |
-| Active window | `NSWorkspace.frontmostApplication`, then `AXFocusedWindow` | `objc2-app-kit`, `objc2-application-services` | Accessibility for the window |
+| Active window | `NSWorkspace.frontmostApplication`, then `AXFocusedWindow`. A panel such as Spotlight can take the keyboard without its app coming to the front, so the system-wide `AXFocusedUIElement` (or `AXFocusedApplication`, if nothing has focus) must also belong to the app | `objc2-app-kit`, `objc2-application-services` | Accessibility for the window |
 | Permission revoked | Poll the three checks above. Also treat a disabled tap, a tap-disabled event, an accessibility `APIDisabled` error and ScreenCaptureKit error -3801 as revocation | As above | None |
 
 The recorder uses the window list, accessibility, secure input and permission rows today, by polling rather than notifications, to suspend itself (`crates/platform/src/watcher.rs`). It treats every menu, sheet and dialog as unknown ownership for now.

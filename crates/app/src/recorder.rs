@@ -9,9 +9,9 @@ use std::{
 };
 
 use demonstral_engine::{InvalidTransition, PauseReason, SessionState, SuspendReason};
-use demonstral_platform::AppWindow;
+use demonstral_platform::{AppWindow, Watcher};
 use demonstral_policy::Surroundings;
-use demonstral_storage::{CannotResume, LiveRecording, SessionId, Status};
+use demonstral_storage::{CHECK_LIMIT, CannotResume, LiveRecording, SessionId, Status};
 use gpui::{
     AnyElement, App, BackgroundExecutor, Bounds, Context, Div, Entity, EventEmitter, FocusHandle,
     FontWeight, Pixels, SharedString, Size, Subscription, Task, TitlebarOptions, Window,
@@ -30,6 +30,10 @@ use crate::{
 const TICK: Duration = Duration::from_millis(250);
 /// The pause between two looks at what surrounds the chosen window.
 const LOOK: Duration = Duration::from_millis(100);
+// The time without a check runs from the start of one look to the end of the next. Two slow
+// ones must fit, or the watchdog would demand Resume for an app that is only slow.
+const _: () =
+    assert!(2 * Watcher::LIMIT.as_millis() + LOOK.as_millis() + 150 <= CHECK_LIMIT.as_millis(),);
 /// Distance between the panel and the edges of the display.
 const MARGIN: f32 = 24.;
 const PANEL_WIDTH: f32 = 320.;

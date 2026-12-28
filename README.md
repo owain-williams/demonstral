@@ -98,12 +98,12 @@ Closing the panel, closing the main window or quitting stops the recording and s
 
 ### Automatic suspension
 
-About ten times a second, Demonstral checks the permissions, whether the chosen window still exists and is the active one, whether a password field has focus in its app, and whether macOS is protecting what is typed. It asks only the chosen window's own app, and it keeps none of what it sees except a time and one of these reasons:
+About ten times a second, Demonstral checks the permissions, whether the chosen window still exists and is the active one, whether a password field has focus in its app, and whether macOS is protecting what is typed. It asks only the chosen window's own app, apart from asking macOS which process has the keyboard, and it keeps none of what it sees except a time and one of these reasons:
 
 | Reason | Goes on |
 |---|---|
 | Another window is active, including Demonstral's own | By itself, on return to the chosen window |
-| It cannot be confirmed which window is active, or a menu, sheet or dialog is open | By itself, on return to the chosen window |
+| It cannot be confirmed which window is active, a panel such as Spotlight has the keyboard, the app does not reply, or a menu, sheet or dialog is open | By itself, on return to the chosen window |
 | A permission was turned off | After Resume |
 | The chosen window closed | After Resume, if the same window comes back |
 | A password field has focus | After Resume |
@@ -116,7 +116,8 @@ A recording starts out suspended when Demonstral's own window is in front, until
 
 Known limits:
 
-- **None of this has been tried with Accessibility allowed on a real Mac**, so far only with synthetic input. See AS-01 to AS-20 in the checklist.
+- **None of this has been tried with Accessibility allowed on a real Mac**, so far only with synthetic input. See AS-01 to AS-21 in the checklist.
+- Another app's panel is noticed when it takes the keyboard. One that floats above the chosen window without taking it does not suspend, so capture will have to check which window each click lands in.
 - Something shorter than the time between two checks can be missed. Capture, once it exists, has to make its own check for each interaction.
 - The chosen window is recognised by its position, because macOS offers no public way to match a window ID to its accessibility element. If two windows of an app are in exactly the same place, recording stays suspended until one is moved.
 - macOS may keep reporting an old permission status until Demonstral is reopened.

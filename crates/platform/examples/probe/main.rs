@@ -182,7 +182,7 @@ impl Probe {
         let application = permissions.accessibility.then(|| Element::application(pid));
         let window = application
             .as_ref()
-            .and_then(|application| application.window_with_frame(selected.frame));
+            .and_then(|application| application.window_with_frame(selected.frame).ok()?);
         Self {
             pid,
             selected,
@@ -546,7 +546,7 @@ fn describe(element: &Element) -> String {
             Some(format!("{text:?} from {}", attribute.name()))
         })
         .unwrap_or_else(|| "none".into());
-    let bounds = element.frame().map_or_else(|| "unavailable".into(), rect);
+    let bounds = element.frame().map_or_else(|_| "unavailable".into(), rect);
     format!("role {role}, label {label}, bounds {bounds}")
 }
 
