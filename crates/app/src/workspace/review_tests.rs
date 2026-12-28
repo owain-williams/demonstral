@@ -568,3 +568,138 @@ fn long_text_is_shown_in_full(cx: &mut TestAppContext) {
     let at = rationale.find('X').unwrap();
     assert!(at > 0 && at < text.trim().len(), "{at}");
 }
+
+/// Two clicks that share the image from before the second, and one without images.
+fn sharing_clicks() -> Fixture {
+    Fixture::new(|recording| {
+        let origin = ScreenPoint { x: 0., y: 0. };
+        let [first, shared, last] = [(900, 10), (1500, 20), (2500, 30)]
+            .map(|(at_ms, shows)| screenshot(recording, at_ms, origin, 1., shows));
+        let [first, shared, last] = [first, shared, last].map(Image::Captured);
+        record_click(recording, 1000, button(), first, shared);
+        record_click(recording, 2000, button(), shared, last);
+        let none = Image::Unavailable(NoImage::NotInTime);
+        record_click(recording, 3000, button(), none, none);
+    })
+}
+
+fn assets(fixture: &Fixture) -> Vec<String> {
+    let files = fs::read_dir(fixture.dir().join("assets")).unwrap();
+    let mut names: Vec<_> = files
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[gpui::test]
+fn deleting_a_step_asks_first_and_then_removes_its_evidence(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let before = fixture.journal();
+    let (_, window) = fixture.open(cx);
+    click("delete-step", window);
+    let (title, detail) = window.pending_prompt().unwrap();
+    assert_eq!(title, "Delete step-001?");
+    for part in [
+        "cannot be undone",
+        "Demonstral's storage",
+        "backups",
+        "forensics",
+    ] {
+        assert!(detail.contains(part), "{part}");
+    }
+    window.simulate_prompt_answer("Cancel");
+    wait_for_save(window);
+    assert_eq!(fixture.workflow().steps().len(), 3);
+    assert_eq!(fixture.journal(), before);
+
+    // What was typed just before is not lost.
+    write("field-goal", "A slot is booked", window);
+    click("delete-step", window);
+    window.simulate_prompt_answer("Delete step");
+    window.run_until_parked();
+    assert_eq!(assets(&fixture), ["asset-002.png", "asset-003.png"]);
+    assert!(
+        !String::from_utf8(fixture.journal())
+            .unwrap()
+            .contains("event-001")
+    );
+    // The next step is selected, with the shared image.
+    assert!(is_shown("image-before", window) && is_shown("image-after", window));
+    assert!(!is_shown("step-2", window) && !is_shown("save-again", window));
+    // The keyboard goes on in the list.
+    press("down", window);
+    assert!(is_shown("no-image-before", window));
+
+    let mut restarted = cx.new_app();
+    let (_, window) = fixture.open(&mut restarted);
+    assert!(is_shown("image-before", window) && !is_shown("step-2", window));
+    let workflow = fixture.workflow();
+    let ids: Vec<_> = workflow.steps().iter().map(|step| step.id.0).collect();
+    assert_eq!(ids, [2, 3]);
+    assert_eq!(workflow.goal.as_deref(), Some("A slot is booked"));
+}
+
+#[gpui::test]
+fn deleting_every_step_leaves_an_empty_recording(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let (_, window) = fixture.open(cx);
+    for _ in 0..3 {
+        click("delete-step", window);
+        window.simulate_prompt_answer("Delete step");
+        window.run_until_parked();
+    }
+    assert!(is_shown("empty", window));
+    assert!(assets(&fixture).is_empty());
+    let mut restarted = cx.new_app();
+    let (_, window) = fixture.open(&mut restarted);
+    assert!(is_shown("empty", window));
+}
+
+#[gpui::test]
+fn a_deletion_that_fails_is_reported_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let folder = fixture.dir().join("assets");
+    let set_mode = |mode| fs::set_permissions(&folder, Permissions::from_mode(mode)).unwrap();
+    let (_, cx) = fixture.open(cx);
+    set_mode(0o500);
+    click("delete-step", cx);
+    cx.simulate_prompt_answer("Delete step");
+    cx.run_until_parked();
+    assert!(is_shown("save-again", cx));
+    // A later edit does not hide that the images are still there.
+    write("field-title", "Approve", cx);
+    wait_for_save(cx);
+    assert!(is_shown("save-again", cx));
+    click("back", cx);
+    assert!(cx.pending_prompt().unwrap().1.contains("may still be in"));
+    cx.simulate_prompt_answer("Stay");
+    cx.run_until_parked();
+
+    set_mode(0o700);
+    click("save-again", cx);
+    assert!(!is_shown("save-again", cx));
+    assert_eq!(assets(&fixture), ["asset-002.png", "asset-003.png"]);
+    let title = fixture.step(0).authored().title.clone();
+    assert_eq!(title.as_deref(), Some("Approve"));
+}
+
+#[gpui::test]
+fn the_library_finishes_a_deletion_that_was_cut_short(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let mut session = fixture.store.open(fixture.id).unwrap();
+    let first = session.workflow.steps()[0].id;
+    let events = session.delete_step(first);
+    let folder = fixture.dir().join("assets");
+    let set_mode = |mode| fs::set_permissions(&folder, Permissions::from_mode(mode)).unwrap();
+    set_mode(0o500);
+    let store = &fixture.store;
+    let deleted = store.delete_events(fixture.id, &session.workflow, &events);
+    assert!(deleted.is_err());
+    set_mode(0o700);
+    assert_eq!(assets(&fixture).len(), 3);
+
+    let (_, cx) = start(fixture.root.path(), cx);
+    cx.run_until_parked();
+    assert_eq!(assets(&fixture), ["asset-002.png", "asset-003.png"]);
+}

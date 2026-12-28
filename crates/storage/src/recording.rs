@@ -159,9 +159,9 @@ impl Recording {
         if events.is_empty() {
             return Ok(());
         }
-        let mut workflow = read_workflow(&self.dir)?;
-        add_recorded_steps(&mut workflow, &events);
-        write_workflow(&self.dir, &workflow)
+        let mut document = read_workflow(&self.dir)?;
+        add_recorded_steps(&mut document.workflow, &events);
+        write_workflow(&self.dir, &document)
     }
 
     fn save_change(&mut self, action: SessionAction, at_ms: u64) -> Result<()> {

@@ -16,6 +16,21 @@ pub struct Event {
     pub evidence: Vec<AssetId>,
 }
 
+impl Event {
+    /// Every asset it refers to. One can occur more than once.
+    pub fn assets(&self) -> impl Iterator<Item = AssetId> {
+        let images = match &self.action {
+            Action::Checkpoint { .. } => None,
+            Action::Click(click) => Some([click.before, click.after]),
+        };
+        let shown = images.into_iter().flatten();
+        self.evidence
+            .iter()
+            .copied()
+            .chain(shown.filter_map(|image| Some(image.screenshot()?.asset)))
+    }
+}
+
 /// What the user did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]

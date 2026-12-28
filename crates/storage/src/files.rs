@@ -33,23 +33,89 @@ pub fn sync_dir(path: &Path) -> io::Result<()> {
 /// Replaces `dir/name` in one step. After a crash or an error the file holds either
 /// all of the old content or all of the new.
 pub fn replace(dir: &Path, name: &str, content: &[u8]) -> io::Result<()> {
+    replace_after(dir, name, content, |_| Ok(())).map(drop)
+}
+
+/// Does the same for a file that is used as a lock. The new file is locked before it gets its
+/// name, so the lock is held throughout by whoever holds both the old file and the returned one.
+pub fn replace_locked(dir: &Path, name: &str, content: &[u8]) -> io::Result<File> {
+    replace_after(dir, name, content, File::lock)
+}
+
+fn replace_after(
+    dir: &Path,
+    name: &str,
+    content: &[u8],
+    prepare: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<File> {
     let temporary = dir.join(format!(".{name}.tmp"));
     // Left behind only if an earlier attempt was cut short.
-    match fs::remove_file(&temporary) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    let written = create_private_file(&temporary)
+    remove(&temporary)?;
+    let written = may_go_on()
+        .and_then(|()| create_private_file(&temporary))
         .and_then(|mut file| {
+            may_go_on()?;
             file.write_all(content)?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temporary, dir.join(name)));
+            file.sync_all()?;
+            prepare(&file)?;
+            may_go_on()?;
+            fs::rename(&temporary, dir.join(name))?;
+            Ok(file)
+        });
     if written.is_err() {
-        let _ = fs::remove_file(&temporary);
+        let _ = remove(&temporary);
     }
-    written?;
-    sync_dir(dir)
+    let file = written?;
+    may_go_on()?;
+    sync_dir(dir)?;
+    Ok(file)
+}
+
+/// Removes a file, if it is there.
+pub fn remove(path: &Path) -> io::Result<()> {
+    may_go_on()?;
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Called before every change to a file, so that tests can stop there as a crash would.
+#[cfg(not(test))]
+fn may_go_on() -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+use crash::may_go_on;
+
+#[cfg(test)]
+pub mod crash {
+    use std::{cell::Cell, io};
+
+    thread_local! {
+        static CHANGES_LEFT: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Runs `act`, letting it make only so many changes to files. Every later one fails,
+    /// including those that would clean up, because a crashed process does not do that either.
+    pub fn after<T>(changes: u32, act: impl FnOnce() -> T) -> T {
+        CHANGES_LEFT.set(Some(changes));
+        let result = act();
+        CHANGES_LEFT.set(None);
+        result
+    }
+
+    pub fn may_go_on() -> io::Result<()> {
+        match CHANGES_LEFT.get() {
+            None => Ok(()),
+            Some(0) => Err(io::Error::other("crashed")),
+            Some(left) => {
+                CHANGES_LEFT.set(Some(left - 1));
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Total size of the files in a directory. Does not follow symbolic links.

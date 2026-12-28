@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review and edit. **Recording has only been tested with a stand-in for macOS. Other interactions, redaction and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review, edit and permanently delete. **Recording has only been tested with a stand-in for macOS. Other interactions, redaction and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -164,11 +164,19 @@ Opening a finished recording shows its steps on the left, the evidence of the se
 - **Approval gate:** a name and an instruction for a point where an agent has to stop and ask.
 - **Decision:** every step starts as "Needs review", and can be marked reviewed or excluded. Editing a reviewed step returns it to "Needs review".
 
-Edits are saved shortly after you stop typing, and when you leave the screen or quit. If saving fails, the screen says so and leaving asks first. Editing never changes the journal of recorded events.
+Edits are saved shortly after you stop typing, and when you leave the screen or quit. If saving fails, the screen says so and leaving asks first. Editing never changes the journal of recorded events; only deleting a step does.
 
-**Screenshots and labels can contain confidential information, including text you typed.** Demonstral does not detect it, and cannot remove it from a recording yet, other than by deleting the whole demonstration.
+**Screenshots and labels can contain confidential information, including text you typed.** Demonstral does not detect it. It cannot remove part of an image or label yet; you can delete a step, or the whole demonstration.
 
 In the step list, Up, Down, Home and End select a step. With the evidence focused, Up, Down, Page Up and Page Down scroll it.
+
+### Deleting a step
+
+"Delete step…" asks first and cannot be undone. It removes the step's text, its recorded events and every image that no other step uses. Images another step uses stay. Excluding a step, by contrast, removes nothing. The IDs of the other steps and events stay the same, and those of the deleted ones are not used again.
+
+This removes them from Demonstral's storage only, not from backups, and disk forensics may still recover traces.
+
+The step is gone, together with your latest edits, from the moment `workflow.json` is replaced. That file then lists the events to remove, by ID only, until the images are removed and the journal has been rewritten without them. If a crash cuts this short, the rest is done the next time the library or the session is opened. If a file cannot be removed, the screen says so and offers to try again.
 
 ## Where sessions are kept
 
@@ -178,7 +186,7 @@ Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sess
 |---|---|
 | `session.json` | Name, dates and state |
 | `workflow.json` | What you wrote and decided: the goal, and the text, approval gate and review decision of each step |
-| `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order |
+| `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order. Rewritten only when a step is deleted |
 | `assets/` | Captured images, named by asset ID |
 
 The apps you block are kept beside that folder, in `blocked-apps.json`, and apply to every demonstration. If that file cannot be read, no window can be chosen.

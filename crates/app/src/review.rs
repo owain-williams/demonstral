@@ -8,12 +8,13 @@ use std::{collections::HashMap, ops::Range, sync::Arc, thread, time::Duration};
 
 use demonstral_engine::{Action, Event, Image, Screenshot, SessionState};
 use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Step, StepId};
-use demonstral_storage::{Session, SessionStore};
+use demonstral_storage::{Error, Session, SessionStore};
 use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
-    KeyBinding, ObjectFit, Pixels, RenderImage, Role, ScrollHandle, ScrollStrategy, SharedString,
-    Stateful, StyledText, Subscription, Task, Toggled, UniformListScrollHandle, Window, actions,
-    div, img, point, prelude::*, px, relative, text, uniform_list,
+    KeyBinding, ObjectFit, Pixels, PromptButton, PromptLevel, RenderImage, Role, ScrollHandle,
+    ScrollStrategy, SharedString, Stateful, StyledText, Subscription, Task, Toggled,
+    UniformListScrollHandle, Window, actions, div, img, point, prelude::*, px, relative, text,
+    uniform_list,
 };
 
 use crate::{
@@ -236,6 +237,7 @@ pub struct Review {
     gate_focus: FocusHandle,
     decision_focus: FocusHandle,
     exclusion_focus: FocusHandle,
+    deletion_focus: FocusHandle,
     details_scroll: ScrollHandle,
     /// What was last scrolled into view because it got the focus.
     followed: Option<FocusHandle>,
@@ -280,6 +282,7 @@ impl Review {
             gate_focus: tab_stop(),
             decision_focus: tab_stop(),
             exclusion_focus: tab_stop(),
+            deletion_focus: tab_stop(),
             details_scroll: ScrollHandle::new(),
             followed: None,
             session,
@@ -321,12 +324,19 @@ impl Review {
             return Task::ready(true);
         }
         let saver = self.saver.clone();
-        let save = cx.background_spawn(async move { saver.save() });
+        let (store, id) = (self.store.clone(), self.session.id);
+        let save = cx.background_spawn(async move {
+            saver.save()?;
+            Ok::<_, Error>(store.size(id).ok())
+        });
         cx.spawn(async move |this, cx| {
             let saved = save.await;
             this.update(cx, |this, cx| {
                 match saved {
-                    Ok(()) => {
+                    Ok(size) => {
+                        if let Some(size) = size {
+                            this.session.size = size;
+                        }
                         // Storage does the same.
                         if this.session.summary.state == SessionState::Completed {
                             this.session.summary.state = SessionState::Review;
@@ -451,6 +461,73 @@ impl Review {
             },
             cx,
         );
+    }
+
+    fn confirm_deletion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        const DELETE: usize = 1;
+        let Some((_, step)) = self.selected() else {
+            return;
+        };
+        let id = step.id;
+        // macOS presses the first button for Return, so that is the harmless one.
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Delete {id}?"),
+            Some(
+                "This removes its text, its recorded events and the images no other step uses \
+                 from Demonstral's storage, and cannot be undone. It does not remove copies in \
+                 backups, or traces that disk forensics could recover.",
+            ),
+            &[
+                PromptButton::cancel("Cancel"),
+                PromptButton::new("Delete step"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(DELETE) {
+                this.update_in(cx, |this, window, cx| this.delete(id, window, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Takes the step off the screen at once, and removes it from storage in the background.
+    /// If that fails, it is reported and tried again like any other unsaved change.
+    fn delete(&mut self, id: StepId, window: &mut Window, cx: &mut Context<Self>) {
+        let steps = self.session.workflow.steps();
+        let Some(index) = steps.iter().position(|step| step.id == id) else {
+            return;
+        };
+        let events = self.session.delete_step(id);
+        let workflow = self.session.workflow.clone();
+        let last = workflow.steps().len().checked_sub(1);
+        self.saver.put_deletion(workflow, events);
+        // A failure stays on screen until a save works.
+        if self.saving == Saving::Saved {
+            self.saving = Saving::Waiting;
+        }
+        self.save(cx).detach();
+
+        // The control that had the focus is about the deleted step.
+        self.editor = None;
+        match last {
+            Some(last) => {
+                self.select_index(index.min(last), cx);
+                window.focus(&self.list_focus, cx);
+            }
+            None => {
+                self.load_pictures(cx);
+                window.focus(&self.goal.focus_handle(cx), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether a step was deleted here, but perhaps not from storage.
+    pub fn is_deletion_waiting(&self) -> bool {
+        self.saver.is_deletion_waiting()
     }
 
     /// The next undecided step after the selected one, starting again from the top.
@@ -974,7 +1051,31 @@ impl Review {
         if has_gate {
             parts.extend([Field::GateName, Field::GateInstruction].map(show));
         }
+        parts.push((Some(self.deletion_focus.clone()), self.deletion(cx)));
         parts
+    }
+
+    fn deletion(&self, cx: &Context<Self>) -> AnyElement {
+        let colors = theme::colors(cx);
+        let delete = cx.listener(|this, _, window, cx| this.confirm_deletion(window, cx));
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(8.))
+            .pt(px(16.))
+            .border_t_1()
+            .border_color(colors.border)
+            .child(div().text_color(colors.muted).child(text!(
+                "An excluded step stays on this Mac. To remove its recorded events and images for \
+                 good, delete it."
+            )))
+            .child(
+                ui::secondary_button("delete-step", "Delete step…", cx, delete)
+                    .track_focus(&self.deletion_focus)
+                    .debug_selector(|| "delete-step".into()),
+            )
+            .into_any_element()
     }
 
     fn gate_toggle(&self, is_on: bool, cx: &Context<Self>) -> AnyElement {

@@ -3,8 +3,10 @@
 //! A record counts as saved once its whole line, including the newline, is on disk.
 
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, Write},
+    os::unix::fs::MetadataExt,
     path::{Component, Path},
 };
 
@@ -12,7 +14,10 @@ use demonstral_engine::{Event, Gap, Incomplete, Lifecycle, gaps};
 use demonstral_model::{AssetId, EventId};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Result, While};
+use crate::{
+    error::{Error, Result, While},
+    files,
+};
 
 pub const JOURNAL_FILE: &str = "journal.jsonl";
 
@@ -117,6 +122,27 @@ impl Journal {
         gaps(&self.lifecycle)
     }
 
+    /// The assets that would no longer be used without these events.
+    pub(crate) fn assets_only_in(&self, events: &[EventId]) -> Vec<Asset> {
+        let (deleted, kept): (Vec<_>, Vec<_>) = self
+            .events
+            .iter()
+            .partition(|event| events.contains(&event.id));
+        let ids = |events: Vec<&Event>| -> HashSet<_> {
+            events.into_iter().flat_map(Event::assets).collect()
+        };
+        let (deleted, kept) = (ids(deleted), ids(kept));
+        let is_unused = |asset: &&Asset| deleted.contains(&asset.id) && !kept.contains(&asset.id);
+        self.assets.iter().filter(is_unused).cloned().collect()
+    }
+
+    /// Forgets these events and the assets that only they use. Changes no file.
+    pub(crate) fn forget(&mut self, events: &[EventId]) {
+        let unused = self.assets_only_in(events);
+        self.assets.retain(|asset| !unused.contains(asset));
+        self.events.retain(|event| !events.contains(&event.id));
+    }
+
     /// Every asset that is referred to but not on disk.
     pub fn missing_assets(&self, dir: &Path) -> Vec<MissingAsset> {
         let is_present = |id| {
@@ -192,11 +218,7 @@ impl JournalWriter {
     /// Opens a journal for appending and locks it. The system releases the lock when
     /// the process ends for any reason, so a held lock means a live recording.
     pub fn open(dir: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .append(true)
-            .open(dir.join(JOURNAL_FILE))
-            .doing("open the recorded events")?;
-        lock(&file)?;
+        let file = open_locked(dir, OpenOptions::new().append(true))?;
         let length = file.metadata().doing("open the recorded events")?.len();
         Ok(Self {
             sink: Box::new(file),
@@ -239,6 +261,38 @@ impl Sink for NoSink {
 
     fn truncate(&mut self, _: u64) -> io::Result<()> {
         unreachable!()
+    }
+}
+
+/// Rewrites the journal in one step without these events and assets. Every other record keeps
+/// its exact bytes, including one that was cut short. The caller holds the lock of the old
+/// journal, and must also hold the returned file for as long as it needs the lock.
+pub fn remove_records(dir: &Path, events: &[EventId], assets: &[Asset]) -> io::Result<File> {
+    let old = fs::read(dir.join(JOURNAL_FILE))?;
+    let is_kept = |line: &&[u8]| match serde_json::from_slice(line) {
+        Ok(Record::Event(event)) => !events.contains(&event.id),
+        Ok(Record::Asset(asset)) => !assets.contains(&asset),
+        _ => true,
+    };
+    let lines = old.split_inclusive(|byte| *byte == b'\n');
+    let new = lines.filter(is_kept).collect::<Vec<_>>().concat();
+    files::replace_locked(dir, JOURNAL_FILE, &new)
+}
+
+/// Opens and locks a session's journal.
+pub fn open_locked(dir: &Path, options: &OpenOptions) -> Result<File> {
+    const DOING: &str = "open the recorded events";
+    let path = dir.join(JOURNAL_FILE);
+    loop {
+        let file = options.open(&path).doing(DOING)?;
+        lock(&file)?;
+        // Deleting a step may have replaced the file in between. The lock of the old one is
+        // worth nothing.
+        let held = file.metadata().doing(DOING)?;
+        let current = fs::metadata(&path).doing(DOING)?;
+        if (held.dev(), held.ino()) == (current.dev(), current.ino()) {
+            return Ok(file);
+        }
     }
 }
 
