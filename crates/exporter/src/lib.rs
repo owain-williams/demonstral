@@ -16,16 +16,32 @@
 #![forbid(unsafe_code)]
 
 mod build;
+mod check;
 mod contract;
+mod destination;
+mod files;
 mod markdown;
 mod publish;
 
-use std::{fmt, io, path::Path, time::SystemTime};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use demonstral_model::{EventId, Requirement, StepId};
-use demonstral_storage::{SessionId, SessionStore};
+use demonstral_storage::{Asset, CleanImage, Session, SessionId, SessionStore};
 
+use build::Built;
+use check::Contents;
+use contract::FileEntry;
+use files::{Files, sha256};
 use publish::Staging;
+
+pub use check::Problem;
+pub use contract::Counts;
+pub use destination::{Destination, Occupied, inspect};
+pub use markdown::Section;
 
 /// Why nothing was exported. Whatever was at the destination is unchanged.
 ///
@@ -35,7 +51,15 @@ pub enum Error {
     /// The review is not complete.
     Remaining(Vec<Requirement>),
     /// Something with this name is there already.
-    DestinationExists,
+    DestinationExists(Occupied),
+    /// The disk cannot put the new bundle in the place of the old one in a single step.
+    CannotReplace,
+    /// Asked for by the user.
+    Cancelled,
+    /// This is not what the user was shown.
+    ChangedSincePreview,
+    /// The result would not be a valid bundle.
+    Invalid(Problem),
     /// The session could not be read.
     Session(demonstral_storage::Error),
     /// A screenshot is listed as evidence but could not be read.
@@ -52,10 +76,19 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Remaining(_) => f.write_str("The review is not complete."),
-            Self::DestinationExists => f.write_str(
-                "There is already something with this name, and it was left unchanged. Choose \
-                 another name or folder.",
+            Self::DestinationExists(occupied) => write!(
+                f,
+                "{occupied}. It was left unchanged. Choose another name or folder."
             ),
+            Self::CannotReplace => f.write_str(
+                "This disk cannot replace a folder in one step, so the earlier export was left \
+                 unchanged. Choose another name or folder.",
+            ),
+            Self::Cancelled => f.write_str("The export was cancelled."),
+            Self::ChangedSincePreview => {
+                f.write_str("What would be exported is no longer what the preview showed.")
+            }
+            Self::Invalid(problem) => write!(f, "The bundle would not be valid: {problem}."),
             Self::Session(error) => error.fmt(f),
             Self::Image(step, moment, error) => write!(
                 f,
@@ -102,41 +135,191 @@ pub fn screenshot_path(step: StepId, moment: Moment) -> String {
     format!("screenshots/{step}-{}.png", moment.name())
 }
 
-/// Writes the saved state of a session as a bundle to a new folder, and then marks the session as
-/// completed. The folder appears only once it is whole.
-///
-/// The inner result says whether the session could be marked: the bundle is there either way.
-///
-/// Reads and writes many files, so call it away from the UI thread.
-pub fn export(
-    store: &SessionStore,
-    id: SessionId,
-    destination: &Path,
-    exported_at: SystemTime,
-) -> Result<demonstral_storage::Result<()>> {
-    let session = store.open(id).map_err(Error::Session)?;
-    let remaining = session.workflow.remaining();
-    if !remaining.is_empty() {
-        return Err(Error::Remaining(remaining));
-    }
-    let mut staging = Staging::new(destination)?;
-    build::write(store, &session, exported_at, &mut staging)?;
-    staging.publish(destination)?;
-    Ok(store.mark_exported(id, &session.workflow))
+/// An image as it will be in the bundle.
+#[derive(Clone, Debug)]
+pub struct PreviewImage {
+    /// Relative to the bundle root.
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    asset: Asset,
+    sha256: String,
 }
 
-/// The guide as an export of the saved state would write it. The review need not be complete.
-/// Writes nothing, and fails where an export would, for example because of an unreadable image.
-///
-/// Reads every image, so call it away from the UI thread.
-pub fn preview(store: &SessionStore, id: SessionId) -> Result<String> {
-    let session = store.open(id).map_err(Error::Session)?;
-    build::write(
-        store,
-        &session,
-        SystemTime::UNIX_EPOCH,
-        &mut Staging::none(),
-    )
+impl PreviewImage {
+    fn new(path: &str, asset: &Asset, image: &CleanImage) -> Self {
+        Self {
+            path: path.into(),
+            width: image.width,
+            height: image.height,
+            asset: asset.clone(),
+            sha256: sha256(&image.png),
+        }
+    }
+}
+
+/// What to do if an earlier bundle of the same workflow is at the destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Existing {
+    Keep,
+    /// Only after the user has agreed to it.
+    Replace,
+}
+
+/// What became of an export that succeeded. The bundle is there whatever this says.
+#[derive(Debug)]
+pub struct Exported {
+    /// Whether the session could be marked as completed.
+    pub marked: demonstral_storage::Result<()>,
+    /// Where the replaced bundle still is, if it could not be removed.
+    pub leftover: Option<PathBuf>,
+}
+
+/// Exactly what an export of the saved state of a session will write, checked but not written.
+/// It is the only way to export.
+#[derive(Debug)]
+pub struct Preview {
+    id: SessionId,
+    revision: u32,
+    counts: Counts,
+    guide: Vec<Section>,
+    images: Vec<PreviewImage>,
+    files: Vec<FileEntry>,
+}
+
+impl Preview {
+    /// Everything has to be done but the final confirmation, because this is what the user has to
+    /// see for that.
+    ///
+    /// Reads many files, so call it away from the UI thread. `is_cancelled` is asked often.
+    pub fn new(
+        store: &SessionStore,
+        id: SessionId,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let session = store.open(id).map_err(Error::Session)?;
+        let remaining = session.workflow.remaining();
+        if remaining.iter().any(|r| *r != Requirement::Confirmation) {
+            return Err(Error::Remaining(remaining));
+        }
+        let built = Self::build(store, &session, is_cancelled)?;
+        Contents::read(&built)?.check()?;
+        Ok(Self::of(built))
+    }
+
+    /// The same before the review is complete. Fails where an export would because something
+    /// cannot be read, but is not checked otherwise: what is still to be done can make it invalid.
+    pub fn draft(
+        store: &SessionStore,
+        id: SessionId,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let session = store.open(id).map_err(Error::Session)?;
+        Ok(Self::of(Self::build(store, &session, is_cancelled)?))
+    }
+
+    fn build(
+        store: &SessionStore,
+        session: &Session,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Built> {
+        let files = Files::new(None, is_cancelled);
+        build::write(store, session, SystemTime::UNIX_EPOCH, files)
+    }
+
+    fn of(built: Built) -> Self {
+        let Built {
+            workflow_id,
+            revision,
+            counts,
+            guide,
+            images,
+            files,
+            ..
+        } = built;
+        Self {
+            id: workflow_id,
+            revision,
+            counts,
+            guide,
+            images,
+            files,
+        }
+    }
+
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.counts
+    }
+
+    /// `workflow.md`, in parts.
+    pub fn guide(&self) -> &[Section] {
+        &self.guide
+    }
+
+    /// The image that a line of the guide shows, if it shows one.
+    pub fn image_in(&self, line: &str) -> Option<&PreviewImage> {
+        let path = markdown::image_path(line)?;
+        self.images.iter().find(|image| image.path == path)
+    }
+
+    /// Reads an image as the PNG file that will be in the bundle.
+    pub fn read_image(
+        &self,
+        store: &SessionStore,
+        image: &PreviewImage,
+    ) -> demonstral_storage::Result<Vec<u8>> {
+        let png = store.read_clean_image(self.id, &image.asset)?.png;
+        if sha256(&png) != image.sha256 {
+            let problem = format!("{} has changed", image.asset.id);
+            return Err(demonstral_storage::Error::Damaged(problem));
+        }
+        Ok(png)
+    }
+
+    /// Writes this as a bundle to a folder, which appears there only once it is whole and
+    /// checked, and then marks the session as completed. On any error, and if it is cancelled,
+    /// whatever was at the destination is unchanged and nothing else is left.
+    ///
+    /// Reads and writes many files, so call it away from the UI thread. `is_cancelled` is asked
+    /// often, for the last time right before the bundle is moved into place.
+    pub fn export(
+        &self,
+        store: &SessionStore,
+        destination: &Path,
+        existing: Existing,
+        exported_at: SystemTime,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Exported> {
+        let session = store.open(self.id).map_err(Error::Session)?;
+        let remaining = session.workflow.remaining();
+        if !remaining.is_empty() {
+            return Err(Error::Remaining(remaining));
+        }
+        let found = inspect(destination, self.id)?;
+        if (found, existing) == (Destination::SameWorkflow, Existing::Keep) {
+            return Err(Error::DestinationExists(Occupied::SameWorkflow));
+        }
+        let staging = Staging::new(destination)?;
+        let files = Files::new(Some(&staging), is_cancelled);
+        let built = build::write(store, &session, exported_at, files)?;
+        if built.files != self.files {
+            return Err(Error::ChangedSincePreview);
+        }
+        Contents::read(&built)?.check()?;
+        staging.verify(&built.files, &built.manifest)?;
+        if is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let leftover = staging.publish(destination, self.id, existing)?;
+        Ok(Exported {
+            marked: store.mark_exported(self.id, &session.workflow),
+            leftover,
+        })
+    }
 }
 
 #[cfg(test)]

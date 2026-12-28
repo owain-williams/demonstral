@@ -216,13 +216,14 @@ impl Workflow {
         Some(self.steps.remove(index))
     }
 
-    /// Whether every step ID is unique and was issued by this workflow. False only for
+    /// A step ID that is there twice or was never issued by this workflow. There is one only in
     /// a document that was damaged or changed outside Demonstral.
-    pub fn has_consistent_ids(&self) -> bool {
+    pub fn conflicting_id(&self) -> Option<StepId> {
         let mut ids: Vec<_> = self.steps.iter().map(|step| step.id).collect();
         ids.sort();
-        ids.windows(2).all(|pair| pair[0] != pair[1])
-            && ids.iter().all(|id| (1..=self.last_step).contains(&id.0))
+        let twice = ids.windows(2).find(|pair| pair[0] == pair[1]);
+        let unissued = || ids.iter().find(|id| !(1..=self.last_step).contains(&id.0));
+        twice.map(|pair| &pair[0]).or_else(unissued).copied()
     }
 }
 
@@ -241,7 +242,7 @@ mod tests {
 
         let json = serde_json::to_string(&workflow).unwrap();
         assert_eq!(serde_json::from_str::<Workflow>(&json).unwrap(), workflow);
-        assert!(workflow.has_consistent_ids());
+        assert_eq!(workflow.conflicting_id(), None);
     }
 
     #[test]
@@ -255,7 +256,7 @@ mod tests {
         let json = serde_json::to_string(&workflow).unwrap();
         let mut workflow: Workflow = serde_json::from_str(&json).unwrap();
         assert_eq!(workflow.add_step("Three", vec![]), StepId(3));
-        assert!(workflow.has_consistent_ids());
+        assert_eq!(workflow.conflicting_id(), None);
     }
 
     #[test]
@@ -264,10 +265,10 @@ mod tests {
         workflow.add_step("One", vec![]);
         let mut duplicated = workflow.clone();
         duplicated.steps.push(duplicated.steps[0].clone());
-        assert!(!duplicated.has_consistent_ids());
+        assert_eq!(duplicated.conflicting_id(), Some(StepId(1)));
 
         workflow.steps[0].id = StepId(9);
-        assert!(!workflow.has_consistent_ids());
+        assert_eq!(workflow.conflicting_id(), Some(StepId(9)));
     }
 
     /// Ready to be confirmed, with one step reviewed and one excluded.

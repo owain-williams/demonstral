@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{Error, Result, While},
-    files,
+    files::{self, Locked},
     removal::Removal,
 };
 
@@ -211,7 +211,7 @@ pub trait Sink: Send {
     fn truncate(&mut self, length: u64) -> io::Result<()>;
 }
 
-impl Sink for File {
+impl Sink for Locked {
     fn write_durably(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.write_all(bytes)?;
         self.sync_data()
@@ -288,7 +288,7 @@ const CUT_SHORT: &[u8] = b"{";
 /// was cut short only the fact remains: it can hold the very text that is removed, and nobody can
 /// see or redact it. The caller holds the lock of the old journal, and must also hold the returned
 /// file for as long as it needs the lock.
-pub fn rewrite(dir: &Path, removal: &Removal, assets: &[Asset]) -> io::Result<File> {
+pub fn rewrite(dir: &Path, removal: &Removal, assets: &[Asset]) -> io::Result<Locked> {
     let old = fs::read(dir.join(JOURNAL_FILE))?;
     let mut new = Vec::new();
     let mut listed = HashSet::new();
@@ -340,12 +340,11 @@ fn write_line(lines: &mut Vec<u8>, record: &Record) -> io::Result<()> {
 }
 
 /// Opens and locks a session's journal.
-pub fn open_locked(dir: &Path, options: &OpenOptions) -> Result<File> {
+pub fn open_locked(dir: &Path, options: &OpenOptions) -> Result<Locked> {
     const DOING: &str = "open the recorded events";
     let path = dir.join(JOURNAL_FILE);
     loop {
-        let file = options.open(&path).doing(DOING)?;
-        lock(&file)?;
+        let file = lock(options.open(&path).doing(DOING)?)?;
         // Deleting or redacting may have replaced the file in between. The lock of the old one is
         // worth nothing.
         let held = file.metadata().doing(DOING)?;
@@ -358,9 +357,9 @@ pub fn open_locked(dir: &Path, options: &OpenOptions) -> Result<File> {
 
 /// Locks a journal, or fails with `InUse` if a recording or another change
 /// holds it.
-pub fn lock(file: &File) -> Result<()> {
+pub fn lock(file: File) -> Result<Locked> {
     match file.try_lock() {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(Locked::new(file)),
         Err(fs::TryLockError::WouldBlock) => Err(Error::InUse),
         Err(fs::TryLockError::Error(error)) => Err(error).doing("lock the recorded events"),
     }

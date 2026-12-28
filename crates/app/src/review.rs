@@ -4,6 +4,7 @@
 mod details;
 mod evidence;
 mod export;
+mod preview;
 mod redaction;
 mod saver;
 
@@ -22,6 +23,7 @@ use gpui::{
 
 use crate::{
     library::recording_availability,
+    system::{Services, System},
     text_input::{Edited, TextInput},
     theme::{self, TOKENS},
     ui, workspace,
@@ -229,6 +231,7 @@ type Part = (Option<FocusHandle>, AnyElement);
 
 pub struct Review {
     store: SessionStore,
+    system: Arc<dyn System>,
     session: Session,
     saver: Arc<Saver>,
     saving: Saving,
@@ -262,10 +265,13 @@ pub struct Review {
 }
 
 impl Review {
-    pub fn new(store: SessionStore, session: Session, cx: &mut Context<Self>) -> Self {
+    pub fn new(services: Services, session: Session, cx: &mut Context<Self>) -> Self {
+        let Services { store, system, .. } = services;
         let (goal, goal_edits) = Self::goal_input(&session, cx);
         let subscriptions = vec![
-            cx.on_app_quit(|this, _| {
+            cx.on_app_quit(|this, cx| {
+                // Saving would wait for it.
+                this.clear_preview(cx);
                 this.save_before_exit();
                 async {}
             }),
@@ -274,6 +280,7 @@ impl Review {
                 for (_, picture) in this.pictures.drain() {
                     drop_picture(picture, cx);
                 }
+                this.clear_preview(cx);
             }),
         ];
         let details = Details::new(session.workflow.details(), false, cx);
@@ -281,6 +288,7 @@ impl Review {
         let mut review = Self {
             saver: Arc::new(Saver::new(store.clone(), session.id)),
             store,
+            system,
             saving: Saving::Saved,
             _autosave: Task::ready(()),
             goal,
@@ -404,12 +412,11 @@ impl Review {
     /// The workflow was edited.
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.saver.put(self.session.workflow.clone());
-        self.export
-            .workflow_changed(self.session.workflow.revision());
         // A failure stays on screen until a save works.
         if self.saving == Saving::Saved {
             self.saving = Saving::Waiting;
         }
+        self.workflow_changed(cx);
         self._autosave = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
             if let Ok(save) = this.update(cx, |this, cx| this.save(cx)) {
@@ -663,7 +670,8 @@ impl Review {
                     let (store, session) = (self.store.clone(), self.session.id);
                     let asset = assets[index].clone();
                     let load = cx.background_spawn(async move {
-                        evidence::decode(store.read_image(session, &asset), &screenshot)
+                        let size = (screenshot.width, screenshot.height);
+                        evidence::decode(store.read_image(session, &asset), size)
                     });
                     self.loading(id, load, cx)
                 }
@@ -701,17 +709,21 @@ impl Review {
     }
 
     fn scroll_evidence(&self, by: Pixels, cx: &mut Context<Self>) {
-        let scroll = &self.evidence_scroll;
-        let lowest = -scroll.max_offset().y;
-        let mut offset = scroll.offset();
-        offset.y = (offset.y + by).clamp(lowest.min(px(0.)), px(0.));
-        scroll.set_offset(offset);
-        cx.notify();
+        scroll_by(&self.evidence_scroll, by, cx);
     }
 
     fn page(&self) -> Pixels {
         self.evidence_scroll.bounds().size.height * 0.8
     }
+}
+
+/// Moves the content down, or up if this is negative, but not beyond its ends.
+fn scroll_by(scroll: &ScrollHandle, by: Pixels, cx: &mut Context<Review>) {
+    let lowest = -scroll.max_offset().y;
+    let mut offset = scroll.offset();
+    offset.y = (offset.y + by).clamp(lowest.min(px(0.)), px(0.));
+    scroll.set_offset(offset);
+    cx.notify();
 }
 
 /// Whether the three panes fit side by side.

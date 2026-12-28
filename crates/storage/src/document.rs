@@ -96,9 +96,9 @@ pub struct WorkflowDocument {
 
 pub fn read_workflow(dir: &Path) -> Result<WorkflowDocument> {
     let document: WorkflowDocument = read(dir, WORKFLOW_FILE, WORKFLOW_VERSION)?;
-    if !document.workflow.has_consistent_ids() {
+    if let Some(id) = document.workflow.conflicting_id() {
         return Err(Error::Damaged(format!(
-            "{WORKFLOW_FILE} has conflicting step IDs"
+            "{WORKFLOW_FILE} has conflicting step IDs ({id})"
         )));
     }
     Ok(document)

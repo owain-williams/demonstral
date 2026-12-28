@@ -422,8 +422,7 @@ impl Review {
         self.saver
             .put_removal(self.session.workflow.clone(), removal);
         // An older preview would still show what was removed.
-        let revision = self.session.workflow.revision();
-        self.export.workflow_changed(revision);
+        self.workflow_changed(cx);
         // A failure stays on screen until a save works.
         if self.saving == super::Saving::Saved {
             self.saving = super::Saving::Waiting;

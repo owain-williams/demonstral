@@ -26,10 +26,18 @@ pub fn start<'a>(
     root: &Path,
     cx: &'a mut TestAppContext,
 ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    start_on(Arc::default(), root, cx)
+}
+
+pub fn start_on<'a>(
+    mac: Arc<FakeMac>,
+    root: &Path,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
     // Sessions are read and written on real files.
     cx.executor().allow_parking();
     cx.update(crate::bind_keys);
-    let services = services(root, Arc::default());
+    let services = services(root, mac);
     let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(services, window, cx));
     cx.run_until_parked();
     (workspace, cx)
@@ -349,6 +357,19 @@ fn renders_in_light_and_dark() {
     workflow.decide(steps[1], Decision::Reviewed).unwrap();
     workflow.decide(steps[2], Decision::Excluded).unwrap();
     store.save_workflow(review, &workflow).unwrap();
+    let ready = {
+        let (id, mut recording) = recorded("Approve a refund, reviewed");
+        record_synthetic_steps(&mut recording);
+        recording.finish(90_000).unwrap();
+        let mut workflow = store.open(id).unwrap().workflow;
+        let steps: Vec<_> = workflow.steps().iter().map(|step| step.id).collect();
+        for step in steps {
+            workflow.decide(step, Decision::Reviewed).unwrap();
+        }
+        assert!(workflow.confirm(true));
+        store.save_workflow(id, &workflow).unwrap();
+        id
+    };
     let nothing = {
         let (id, recording) = recorded("Nothing happened");
         recording.finish(9).unwrap();
@@ -445,7 +466,7 @@ fn renders_in_light_and_dark() {
 
     type Show = fn(&mut Workspace, SessionId, &mut Window, &mut Context<Workspace>);
     let session: Show = |workspace, id, window, cx| workspace.show_session(id, window, cx);
-    let screens: [(&str, &Path, SessionId, Show); 18] = [
+    let screens: [(&str, &Path, SessionId, Show); 20] = [
         ("empty", empty.path(), draft, |_, _, _, _| {}),
         ("library", root.path(), draft, |_, _, _, _| {}),
         ("new", root.path(), draft, |workspace, _, window, cx| {
@@ -465,6 +486,8 @@ fn renders_in_light_and_dark() {
         ("export", root.path(), review, session),
         ("export-narrow", root.path(), review, session),
         ("export-preview", root.path(), review, session),
+        ("export-ready", root.path(), ready, session),
+        ("export-ready-narrow", root.path(), ready, session),
         ("review-empty", root.path(), nothing, session),
     ];
     for (name, root, id, show) in screens {
@@ -485,6 +508,8 @@ fn renders_in_light_and_dark() {
             "export" => (1280., 1100.),
             "export-narrow" => (600., 1300.),
             "export-preview" => (1280., 2700.),
+            "export-ready" => (1280., 2100.),
+            "export-ready-narrow" => (600., 2850.),
             _ => (960., 640.),
         };
         for (suffix, appearance) in [
@@ -557,6 +582,18 @@ fn renders_in_light_and_dark() {
                 })
                 .unwrap();
                 cx.run_until_parked();
+                if name.starts_with("export-ready") {
+                    cx.update_window(window.into(), |workspace, window, cx| {
+                        let workspace = workspace.downcast::<Workspace>().unwrap();
+                        let Screen::Session(view) = &workspace.read(cx).screen else {
+                            panic!("not opened");
+                        };
+                        let review = view.read(cx).review().unwrap().clone();
+                        review.update(cx, |review, cx| review.show_exported_step(window, cx));
+                    })
+                    .unwrap();
+                    cx.run_until_parked();
+                }
             }
             if name == "review-fallback" {
                 cx.update_window(window.into(), |workspace, window, cx| {

@@ -195,15 +195,22 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and pre
 |---|---|---|---|---|---|---|
 | EX-01 | The screen lists what remains, and export becomes possible only with a goal, a decision for every step, at least one included step and the final privacy check | not yet verified | | | | |
 | EX-02 | Editing the goal or a step, or changing a decision, asks for the final privacy check again | not yet verified | | | | |
-| EX-03 | "Export to a new folder…" opens a macOS save dialog with a suggested name. Cancel exports nothing. Note whether macOS asks for access to a folder such as Documents | not yet verified | | | | |
+| EX-03 | "Export to a folder…" opens a macOS save dialog with a suggested name. Cancel exports nothing. Note whether macOS asks for access to a folder such as Documents | not yet verified | | | | |
 | EX-04 | The exported folder has the five parts, `workflow.md` shows its images in a Markdown viewer, and it is still readable after moving the folder and quitting Demonstral | not yet verified | | | | |
-| EX-05 | Choosing the name of an existing file or folder, and pressing Replace in the save dialog, says "Not exported" and leaves it unchanged. No hidden `.demonstral-export-` folder is left | not yet verified | | | | |
+| EX-05 | Choosing the name of an existing file, folder or export of another demonstration, and pressing Replace in the save dialog, says "Not exported" and leaves it unchanged. No hidden `.demonstral-export-` folder is left | not yet verified | | | | |
 | EX-06 | After redacting the label Approve and the button in every image, excluding a step and deleting another, the folder shows nothing of them. Searching it for the window title finds nothing | not yet verified | | | | |
 | EX-07 | The session is "Completed" after an export, and "In review" after an edit | not yet verified | | | | |
 | EX-08 | Exporting to an external disk, such as one formatted as exFAT, and to a network folder works or fails with a clear message | not yet verified | | | | |
 | EX-09 | The export screen works using only the keyboard with visible focus, and VoiceOver reads each requirement with its state | not yet verified | | | | |
-| EX-10 | "Show Markdown preview" shows the same text as `workflow.md` in the exported folder, scrolls with a trackpad and the keyboard, cannot be edited, and disappears after an edit | not yet verified | | | | |
+| EX-10 | Before every step has a decision, "Show Markdown preview" shows a draft of the guide with its images. It scrolls with a trackpad and the keyboard, cannot be edited, and disappears after an edit | not yet verified | | | | |
 | EX-11 | Changing a workflow detail asks for the final privacy check again, and the number of unresolved items is the number of unresolved questions on screen, in `manifest.json` and in `workflow.md` | not yet verified | | | | |
+| EX-12 | The preview shows every part of the guide with sharp final images, including redactions, and matches `workflow.md` and `screenshots/` in the exported folder | not yet verified | | | | |
+| EX-13 | The numbers of steps, screenshots, excluded steps, unresolved items and approval gates are those under `counts` in `manifest.json` | not yet verified | | | | |
+| EX-14 | After an export, "Show in Finder" opens Finder with the folder selected. After moving the folder, it says that it cannot be shown | not yet verified | | | | |
+| EX-15 | Exporting to the same place again asks "Replace the earlier export?". Return and Escape keep the old one. "Replace export" replaces the whole folder, also after Finder has shown it, and no hidden `.demonstral-export-` folder is left | not yet verified | | | | |
+| EX-16 | After adding a file of your own to an exported folder, replacing it says "Not exported" and leaves everything unchanged | not yet verified | | | | |
+| EX-17 | "Cancel export" during the export of a long recording, over an earlier one, leaves the earlier one unchanged | not yet verified | | | | |
+| EX-18 | After deleting an image from the session's `assets`, opening "Export…" names the step and export is not possible | not yet verified | | | | |
 
 ## Fixture app
 
