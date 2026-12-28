@@ -85,12 +85,13 @@ impl Review {
             let step = session.workflow.step(id)?;
             let later = step.source_events.iter().skip_while(|event| **event != at);
             let events = &session.journal.events;
-            // The same as each of these events would have had as a step of its own.
-            let instructions: Vec<_> = later
+            // The same as each of these events would have had as a step of its own. `None` if text
+            // was entered in one, because only the user can say what.
+            let instructions: Option<Vec<_>> = later
                 .filter_map(|id| events.binary_search_by_key(id, |event| event.id).ok())
                 .map(|index| events[index].action.instruction())
                 .collect();
-            let instruction = instructions.join(". ");
+            let instruction = instructions.map(|instructions| instructions.join(". "));
             let [first, _] = session
                 .history
                 .split(&mut session.workflow, id, at, instruction)?;
@@ -162,6 +163,7 @@ impl Review {
                 .into_iter()
                 .find(|field| editor.input(*field).focus_handle(cx).is_focused(window))
         });
+        let entry = self.focused_entry(window, cx);
         let selected = self.selected().map(|(index, step)| (index, step.id));
         let Session {
             history, workflow, ..
@@ -178,7 +180,7 @@ impl Review {
                 let index = selected.map_or(0, |(index, _)| index);
                 Some(steps.get(index).or(steps.last())?.id)
             });
-        self.show_goal_again(cx);
+        self.show_workflow_texts_again(cx);
         if let Some(show) = show {
             self.show_changed(show, cx);
         }
@@ -187,8 +189,10 @@ impl Review {
             let has_gate = |(_, step): (usize, &Step)| step.authored().approval_gate.is_some();
             !is_of_gate || self.selected().is_some_and(has_gate)
         });
+        let entry = entry.and_then(|entry| self.focus_of_entry(&entry, cx));
         let focus = match (&self.editor, field) {
             _ if is_in_goal => self.goal.focus_handle(cx),
+            _ if let Some(entry) = entry.clone() => entry,
             (Some(editor), Some(field)) => editor.input(field).focus_handle(cx),
             _ if self.is_export_open() => self.export.focus().clone(),
             // For using it again.
@@ -297,10 +301,12 @@ impl Review {
             ("combine-next", next, next.map(|n| (id, n.id))),
         ];
         let mut is_mixed = false;
+        let mut needs_input = false;
         let combinations = pairs.map(|(selector, other, pair)| {
             let (other, (first, second)) = (other?, pair?);
             let can_combine = self.session.workflow.can_combine(first, second);
             is_mixed |= can_combine == Err(CannotCombine::OnlyOneRecorded);
+            needs_input |= can_combine == Err(CannotCombine::NeedsInput);
             let combine = can_combine.is_ok().then(|| {
                 cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, window, cx| {
                     this.combine(first, second, window, cx);
@@ -354,6 +360,12 @@ impl Review {
                     "mixed",
                     "A recorded step and a human-authored one cannot be combined, so that it stays \
                      clear what was recorded.",
+                )
+            }))
+            .children(needs_input.then(|| {
+                note(
+                    "input-first",
+                    "Say what to enter in a text entry before combining it.",
                 )
             }))
             .child(split)

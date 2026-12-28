@@ -123,6 +123,17 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 - **Areas are not controls:** a window, a web page, or an unlabelled group or scroll area means that the control itself is unknown, so the fallback applies.
 - **A disabled tap** counts as a lost permission, so recording suspends. The observer keeps trying to make a new one, and Resume works once it has.
 
+## Focus during a recording
+
+`crates/platform/src/guard/focus.rs` looks at which control has the keyboard focus, and `crates/app/src/focus.rs` decides when. **Tested only with a stand-in for macOS**; see TE-01 to TE-13 in the checklist.
+
+- **How:** it asks the selected app for `AXFocusedUIElement` with a pause of 100 ms between looks, on a guard of its own, so that a slow answer does not hold up the safety checks. A notification is not used, because it could arrive after a pause.
+- **What is read:** the same as for a click: role, subrole, title, description, position and size of that control, and role and subrole of the elements above it. Never `AXValue`, nor whether it can be set, selected text, a placeholder or a character count.
+- **Text fields** are recognised by role: `AXTextField`, `AXTextArea`, `AXComboBox`, `AXDateField`, `AXDateTimeArea` and `AXTimeField`. A read-only text area is among them. An editable web element with another role is not.
+- **Secure fields:** checked before anything else is asked, and the guard's checks are repeated before anything is kept.
+- **One visit:** it lasts while macOS reports the same element. An app that makes a new element for the same field would give a second step. Whether any does is unknown.
+- **Clicks:** focus that moves during a press, or within 500 ms of its release, counts as caused by the click. The 500 ms are an assumption.
+
 ## Screenshots during a recording
 
 `Camera` in `crates/platform/src/screenshot.rs` takes them, `crates/app/src/sampling.rs` decides when, and `crates/engine/src/frames.rs` decides which are evidence. The camera ran on a real Mac through the probe (18, 19). **A whole recording with screenshots has not**, because that needs Accessibility and Input Monitoring; see SS-01 to SS-10 in the checklist.

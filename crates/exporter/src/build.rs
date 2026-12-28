@@ -1,23 +1,26 @@
 //! Turns a reviewed session into the files of a bundle.
 
-use std::{collections::HashMap, time::SystemTime};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::SystemTime,
+};
 
 use demonstral_engine::{
     self as engine, CapturedText, LabelSource, NoImage, Point, SecureFieldCheck,
 };
 use demonstral_model::{self as model, AssetId, Decision};
-use demonstral_storage::{Session, SessionStore};
+use demonstral_storage::{Session, SessionId, SessionStore};
 use serde::Serialize;
 
 use crate::{
-    Error, Moment, Result,
+    Error, Moment, PreviewImage, Result,
     contract::{
-        self, Action, Counts, Event, Evidence, GATE_RULE, Gate, Generator, Image, Incomplete,
-        Manifest, NO_PERMISSION, Notices, Pause, Recording, Review, SCHEMA_VERSION, Screenshot,
-        Statement, Step, Target, Text, Timing, UNTRUSTED, Workflow,
+        self, Action, BranchNote, Counts, Event, Evidence, FileEntry, GATE_RULE, Gate, Generator,
+        Image, Incomplete, Manifest, NO_PERMISSION, Notices, Pause, Recording, Review,
+        SCHEMA_VERSION, Screenshot, Statement, Step, Target, Text, Timing, UNTRUSTED, Workflow,
     },
-    markdown,
-    publish::Staging,
+    files::Files,
+    markdown::{self, Section},
     screenshot_path,
 };
 
@@ -32,30 +35,45 @@ const NOTICES: Notices = Notices {
 };
 /// True of every bundle that this version writes.
 const ALWAYS: [&str; 2] = [
-    "Trigger, prerequisites, input parameters, alternative outcomes, success criterion and \
-     unresolved questions are unspecified, because this version of Demonstral cannot state them.",
-    "Only single clicks with the main mouse button are recorded. Typing, scrolling, dragging and \
+    "Input parameters are unspecified, because this version of Demonstral cannot state them.",
+    "Only single clicks with the main mouse button, changes of keyboard focus and places where \
+     text can be entered are recorded. What was typed is never recorded. Scrolling, dragging and \
      other actions can be missing.",
 ];
+
+/// Everything a bundle consists of but the images, which are only listed.
+pub struct Built {
+    pub workflow_id: SessionId,
+    pub revision: u32,
+    pub counts: Counts,
+    /// `workflow.md`, in parts.
+    pub guide: Vec<Section>,
+    pub images: Vec<PreviewImage>,
+    pub manifest: Vec<u8>,
+    pub workflow: Vec<u8>,
+    pub events: Vec<u8>,
+    /// Every file but the manifest.
+    pub files: Vec<FileEntry>,
+}
 
 pub fn write(
     store: &SessionStore,
     session: &Session,
     exported_at: SystemTime,
-    staging: &mut Staging,
-) -> Result<()> {
+    mut files: Files,
+) -> Result<Built> {
     let included: Vec<_> = session.workflow.included().collect();
-    staging.add_dir("screenshots")?;
     let mut pictures = Pictures {
         store,
         session,
         paths: HashMap::new(),
+        images: BTreeMap::new(),
     };
     let mut steps = Vec::new();
     for (index, step) in included.iter().enumerate() {
-        steps.push(self::step(step, index + 1, &mut pictures, staging)?);
+        steps.push(self::step(step, index + 1, &mut pictures, &mut files)?);
     }
-    let screenshots = staging.files().len();
+    let images: Vec<_> = pictures.images.into_values().collect();
 
     let excluded = session.workflow.steps().iter();
     let counts = Counts {
@@ -64,9 +82,11 @@ pub fn write(
             .filter(|step| step.decision() == Decision::Excluded)
             .count(),
         approval_gates: steps.iter().filter(|step| step.approval_required).count(),
-        screenshots,
+        screenshots: images.len(),
+        unresolved_items: session.workflow.unresolved_items(),
     };
     let goal = session.workflow.goal.clone().unwrap_or_default();
+    let details = session.workflow.details();
     let workflow = Workflow {
         schema_version: SCHEMA_VERSION,
         id: session.id,
@@ -76,20 +96,29 @@ pub fn write(
             text: goal,
             source: HUMAN,
         },
+        trigger: statement(&details.trigger, HUMAN),
+        prerequisites: statements(&details.prerequisites),
+        assumptions: statements(&details.assumptions),
+        required_permissions: statements(&details.permissions),
         excluded_steps: counts.excluded_steps,
         steps,
+        success_criterion: statement(&details.success_criterion, HUMAN),
+        manual_verification: statements(&details.verification),
+        unresolved_questions: statements(&details.questions),
+        known_limitations: statements(&details.limitations),
         limitations: limitations(session, &included),
     };
-    staging.add("workflow.json", &json(&workflow)?)?;
-    staging.add(
-        "workflow.md",
-        markdown::workflow(&workflow, &counts).as_bytes(),
-    )?;
-    staging.add("events.jsonl", &events(session, &included)?)?;
+    let workflow_json = json(&workflow)?;
+    files.add("workflow.json", &workflow_json)?;
+    let guide = markdown::workflow(&workflow, &counts);
+    let text: String = guide.iter().map(|section| &*section.markdown).collect();
+    files.add("workflow.md", text.as_bytes())?;
+    let events = events(session, &included)?;
+    files.add("events.jsonl", &events)?;
 
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
-        format: "demonstral-workflow-bundle",
+        format: contract::FORMAT,
         bundle_id: format!("{}-r{}", workflow.id, workflow.revision),
         workflow_id: workflow.id,
         workflow_revision: workflow.revision,
@@ -106,16 +135,28 @@ pub fn write(
         counts,
         recording: recording(session, &workflow),
         limitations: workflow.limitations,
-        files: staging.files(),
+        files: files.listed(),
     };
-    staging.add_unlisted("manifest.json", &json(&manifest)?)
+    let manifest_json = json(&manifest)?;
+    files.add_unlisted("manifest.json", &manifest_json)?;
+    Ok(Built {
+        workflow_id: workflow.id,
+        revision: workflow.revision,
+        counts,
+        guide,
+        images,
+        manifest: manifest_json,
+        workflow: workflow_json,
+        events,
+        files: manifest.files,
+    })
 }
 
 fn step(
     step: &model::Step,
     position: usize,
     pictures: &mut Pictures,
-    staging: &mut Staging,
+    files: &mut Files,
 ) -> Result<Step> {
     let mut events = Vec::new();
     for id in &step.source_events {
@@ -123,12 +164,15 @@ fn step(
         events.push(event.ok_or(Error::MissingEvent(step.id, *id))?);
     }
     // What the user saw and reviewed: the first image and the last.
-    let (before, after) = engine::before_and_after(&events).unzip();
-    let [before, after] = [(before, Moment::Before), (after, Moment::After)]
-        .map(|image| (!events.is_empty()).then_some(image));
+    let (first, last) = engine::before_and_after(&events).unzip();
+    let shown = |image: Option<engine::Image>, event: Option<&&engine::Event>, moment| {
+        event.map(|event| (image.ok_or(no_images(&event.action)), moment))
+    };
+    let before = shown(first, events.first(), Moment::Before);
+    let after = shown(last, events.last(), Moment::After);
     let evidence = Evidence {
-        before: pictures.image(step.id, before, staging)?,
-        after: pictures.image(step.id, after, staging)?,
+        before: pictures.image(step.id, before, files)?,
+        after: pictures.image(step.id, after, files)?,
     };
 
     let mut limitations = Vec::new();
@@ -139,7 +183,9 @@ fn step(
     }
     let is_fallback = |event: &&engine::Event| match &event.action {
         engine::Action::Click(click) => matches!(click.target, engine::Target::Fallback { .. }),
-        engine::Action::Checkpoint { .. } => false,
+        engine::Action::Checkpoint { .. }
+        | engine::Action::Focus(_)
+        | engine::Action::TextEntry(_) => false,
     };
     if events.iter().any(is_fallback) {
         limitations.push(
@@ -149,6 +195,14 @@ fn step(
         );
         limitations.push(
             "Secure-field check unavailable: it is unknown whether this was a password field."
+                .into(),
+        );
+    }
+    let is_entry = |event: &&engine::Event| matches!(event.action, engine::Action::TextEntry(_));
+    if events.iter().any(is_entry) {
+        limitations.push(
+            "What was typed was not recorded, and it is unknown whether anything was. A person \
+             wrote what the instruction says about it."
                 .into(),
         );
     }
@@ -170,7 +224,11 @@ fn step(
         // It starts as a description of the event, and may still be that.
         instruction: Statement {
             text: authored.instruction.clone(),
-            source: if events.is_empty() { HUMAN } else { REVIEWED },
+            source: if events.is_empty() || step.is_text_entry() {
+                HUMAN
+            } else {
+                REVIEWED
+            },
         },
         rationale: statement(&authored.rationale, HUMAN),
         approval_required: gate.is_some(),
@@ -191,6 +249,16 @@ fn step(
         evidence,
         expected_outcome: statement(&authored.expected_outcome, HUMAN),
         observed_outcome: statement(&authored.observed_outcome, CONFIRMED),
+        branch_notes: authored
+            .branch_notes
+            .iter()
+            .map(|note| BranchNote {
+                condition: note.condition.clone(),
+                outcome: note.outcome.clone(),
+                source: HUMAN,
+                observed: false,
+            })
+            .collect(),
         limitations,
     })
 }
@@ -206,21 +274,47 @@ fn statement(text: &Option<String>, source: &'static str) -> Option<Statement> {
     Some(Statement { text, source })
 }
 
+/// `None` if there are none, because that means the author did not specify any.
+fn statements(texts: &[String]) -> Option<Vec<Statement>> {
+    let statements = texts.iter().map(|text| Statement {
+        text: text.clone(),
+        source: HUMAN,
+    });
+    (!texts.is_empty()).then(|| statements.collect())
+}
+
+/// A reason as it is called in the bundle, and in words.
+type NoImages = (&'static str, &'static str);
+
+/// Why a step without any click has no images.
+fn no_images(action: &engine::Action) -> NoImages {
+    match action {
+        engine::Action::Focus(_) => ("focus-change", "a change of focus has no images"),
+        engine::Action::TextEntry(_) => ("text-entry", "it could show what was typed"),
+        // A click always has images, or its own reason why there are none.
+        engine::Action::Checkpoint { .. } | engine::Action::Click(_) => {
+            ("checkpoint", "a checkpoint has no images")
+        }
+    }
+}
+
 /// The screenshots that are in the bundle so far.
 struct Pictures<'a> {
     store: &'a SessionStore,
     session: &'a Session,
     paths: HashMap<AssetId, String>,
+    /// By path.
+    images: BTreeMap<String, PreviewImage>,
 }
 
 impl Pictures<'_> {
     /// Adds an image to the bundle, unless it is there already. `None` stands for a step without
-    /// events, and for an event that never has images.
+    /// events, and an error says why its kind of event never has images.
     fn image(
         &mut self,
         step: model::StepId,
-        image: Option<(Option<engine::Image>, Moment)>,
-        staging: &mut Staging,
+        image: Option<(std::result::Result<engine::Image, NoImages>, Moment)>,
+        files: &mut Files,
     ) -> Result<Image> {
         let unavailable = |reason, explanation: String| {
             Ok(Image::Unavailable {
@@ -231,8 +325,9 @@ impl Pictures<'_> {
         let Some((image, moment)) = image else {
             return unavailable("not-recorded", "nothing was recorded for this step".into());
         };
-        let Some(image) = image else {
-            return unavailable("checkpoint", "a checkpoint has no images".into());
+        let image = match image {
+            Ok(image) => image,
+            Err((reason, explanation)) => return unavailable(reason, explanation.into()),
         };
         let (screenshot, describe): (_, fn(Screenshot) -> Image) = match &image {
             engine::Image::Captured(screenshot) => (screenshot, Image::Captured),
@@ -253,6 +348,7 @@ impl Pictures<'_> {
         let path = match self.paths.get(&asset.id) {
             Some(path) => path.clone(),
             None => {
+                files.may_go_on()?;
                 let clean = self.store.read_clean_image(self.session.id, asset);
                 let clean = clean.map_err(failed)?;
                 // Positions would be wrong, and it cannot be what was recorded.
@@ -260,7 +356,9 @@ impl Pictures<'_> {
                     let problem = format!("{} does not have the recorded size", asset.id);
                     return Err(failed(demonstral_storage::Error::Damaged(problem)));
                 }
-                let path = staging.add_shared(screenshot_path(step, moment), &clean.png)?;
+                let path = files.add_shared(screenshot_path(step, moment), &clean.png)?;
+                let image = || PreviewImage::new(&path, asset, &clean);
+                self.images.entry(path.clone()).or_insert_with(image);
                 self.paths.insert(asset.id, path.clone());
                 path
             }
@@ -281,15 +379,16 @@ impl Pictures<'_> {
 
 /// Leaves out the window's title and everything else that is not part of the contract.
 fn action(event: &engine::Event) -> Action {
-    let click = match &event.action {
+    let target = match &event.action {
         engine::Action::Checkpoint { .. } => {
             return Action::Checkpoint {
                 label: text(event, CapturedText::Label, "human-provided"),
             };
         }
-        engine::Action::Click(click) => click,
+        engine::Action::Click(click) => &click.target,
+        engine::Action::Focus(focus) | engine::Action::TextEntry(focus) => &focus.target,
     };
-    let target = match &click.target {
+    let target = match target {
         engine::Target::Accessibility {
             role,
             label,
@@ -314,10 +413,25 @@ fn action(event: &engine::Event) -> Action {
             secure_field_check: "unavailable",
         },
     };
-    Action::Click {
-        app: text(event, CapturedText::App, "system"),
-        window: WINDOW,
-        target,
+    let app = text(event, CapturedText::App, "system");
+    let window = WINDOW;
+    match &event.action {
+        engine::Action::Focus(_) => Action::FocusChange {
+            app,
+            window,
+            target,
+        },
+        engine::Action::TextEntry(_) => Action::TextEntry {
+            app,
+            window,
+            target,
+            typed_text: "not-recorded",
+        },
+        _ => Action::Click {
+            app,
+            window,
+            target,
+        },
     }
 }
 
@@ -366,7 +480,9 @@ fn recording(session: &Session, workflow: &Workflow) -> Recording {
     actions.sort_by_key(|(event, _)| **event);
     let mut apps = Vec::new();
     for (_, action) in actions {
-        if let Action::Click { app, .. } = action
+        if let Action::Click { app, .. }
+        | Action::FocusChange { app, .. }
+        | Action::TextEntry { app, .. } = action
             && let Some(app) = &app.text
             && !apps.contains(app)
         {
@@ -413,7 +529,8 @@ fn limitations(session: &Session, included: &[&model::Step]) -> Vec<String> {
     }
     if !session.journal.incomplete.is_empty() {
         limitations.push(
-            "Some clicks can be missing. The manifest lists when, under recording.incomplete."
+            "Some clicks or text entries can be missing. The manifest lists when, under \
+             recording.incomplete."
                 .into(),
         );
     }

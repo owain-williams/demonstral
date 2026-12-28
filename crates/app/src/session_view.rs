@@ -80,7 +80,7 @@ impl SessionView {
     fn opened_session(services: Services, session: Session, cx: &mut Context<Self>) -> Content {
         let state = session.summary.state;
         if !matches!(state, SessionState::Draft | SessionState::Ready) {
-            let review = cx.new(|cx| Review::new(services.store, session, cx));
+            let review = cx.new(|cx| Review::new(services, session, cx));
             // The header shows whether edits are saved.
             cx.observe(&review, |_, _, cx| cx.notify()).detach();
             return Content::Review(review);
@@ -451,7 +451,7 @@ fn describe_incomplete(part: &Incomplete) -> String {
         IncompleteCause::ObserverStopped => "macOS stopped reporting mouse clicks",
         IncompleteCause::NotInTime => "recording paused or stopped before a click could be checked",
         IncompleteCause::CheckFailed => {
-            "Demonstral could not check that a click was safe to record"
+            "Demonstral could not check that something was safe to record"
         }
     };
     format!("{when}, because {cause}")
@@ -493,7 +493,7 @@ fn problems(session: &Session) -> Vec<(&'static str, String)> {
         let list: Vec<_> = parts.map(describe_incomplete).collect();
         problems.push((
             "Recording incomplete",
-            format!("Clicks may be missing {}.", list.join("; ")),
+            format!("Clicks or text entries may be missing {}.", list.join("; ")),
         ));
     }
     if !session.missing_assets.is_empty() {

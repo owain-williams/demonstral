@@ -4,7 +4,7 @@ use demonstral_engine::{
     Action, Click, Event, Frame, Image, Label, LabelSource, Mapping, NoImage, PauseReason, Scope,
     ScreenPoint, Shot, SuspendReason, Target, WindowContext,
 };
-use demonstral_model::{ApprovalGate, AssetId, Decision, EventId};
+use demonstral_model::{ApprovalGate, AssetId, BranchNote, Decision, EventId};
 
 use super::*;
 
@@ -298,7 +298,7 @@ fn changes_are_refused_while_someone_else_holds_the_session() {
     let id = ready_session(&store);
     // As a recording does just before it saves that it has started.
     let journal = File::open(store.dir(id).join(JOURNAL_FILE)).unwrap();
-    journal::lock(&journal).unwrap();
+    let journal = journal::lock(journal).unwrap();
     let before = snapshot(root.path());
 
     let transition = store.transition(id, SessionAction::BackToDraft);
@@ -308,6 +308,19 @@ fn changes_are_refused_while_someone_else_holds_the_session() {
     assert_eq!(snapshot(root.path()), before);
 
     drop(journal);
+    store.transition(id, SessionAction::BackToDraft).unwrap();
+}
+
+#[test]
+fn a_process_that_is_being_started_does_not_prolong_a_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = ready_session(&store);
+    let journal = File::open(store.dir(id).join(JOURNAL_FILE)).unwrap();
+    // Shares the lock, as the copy in a new process does.
+    let _copy = journal.try_clone().unwrap();
+    drop(journal::lock(journal).unwrap());
+
     store.transition(id, SessionAction::BackToDraft).unwrap();
 }
 
@@ -390,8 +403,8 @@ fn unreadable_sessions_are_explained_and_left_unchanged() {
         id
     };
     let newer = r#""schemaVersion": 99"#;
-    let session = r#""schemaVersion": 5"#;
-    let workflow = r#""schemaVersion": 5"#;
+    let session = r#""schemaVersion": 6"#;
+    let workflow = r#""schemaVersion": 7"#;
     let cases = [
         (damage("session.json", "{", ""), "session.json", true),
         (
@@ -524,6 +537,10 @@ fn authored_text_and_decisions_survive_a_restart_and_leave_the_events_alone() {
     let mut workflow = store.open(id).unwrap().workflow;
     let [first, second] = [0, 1].map(|index| workflow.steps()[index].id);
     workflow.set_goal("Book a slot");
+    workflow.edit_details(|details| {
+        details.trigger = Some("A customer calls".into());
+        details.questions = vec!["Who pays?".into(), "By when?".into()];
+    });
     workflow.edit_step(first, |step| {
         step.title = Some("Title".into());
         step.rationale = Some("Rationale".into());
@@ -532,6 +549,10 @@ fn authored_text_and_decisions_survive_a_restart_and_leave_the_events_alone() {
         step.approval_gate = Some(ApprovalGate {
             name: "Price".into(),
             instruction: "Ask the account holder".into(),
+        });
+        step.branch_notes.push(BranchNote {
+            condition: "No slot is free".into(),
+            outcome: "Choose another date".into(),
         });
     });
     workflow.decide(first, Decision::Reviewed).unwrap();
@@ -970,6 +991,9 @@ fn a_redacted_text_is_gone_from_every_file() {
         let id = session_with_private_image(&store, true);
         let mut session = store.open(id).unwrap();
         session.workflow.set_goal("Use the synthetic secret");
+        session.workflow.edit_details(|details| {
+            details.questions = vec!["Is synthetic secret still valid?".into()];
+        });
         let label = CapturedText::Label;
         let contained = session.redact_text(EventId(2), label, "My synthetic secret");
         assert_eq!(

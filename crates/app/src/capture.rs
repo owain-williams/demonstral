@@ -46,7 +46,7 @@ impl Capture {
             Input::Down { at, look } => {
                 self.pressed = self.down(at, look);
                 if self.pressed.is_none() {
-                    self.live.forget_press();
+                    self.forget_press();
                 }
             }
             Input::Up {
@@ -57,13 +57,19 @@ impl Capture {
                 let pressed = self.pressed.take_if(|pressed| pressed.at == pressed_at);
                 match pressed {
                     Some(pressed) if is_click => self.offer(pressed, at),
-                    Some(_) => self.live.forget_press(),
+                    Some(_) => self.forget_press(),
                     None => {}
                 }
             }
             // The click under way is not affected: if its own release is missing, no other
             // release is taken for it, and what was missed includes it.
             Input::Missed(missed) => self.missed(missed),
+        }
+    }
+
+    fn forget_press(&self) {
+        if self.live.forget_press() {
+            self.save();
         }
     }
 

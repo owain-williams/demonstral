@@ -22,6 +22,62 @@
     "goal": {
       "$ref": "#/$defs/humanAuthored"
     },
+    "trigger": {
+      "description": "When or why to start, and in what context. Null if unspecified.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/humanAuthored"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "prerequisites": {
+      "description": "What must be in place first. Null if unspecified.",
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/humanAuthored"
+          },
+          "minItems": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "assumptions": {
+      "description": "Apps and versions the workflow is written for. Null if unspecified.",
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/humanAuthored"
+          },
+          "minItems": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "requiredPermissions": {
+      "description": "What whoever carries it out must be allowed to do. States a need and grants nothing. Null if unspecified.",
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/humanAuthored"
+          },
+          "minItems": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "excludedSteps": {
       "type": "integer",
       "minimum": 0
@@ -33,7 +89,64 @@
       },
       "minItems": 1
     },
+    "successCriterion": {
+      "description": "What must be true at the end. Null if unspecified.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/humanAuthored"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "manualVerification": {
+      "description": "What a person checks at the end. Null if unspecified.",
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/humanAuthored"
+          },
+          "minItems": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "unresolvedQuestions": {
+      "description": "What the author left open. Null if unspecified.",
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/humanAuthored"
+          },
+          "minItems": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "knownLimitations": {
+      "description": "Limits the author knows of. Null if unspecified.",
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/humanAuthored"
+          },
+          "minItems": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "limitations": {
+      "description": "Limits of the recording, as found by Demonstral.",
       "type": "array",
       "items": {
         "type": "string",
@@ -47,8 +160,16 @@
     "revision",
     "notices",
     "goal",
+    "trigger",
+    "prerequisites",
+    "assumptions",
+    "requiredPermissions",
     "excludedSteps",
     "steps",
+    "successCriterion",
+    "manualVerification",
+    "unresolvedQuestions",
+    "knownLimitations",
     "limitations"
   ],
   "additionalProperties": false,
@@ -230,6 +351,64 @@
             "app",
             "window",
             "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The keyboard focus moved to a control, other than by clicking it.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "focus-change"
+            },
+            "app": {
+              "$ref": "#/$defs/text"
+            },
+            "window": {
+              "type": "string",
+              "pattern": "^window-[0-9]+$",
+              "description": "A neutral reference. Window titles are left out."
+            },
+            "target": {
+              "$ref": "#/$defs/target"
+            }
+          },
+          "required": [
+            "kind",
+            "app",
+            "window",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The keyboard focus came to a field that text can be entered in. Whether anything was typed is unknown.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "text-entry"
+            },
+            "app": {
+              "$ref": "#/$defs/text"
+            },
+            "window": {
+              "type": "string",
+              "pattern": "^window-[0-9]+$",
+              "description": "A neutral reference. Window titles are left out."
+            },
+            "target": {
+              "$ref": "#/$defs/target"
+            },
+            "typedText": {
+              "const": "not-recorded"
+            }
+          },
+          "required": [
+            "kind",
+            "app",
+            "window",
+            "target",
+            "typedText"
           ],
           "additionalProperties": false
         },
@@ -435,6 +614,8 @@
                 "paused",
                 "stopped",
                 "checkpoint",
+                "focus-change",
+                "text-entry",
                 "not-recorded"
               ]
             },
@@ -451,6 +632,33 @@
           "additionalProperties": false
         }
       ]
+    },
+    "branchNote": {
+      "description": "Written by a person and never observed.",
+      "type": "object",
+      "properties": {
+        "condition": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "const": "human-authored"
+        },
+        "observed": {
+          "const": false
+        }
+      },
+      "required": [
+        "condition",
+        "outcome",
+        "source",
+        "observed"
+      ],
+      "additionalProperties": false
     },
     "step": {
       "type": "object",
@@ -487,7 +695,7 @@
           ]
         },
         "instruction": {
-          "description": "Human-authored if a person added the step. Otherwise it began as a description of what was recorded.",
+          "description": "Human-authored if a person added the step or text was entered in it. Otherwise it began as a description of what was recorded.",
           "anyOf": [
             {
               "$ref": "#/$defs/humanReviewed"
@@ -590,6 +798,13 @@
             }
           ]
         },
+        "branchNotes": {
+          "description": "What to do or expect in cases that are not part of the recording. Empty if the author wrote none.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/branchNote"
+          }
+        },
         "limitations": {
           "type": "array",
           "items": {
@@ -613,6 +828,7 @@
         "evidence",
         "expectedOutcome",
         "observedOutcome",
+        "branchNotes",
         "limitations"
       ],
       "additionalProperties": false,

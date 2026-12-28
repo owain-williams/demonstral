@@ -4,15 +4,17 @@
 //! Must not depend on GPUI or macOS capture code (enforced by `demonstral-boundaries`).
 #![forbid(unsafe_code)]
 
+mod details;
 mod history;
 mod id;
 mod step;
 
 use serde::{Deserialize, Serialize};
 
+pub use details::Details;
 pub use history::{History, Kind};
 pub use id::{AssetId, EventId, InvalidId, StepId};
-pub use step::{ApprovalGate, Authored, Decision, Missing, Step};
+pub use step::{ApprovalGate, Authored, BranchNote, Decision, Missing, Step};
 
 /// What the user has authored about a demonstration. Kept apart from the recorded
 /// events, so that editing a step never changes what was observed.
@@ -20,6 +22,9 @@ pub use step::{ApprovalGate, Authored, Decision, Missing, Step};
 #[serde(rename_all = "camelCase")]
 pub struct Workflow {
     pub goal: Option<String>,
+    /// Changed only through `edit_details`, so that no edit escapes the final confirmation.
+    #[serde(default)]
+    details: Details,
     steps: Vec<Step>,
     /// Number of the most recently issued step ID, so that IDs are never reused.
     last_step: u32,
@@ -38,6 +43,8 @@ pub enum Requirement {
     Goal,
     /// Every step is reviewed or excluded.
     Decisions,
+    /// The user said what to enter wherever text was entered, or excluded the step.
+    TextEntries,
     /// At least one step is not excluded.
     IncludedStep,
     /// The final privacy confirmation, given for exactly what there is now.
@@ -45,9 +52,10 @@ pub enum Requirement {
 }
 
 impl Requirement {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Goal,
         Self::Decisions,
+        Self::TextEntries,
         Self::IncludedStep,
         Self::Confirmation,
     ];
@@ -61,6 +69,9 @@ pub enum CannotCombine {
     /// One was recorded and a person added the other. Together, what the person added would look
     /// as if it had been recorded.
     OnlyOneRecorded,
+    /// The user still has to say what to enter in one of them. The text of the other would hide
+    /// that.
+    NeedsInput,
 }
 
 impl Workflow {
@@ -86,6 +97,11 @@ impl Workflow {
             .filter(|step| step.decision() == Decision::NeedsReview)
     }
 
+    /// The included steps for which the user still has to say what to enter, in order.
+    pub fn needing_input(&self) -> impl Iterator<Item = &Step> {
+        self.included().filter(|step| step.needs_input())
+    }
+
     /// The steps that are not excluded, in order.
     pub fn included(&self) -> impl Iterator<Item = &Step> {
         self.steps
@@ -102,6 +118,7 @@ impl Workflow {
         let is_done = |requirement: &Requirement| match requirement {
             Requirement::Goal => self.goal.is_some(),
             Requirement::Decisions => self.undecided().next().is_none(),
+            Requirement::TextEntries => self.needing_input().next().is_none(),
             Requirement::IncludedStep => self.included().next().is_some(),
             Requirement::Confirmation => self.confirmed_revision == Some(self.revision),
         };
@@ -131,6 +148,26 @@ impl Workflow {
         self.count(changed)
     }
 
+    pub fn details(&self) -> &Details {
+        &self.details
+    }
+
+    /// Changes what the user wrote about the workflow as a whole. Blank texts count as none.
+    /// Returns whether that changed anything.
+    pub fn edit_details(&mut self, edit: impl FnOnce(&mut Details)) -> bool {
+        let mut details = self.details.clone();
+        edit(&mut details);
+        details.tidy();
+        let changed = self.details != details;
+        self.details = details;
+        self.count(changed)
+    }
+
+    /// How many things the author left open. They do not prevent an export, but are counted in it.
+    pub fn unresolved_items(&self) -> usize {
+        self.details.questions.len()
+    }
+
     /// Changes what the user wrote about a step. If that makes a difference, a reviewed step
     /// needs review again; an excluded one stays excluded. Returns whether it did.
     pub fn edit_step(&mut self, id: StepId, edit: impl FnOnce(&mut Authored)) -> bool {
@@ -153,6 +190,7 @@ impl Workflow {
         if let Some(goal) = self.goal.as_deref().and_then(&rewrite) {
             self.set_goal(&goal);
         }
+        self.edit_details(|details| details.rewrite(&rewrite));
         for step in &mut self.steps {
             let has_event = step
                 .source_events
@@ -187,9 +225,18 @@ impl Workflow {
         instruction: impl Into<String>,
         source_events: Vec<EventId>,
     ) -> StepId {
+        self.push_step(|id| Step::new(id, instruction.into(), source_events))
+    }
+
+    /// Appends a step where text was entered, for which the user has to write the instruction.
+    /// Returns its ID.
+    pub fn add_text_entry(&mut self, source_events: Vec<EventId>) -> StepId {
+        self.push_step(|id| Step::text_entry(id, source_events))
+    }
+
+    fn push_step(&mut self, step: impl FnOnce(StepId) -> Step) -> StepId {
         let id = self.new_id();
-        self.steps
-            .push(Step::new(id, instruction.into(), source_events));
+        self.steps.push(step(id));
         self.count(true);
         id
     }
@@ -220,10 +267,12 @@ impl Workflow {
             (next.id == second).then_some((&self.steps[index], next))
         });
         let (first, second) = pair.ok_or(CannotCombine::NotAdjacent)?;
-        if first.is_human_authored() == second.is_human_authored() {
-            Ok(())
-        } else {
+        if first.is_human_authored() != second.is_human_authored() {
             Err(CannotCombine::OnlyOneRecorded)
+        } else if first.needs_input() || second.needs_input() {
+            Err(CannotCombine::NeedsInput)
+        } else {
+            Ok(())
         }
     }
 
@@ -239,12 +288,13 @@ impl Workflow {
     }
 
     /// Makes two steps of one. The second begins at one of its events, but not the first of them,
-    /// and starts with this instruction. Both get new IDs and need review.
+    /// and starts with this instruction, or with `None` if text was entered in it, so that the user has
+    /// to say what to do there. Both get new IDs and need review.
     pub fn split(
         &mut self,
         id: StepId,
         at: EventId,
-        instruction: impl Into<String>,
+        instruction: Option<String>,
     ) -> Option<[StepId; 2]> {
         let index = self.index_of(id)?;
         let events = &self.steps[index].source_events;
@@ -255,7 +305,7 @@ impl Workflow {
         let ids = [self.new_id(), self.new_id()];
         let step = self.steps.remove(index);
         self.steps
-            .splice(index..index, step.split(at, ids, instruction.into()));
+            .splice(index..index, step.split(at, ids, instruction));
         self.count(true);
         Some(ids)
     }
@@ -284,13 +334,14 @@ impl Workflow {
         Some(self.steps.remove(index))
     }
 
-    /// Whether every step ID is unique and was issued by this workflow. False only for
+    /// A step ID that is there twice or was never issued by this workflow. There is one only in
     /// a document that was damaged or changed outside Demonstral.
-    pub fn has_consistent_ids(&self) -> bool {
+    pub fn conflicting_id(&self) -> Option<StepId> {
         let mut ids: Vec<_> = self.steps.iter().map(|step| step.id).collect();
         ids.sort();
-        ids.windows(2).all(|pair| pair[0] != pair[1])
-            && ids.iter().all(|id| (1..=self.last_step).contains(&id.0))
+        let twice = ids.windows(2).find(|pair| pair[0] == pair[1]);
+        let unissued = || ids.iter().find(|id| !(1..=self.last_step).contains(&id.0));
+        twice.map(|pair| &pair[0]).or_else(unissued).copied()
     }
 }
 
@@ -309,7 +360,7 @@ mod tests {
 
         let json = serde_json::to_string(&workflow).unwrap();
         assert_eq!(serde_json::from_str::<Workflow>(&json).unwrap(), workflow);
-        assert!(workflow.has_consistent_ids());
+        assert_eq!(workflow.conflicting_id(), None);
     }
 
     #[test]
@@ -323,7 +374,7 @@ mod tests {
         let json = serde_json::to_string(&workflow).unwrap();
         let mut workflow: Workflow = serde_json::from_str(&json).unwrap();
         assert_eq!(workflow.add_step("Three", vec![]), StepId(3));
-        assert!(workflow.has_consistent_ids());
+        assert_eq!(workflow.conflicting_id(), None);
     }
 
     #[test]
@@ -332,10 +383,10 @@ mod tests {
         workflow.add_step("One", vec![]);
         let mut duplicated = workflow.clone();
         duplicated.steps.push(duplicated.steps[0].clone());
-        assert!(!duplicated.has_consistent_ids());
+        assert_eq!(duplicated.conflicting_id(), Some(StepId(1)));
 
         workflow.steps[0].id = StepId(9);
-        assert!(!workflow.has_consistent_ids());
+        assert_eq!(workflow.conflicting_id(), Some(StepId(9)));
     }
 
     /// Ready to be confirmed, with one step reviewed and one excluded.
@@ -374,8 +425,14 @@ mod tests {
 
     #[test]
     fn any_change_invalidates_the_confirmation_and_is_a_new_revision() {
-        let changes: [fn(&mut Workflow, StepId); 7] = [
+        let changes: [fn(&mut Workflow, StepId); 9] = [
             |workflow, _| assert!(workflow.set_goal("Other")),
+            |workflow, _| {
+                assert!(workflow.edit_details(|details| details.trigger = Some("Monday".into())));
+            },
+            |workflow, _| {
+                assert!(workflow.edit_details(|details| details.questions.push("Who?".into())));
+            },
             |workflow, id| assert!(workflow.edit_step(id, |step| step.title = Some("A".into()))),
             |workflow, id| assert!(workflow.decide(id, Decision::NeedsReview).unwrap()),
             |workflow, id| {
@@ -396,6 +453,10 @@ mod tests {
             let json = serde_json::to_string(&workflow).unwrap();
             let mut workflow: Workflow = serde_json::from_str(&json).unwrap();
             assert!(!workflow.set_goal(" Book a slot "));
+            assert!(!workflow.edit_details(|details| {
+                details.trigger = Some(" ".into());
+                details.questions.push(String::new());
+            }));
             assert_eq!(workflow.remaining(), []);
 
             let revision = workflow.revision();
@@ -403,5 +464,13 @@ mod tests {
             assert!(workflow.revision() > revision);
             assert!(workflow.remaining().contains(&Requirement::Confirmation));
         }
+    }
+
+    #[test]
+    fn a_workflow_saved_before_details_existed_has_none() {
+        let json = r#"{"goal":"Book a slot","steps":[],"lastStep":0}"#;
+        let workflow: Workflow = serde_json::from_str(json).unwrap();
+        assert_eq!(*workflow.details(), Details::default());
+        assert_eq!(workflow.unresolved_items(), 0);
     }
 }

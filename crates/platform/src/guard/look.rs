@@ -19,7 +19,7 @@ use crate::{
 
 /// Roles that stand for an area rather than for a control. A label on one of the first
 /// describes the whole window or page.
-const PAGES: [&str; 5] = [
+pub(super) const PAGES: [&str; 5] = [
     "AXApplication",
     "AXMenu",
     "AXSheet",
@@ -56,6 +56,8 @@ pub enum Found {
 pub(super) trait Controls: Source {
     /// The app that owns whatever is in front at a point.
     fn app_at(&self, point: CGPoint) -> Result<i32, AXError>;
+    /// The control that has the keyboard focus.
+    fn focused_element(&self) -> Result<Self::Element, AXError>;
     fn secure(&self, element: &Self::Element) -> Secure;
     fn label(&self, element: &Self::Element, source: LabelSource) -> Result<String, AXError>;
 }
@@ -63,6 +65,10 @@ pub(super) trait Controls: Source {
 impl Controls for Mac {
     fn app_at(&self, point: CGPoint) -> Result<i32, AXError> {
         Element::system_wide().at(point)?.pid()
+    }
+
+    fn focused_element(&self) -> Result<Element, AXError> {
+        self.0.element(Attribute::FocusedElement)
     }
 
     fn secure(&self, element: &Element) -> Secure {
@@ -248,7 +254,11 @@ impl<S: Controls> Watch<S> {
 
     /// `None` if this is not a control but the area around one that Accessibility does not
     /// know.
-    fn describe(&self, control: &S::Element, window: CGRect) -> Result<Option<Target>, AXError> {
+    pub(super) fn describe(
+        &self,
+        control: &S::Element,
+        window: CGRect,
+    ) -> Result<Option<Target>, AXError> {
         let Some(role) = present(self.source.role(control))? else {
             return Ok(None);
         };

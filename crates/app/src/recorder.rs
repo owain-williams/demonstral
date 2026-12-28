@@ -19,6 +19,7 @@ use gpui::{
 
 use crate::{
     capture::Capture,
+    focus::watch_focus,
     library::recording_availability,
     sampling::sample,
     system::{Check, Observing, System, Watch},
@@ -54,6 +55,7 @@ pub struct Recorder {
     observer: Option<Box<dyn Observing>>,
     _guard: Task<()>,
     _sampling: Task<()>,
+    _focus: Task<()>,
     _tick: Task<()>,
     _quit: Subscription,
 }
@@ -78,10 +80,12 @@ impl Recorder {
         let Watch {
             check,
             camera,
+            focus,
             observer,
         } = system.watch(window, Box::new(move |input| capture.receive(input)));
         let guard = guard(live.clone(), check, cx);
         let sampling = sample(live.clone(), camera, cx);
+        let focus = watch_focus(live.clone(), window.app.name.clone(), focus, cx);
         let tick = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
@@ -120,6 +124,7 @@ impl Recorder {
             observer: Some(observer),
             _guard: guard,
             _sampling: sampling,
+            _focus: focus,
             _tick: tick,
             _quit: quit,
         }

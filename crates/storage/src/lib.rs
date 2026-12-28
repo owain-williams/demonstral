@@ -38,12 +38,15 @@ use uuid::Uuid;
 
 use document::{SessionRecord, WorkflowDocument, from_ms, to_ms};
 use error::While;
+use files::Locked;
 use journal::JOURNAL_FILE;
 
 pub use blocked_apps::BlockedAppsStore;
 pub use error::{Error, Result};
 pub use journal::{Asset, Journal, MissingAsset};
-pub use live::{LiveRecording, Observation, Press, Refused, ResumeRefused, Sample, Status};
+pub use live::{
+    FocusChange, LiveRecording, Observation, Press, Refused, ResumeRefused, Sample, Status,
+};
 pub use picture::CleanImage;
 pub use recording::Recording;
 pub use removal::Removal;
@@ -523,7 +526,7 @@ enum Liveness {
     Live,
     /// Saved as being recorded, but nothing is recording it. While the file is held,
     /// no other part of Demonstral can change the session.
-    Abandoned(File),
+    Abandoned(Locked),
 }
 
 /// Reads a session's record. An abandoned recording is returned as interrupted, which
@@ -534,13 +537,13 @@ fn read_record(dir: &Path) -> Result<(SessionRecord, Liveness)> {
         return Ok((record, Liveness::Idle));
     }
     let journal = open_journal(dir)?;
-    match journal.try_lock_shared() {
-        Ok(()) => {}
+    let journal = match journal.try_lock_shared() {
+        Ok(()) => Locked::new(journal),
         Err(fs::TryLockError::WouldBlock) => return Ok((record, Liveness::Live)),
         Err(fs::TryLockError::Error(error)) => {
             return Err(error).doing("check whether the session is being recorded");
         }
-    }
+    };
     // The recording may have finished properly since the first read.
     let record = SessionRecord::read(dir)?;
     if !record.state.is_active() {
@@ -552,7 +555,7 @@ fn read_record(dir: &Path) -> Result<(SessionRecord, Liveness)> {
 
 /// Locks a session that is not being recorded, then reads its record. Hold the file
 /// until every change is written, so that no recording can start in between.
-fn lock_record(dir: &Path) -> Result<(File, SessionRecord)> {
+fn lock_record(dir: &Path) -> Result<(Locked, SessionRecord)> {
     let journal = journal::open_locked(dir, OpenOptions::new().read(true))?;
     let mut record = SessionRecord::read(dir)?;
     if record.state.is_active() {
@@ -586,7 +589,7 @@ fn write_redacted_images(dir: &Path, mut assets: Vec<Asset>, removal: &Removal) 
 /// anywhere.
 fn clean_up(
     dir: &Path,
-    old_lock: File,
+    old_lock: Locked,
     record: &SessionRecord,
     mut document: WorkflowDocument,
 ) -> Result<()> {

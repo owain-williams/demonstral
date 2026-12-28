@@ -1,10 +1,10 @@
 //! What the screens use from outside GPUI, so that tests can stand in for macOS.
 
-use std::{any::Any, sync::Arc, time::Instant};
+use std::{any::Any, path::Path, sync::Arc, time::Instant};
 
 use demonstral_engine::Shot;
 use demonstral_platform::{
-    AppWindow, Frame, Guard, Handler, Missed, NoShot, Observer, Outline, Permission,
+    AppWindow, Focused, Frame, Guard, Handler, Missed, NoShot, Observer, Outline, Permission,
 };
 use demonstral_policy::Surroundings;
 use demonstral_storage::{BlockedAppsStore, SessionStore};
@@ -23,6 +23,7 @@ pub type Check = Box<dyn FnMut() -> Surroundings + Send>;
 pub struct Watch {
     pub check: Check,
     pub camera: Camera,
+    pub focus: FocusWatch,
     /// Clicks are observed until this is dropped.
     pub observer: Box<dyn Observing>,
 }
@@ -37,6 +38,30 @@ pub struct Camera {
     pub waiting: Box<dyn Fn() -> Option<Instant> + Send>,
 }
 
+/// Tells where the keyboard focus is in one window. Can be used from any thread.
+pub struct FocusWatch {
+    pub focus: Box<dyn Focusing>,
+    /// The same as for the camera.
+    pub waiting: Box<dyn Fn() -> Option<Instant> + Send>,
+}
+
+pub trait Focusing: Send {
+    /// Can take a moment. Call it only while recording.
+    fn look(&mut self) -> Focused;
+    /// Has the next look report the control that has the focus, even if it was reported before.
+    fn forget(&mut self);
+}
+
+impl Focusing for Guard {
+    fn look(&mut self) -> Focused {
+        self.focused()
+    }
+
+    fn forget(&mut self) {
+        self.forget_focus();
+    }
+}
+
 pub trait Observing {
     /// Clicks that would be lost if observing ended now. Never waits.
     fn unfinished(&self) -> Vec<Missed>;
@@ -48,7 +73,7 @@ impl Observing for Observer {
     }
 }
 
-/// What setting up and making a recording needs from macOS. Only what `watch` returns observes
+/// What the screens need from macOS. Only what `watch` returns observes
 /// input or reads a window's pixels.
 pub trait System: Send + Sync {
     fn is_granted(&self, permission: Permission) -> bool;
@@ -62,6 +87,8 @@ pub trait System: Send + Sync {
     /// screenshots of it. Only for
     /// a recording that the user has started.
     fn watch(&self, window: &AppWindow, handler: Handler) -> Watch;
+    /// Shows a folder in Finder. Returns whether that was possible.
+    fn reveal_folder(&self, path: &Path) -> bool;
 }
 
 pub struct Mac;
@@ -104,15 +131,23 @@ impl System for Mac {
                 check: check(),
                 waiting: Box::new(observer.waiting()),
             },
+            focus: FocusWatch {
+                focus: Box::new(Guard::new(window.id, window.pid)),
+                waiting: Box::new(observer.waiting()),
+            },
             observer: Box::new(observer),
         }
+    }
+
+    fn reveal_folder(&self, path: &Path) -> bool {
+        demonstral_platform::reveal_folder(path)
     }
 }
 
 #[cfg(test)]
 pub mod fake {
     use std::{
-        path::Path,
+        path::PathBuf,
         sync::{Mutex, MutexGuard},
         time::Instant,
     };
@@ -138,6 +173,12 @@ pub mod fake {
         handler: Arc<Mutex<Option<Handler>>>,
         /// Clicks that have not been dealt with.
         pub unfinished: Vec<Missed>,
+        /// What a look at the focus finds, unless that was reported already.
+        pub focused: Focused,
+        /// What was reported.
+        reported: Option<Focused>,
+        /// Looks at the focus so far.
+        pub looks: usize,
         /// What the window shows, as one colour.
         pub shows: u8,
         /// Changes what it shows after every screenshot.
@@ -146,6 +187,8 @@ pub mod fake {
         pub no_shot: Option<NoShot>,
         /// Screenshots taken so far.
         pub shots: usize,
+        /// Folders shown in Finder.
+        pub revealed: Vec<PathBuf>,
         /// Runs once, during the next screenshot.
         pub during_shot: Option<Box<dyn FnOnce() + Send>>,
     }
@@ -160,10 +203,14 @@ pub mod fake {
                 surroundings: Surroundings::SAFE,
                 handler: Arc::default(),
                 unfinished: Vec::new(),
+                focused: Focused::Nowhere,
+                reported: None,
+                looks: 0,
                 shows: 1,
                 is_moving: false,
                 no_shot: None,
                 shots: 0,
+                revealed: Vec::new(),
                 during_shot: None,
             }
         }
@@ -236,6 +283,24 @@ pub mod fake {
         }
     }
 
+    impl Focusing for FakeMac {
+        fn look(&mut self) -> Focused {
+            let mut state = self.state();
+            state.looks += 1;
+            let focused = state.focused.clone();
+            if state.reported.as_ref() == Some(&focused) {
+                return Focused::Unchanged;
+            }
+            let is_found = matches!(focused, Focused::Nowhere | Focused::Moved { .. });
+            state.reported = is_found.then(|| focused.clone());
+            focused
+        }
+
+        fn forget(&mut self) {
+            self.state().reported = None;
+        }
+    }
+
     impl System for FakeMac {
         fn is_granted(&self, permission: Permission) -> bool {
             self.state().granted.contains(&permission)
@@ -281,19 +346,32 @@ pub mod fake {
                 let state = self.0.clone();
                 Box::new(move || state.lock().unwrap().surroundings)
             };
-            let (mac, state) = (Self(self.0.clone()), self.0.clone());
+            let mac = Self(self.0.clone());
+            let waiting = || {
+                let state = self.0.clone();
+                Box::new(move || {
+                    let unfinished = &state.lock().unwrap().unfinished;
+                    unfinished.first().map(|missed| missed.from)
+                })
+            };
             Watch {
                 check: check(),
                 camera: Camera {
                     take: Box::new(move || mac.take()),
                     check: check(),
-                    waiting: Box::new(move || {
-                        let unfinished = &state.lock().unwrap().unfinished;
-                        unfinished.first().map(|missed| missed.from)
-                    }),
+                    waiting: waiting(),
+                },
+                focus: FocusWatch {
+                    focus: Box::new(Self(self.0.clone())),
+                    waiting: waiting(),
                 },
                 observer: Box::new(Observed(observed, self.0.clone())),
             }
+        }
+
+        fn reveal_folder(&self, path: &Path) -> bool {
+            self.state().revealed.push(path.into());
+            true
         }
     }
 

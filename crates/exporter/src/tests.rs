@@ -1,20 +1,21 @@
 //! Exports of real sessions on disk, read back as someone without Demonstral would.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Cursor,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    process::Command,
     time::Duration,
 };
 
 use demonstral_engine::{
-    Action, Bounds, CapturedText, Click, Image, Incomplete, IncompleteCause, Label, LabelSource,
-    Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction,
-    SessionState, Shot, Target, WindowContext,
+    Action, Bounds, CapturedText, Click, FocusedControl, Image, Incomplete, IncompleteCause, Label,
+    LabelSource, Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck,
+    SessionAction, SessionState, Shot, Target, WindowContext,
 };
-use demonstral_model::{ApprovalGate, Decision, Workflow};
+use demonstral_model::{ApprovalGate, BranchNote, Decision, Details, Workflow};
 use demonstral_storage::Recording;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -64,11 +65,48 @@ impl Fixture {
         });
     }
 
+    fn preview(&self) -> Result<Preview> {
+        Preview::new(&self.store, self.id, &|| false)
+    }
+
+    /// Which can be had before the review is complete.
+    fn draft(&self) -> Result<Preview> {
+        Preview::draft(&self.store, self.id, &|| false)
+    }
+
     fn export(&self, name: &str) -> Result<PathBuf> {
+        self.export_over(name, Existing::Keep, &|| false)
+    }
+
+    fn replace(&self, name: &str) -> Result<PathBuf> {
+        self.export_over(name, Existing::Replace, &|| false)
+    }
+
+    fn export_over(
+        &self,
+        name: &str,
+        existing: Existing,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<PathBuf> {
         let destination = self.root.path().join(name);
-        let time = SystemTime::UNIX_EPOCH + Duration::from_millis(1_798_416_000_123);
-        export(&self.store, self.id, &destination, time)?.unwrap();
+        let preview = self.preview()?;
+        let exported = preview.export(&self.store, &destination, existing, time(), is_cancelled)?;
+        exported.marked.unwrap();
+        assert_eq!(exported.leftover, None);
         Ok(destination)
+    }
+
+    fn folder(&self) -> PathBuf {
+        let sessions = self.root.path().join("Sessions");
+        sessions.join(self.id.to_string())
+    }
+
+    /// Changes the saved workflow as Demonstral never would.
+    fn tamper(&self, change: impl FnOnce(&mut Value)) {
+        let mut workflow = json(&self.folder(), "workflow.json");
+        change(&mut workflow);
+        let path = self.folder().join("workflow.json");
+        fs::write(path, serde_json::to_vec(&workflow).unwrap()).unwrap();
     }
 
     fn state(&self) -> SessionState {
@@ -83,6 +121,15 @@ impl Fixture {
         names.sort();
         names
     }
+}
+
+fn guide(preview: &Preview) -> String {
+    let parts = preview.guide().iter();
+    parts.map(|part| &*part.markdown).collect()
+}
+
+fn time() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_millis(1_798_416_000_123)
 }
 
 fn shot(shows: u8, secret: bool) -> Shot {
@@ -280,6 +327,11 @@ fn assert_sound(bundle: &Path) {
     assert_eq!(links, screenshots);
     assert_eq!(manifest["counts"]["screenshots"], screenshots.len());
     assert_eq!(manifest["counts"]["steps"], steps.len());
+    let questions = workflow["unresolvedQuestions"].as_array();
+    assert_eq!(
+        manifest["counts"]["unresolvedItems"],
+        questions.map_or(0, Vec::len)
+    );
     let by_step = |key: &str| {
         let ids = steps.iter().flat_map(|step| step[key].as_array().unwrap());
         ids.cloned().collect::<Vec<_>>()
@@ -440,11 +492,222 @@ fn unknown_and_missing_things_are_named() {
     assert_eq!(recording["apps"], serde_json::json!(["Fixture"]));
     for part in [
         "success criterion",
-        "Some clicks can be missing",
+        "Some clicks or text entries can be missing",
         "suspended",
     ] {
         assert!(markdown.contains(part), "{part}");
     }
+}
+
+/// 1: the focus moves to a button. 2: a field with a label. 3: a field without one.
+fn typing() -> Fixture {
+    Fixture::new(|recording| {
+        let control = |role: &str, label: Option<&str>| {
+            let Target::Accessibility { label, bounds, .. } = button(label) else {
+                unreachable!()
+            };
+            Box::new(FocusedControl {
+                window: WindowContext {
+                    app: Some("Fixture".into()),
+                    title: Some(TITLE.into()),
+                },
+                target: Target::Accessibility {
+                    role: role.into(),
+                    label,
+                    bounds,
+                },
+            })
+        };
+        let actions = [
+            Action::Focus(control("AXButton", Some("Approve"))),
+            Action::TextEntry(control("AXTextField", Some("Note"))),
+            Action::TextEntry(control("AXTextField", None)),
+        ];
+        for (action, at_ms) in actions.into_iter().zip([1000, 2000, 3000]) {
+            recording.append(at_ms, action, vec![]).unwrap();
+        }
+    })
+}
+
+#[test]
+fn a_text_entry_blocks_the_export_until_a_person_explains_it() {
+    let fixture = typing();
+    fixture.edit(|workflow| {
+        workflow.set_goal("A note is written");
+        for index in 0..3 {
+            let step = &workflow.steps()[index];
+            let (id, is_text_entry) = (step.id, step.is_text_entry());
+            let decided = workflow.decide(id, Decision::Reviewed);
+            assert_eq!(decided.is_err(), is_text_entry);
+        }
+    });
+    let Err(Error::Remaining(remaining)) = fixture.export("bundle") else {
+        panic!("exported");
+    };
+    assert!(remaining.contains(&Requirement::TextEntries));
+    assert!(fixture.beside().is_empty());
+
+    fixture.edit(|workflow| {
+        let ids = [1, 2].map(|index| workflow.steps()[index].id);
+        workflow.edit_step(ids[0], |step| {
+            step.instruction = "Enter the reason for the visit".into();
+        });
+        workflow.decide(ids[1], Decision::Excluded).unwrap();
+    });
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    assert!(!has(&bundle, TITLE) && !has(&bundle, "step-003"));
+    let workflow = json(&bundle, "workflow.json");
+    let [focus, entry] = &workflow["steps"].as_array().unwrap()[..] else {
+        panic!("{workflow}");
+    };
+    assert_eq!(focus["actions"][0]["kind"], "focus-change");
+    assert_eq!(focus["instruction"]["source"], "human-reviewed");
+    assert_eq!(focus["evidence"]["before"]["reason"], "focus-change");
+    let action = &entry["actions"][0];
+    assert_eq!(action["kind"], "text-entry");
+    assert_eq!(action["typedText"], "not-recorded");
+    assert_eq!(action["target"]["label"]["text"], "Note");
+    assert_eq!(entry["instruction"]["source"], "human-authored");
+    assert_eq!(entry["evidence"]["after"]["reason"], "text-entry");
+    let apps = &json(&bundle, "manifest.json")["recording"]["apps"];
+    assert_eq!(*apps, serde_json::json!(["Fixture"]));
+    let markdown = markdown(&bundle);
+    for part in [
+        "- **Instruction (human-authored):** Enter the reason for the visit",
+        "Text entry, typed text not recorded, in",
+        "Keyboard focus moved to",
+        "What was typed was not recorded, and it is unknown whether anything was.",
+    ] {
+        assert!(markdown.contains(part), "{part}\n{markdown}");
+    }
+}
+
+#[test]
+fn a_text_entry_in_a_combined_step_is_still_named() {
+    let fixture = typing();
+    fixture.edit(|workflow| {
+        let ids = [0, 1, 2].map(|index| workflow.steps()[index].id);
+        workflow.edit_step(ids[1], |step| step.instruction = "Enter the reason".into());
+        workflow.combine(ids[0], ids[1]).unwrap();
+        workflow.decide(ids[2], Decision::Excluded).unwrap();
+    });
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    let step = &json(&bundle, "workflow.json")["steps"][0];
+    // It began as a description of the change of focus.
+    assert_eq!(step["instruction"]["source"], "human-reviewed");
+    assert_eq!(step["actions"][1]["typedText"], "not-recorded");
+    assert_eq!(step["evidence"]["before"]["reason"], "focus-change");
+    assert_eq!(step["evidence"]["after"]["reason"], "text-entry");
+    assert!(markdown(&bundle).contains("What was typed was not recorded"));
+}
+
+const DETAILS: [(&str, &str); 8] = [
+    ("trigger", "Trigger and context"),
+    ("prerequisites", "Prerequisite"),
+    ("assumptions", "App and version assumption"),
+    ("requiredPermissions", "Required permission"),
+    ("successCriterion", "Final success criterion"),
+    ("manualVerification", "Manual verification"),
+    ("unresolvedQuestions", "Unresolved question"),
+    ("knownLimitations", "Known limitation"),
+];
+
+#[test]
+fn details_the_author_left_empty_are_unspecified() {
+    let fixture = five_steps();
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    let (workflow, markdown) = (json(&bundle, "workflow.json"), markdown(&bundle));
+    for (key, name) in DETAILS {
+        assert_eq!(workflow[key], Value::Null, "{key}");
+        let line = format!("\n- **{name} (human-authored):** Unspecified.\n");
+        assert!(markdown.contains(&line), "{name}: {markdown}");
+    }
+    assert!(markdown.contains("- **Unresolved items:** 0\n"));
+    assert!(!markdown.contains("Branch note"));
+}
+
+#[test]
+fn details_and_branch_notes_are_exported_as_written_by_a_person() {
+    let fixture = five_steps();
+    fixture.edit(|workflow| {
+        let list = |name: &str| vec![format!("{name} one"), format!("- {name} <two>")];
+        workflow.edit_details(|details| {
+            *details = Details {
+                trigger: Some("trigger one".into()),
+                prerequisites: list("prerequisites"),
+                assumptions: list("assumptions"),
+                permissions: list("requiredPermissions"),
+                limitations: list("knownLimitations"),
+                success_criterion: Some("successCriterion one".into()),
+                verification: list("manualVerification"),
+                questions: list("unresolvedQuestions"),
+            };
+        });
+        let id = workflow.steps()[1].id;
+        workflow.edit_step(id, |step| {
+            step.branch_notes.push(BranchNote {
+                condition: "No slot is free".into(),
+                outcome: "Choose *another* date".into(),
+            });
+        });
+    });
+    let draft = guide(&fixture.draft().unwrap());
+    assert!(draft.starts_with("# Unspecified.\n"), "{draft}");
+    assert!(fixture.beside().is_empty() && fixture.state() == SessionState::Review);
+
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    let (workflow, markdown) = (json(&bundle, "workflow.json"), markdown(&bundle));
+    assert_eq!(guide(&fixture.draft().unwrap()), markdown);
+    assert_eq!(guide(&fixture.preview().unwrap()), markdown);
+    for (key, name) in DETAILS {
+        let source = "human-authored";
+        let one = serde_json::json!({"text": format!("{key} one"), "source": source});
+        if workflow[key].is_object() {
+            assert_eq!(workflow[key], one);
+            assert!(markdown.contains(&format!("\n- **{name} (human-authored):** {key} one\n")));
+            continue;
+        }
+        let two = serde_json::json!({"text": format!("- {key} <two>"), "source": source});
+        assert_eq!(workflow[key], serde_json::json!([one, two]));
+        for line in [
+            format!("\n- **{name} 1 (human-authored):** {key} one\n"),
+            format!("\n- **{name} 2 (human-authored):** - {key} &lt;two&gt;\n"),
+        ] {
+            assert!(markdown.contains(&line), "{line}");
+        }
+    }
+    assert!(markdown.contains("- **Unresolved items:** 2\n"));
+
+    let step = &workflow["steps"][1];
+    let note = serde_json::json!({
+        "condition": "No slot is free",
+        "outcome": "Choose *another* date",
+        "source": "human-authored",
+        "observed": false,
+    });
+    assert_eq!(step["branchNotes"], serde_json::json!([note]));
+    assert_eq!(workflow["steps"][0]["branchNotes"], serde_json::json!([]));
+    // What was recorded is still there next to it, and does not mention the note.
+    assert_eq!(step["sourceEventIds"], serde_json::json!(["event-002"]));
+    assert_eq!(step["timing"]["startMs"], 2000);
+    let line = r"- **Branch note 1 (human-authored, not observed):** **If:** No slot is free **Then:** Choose \*another\* date";
+    let (_, section) = markdown.split_once("### step-002").unwrap();
+    let (section, _) = section.split_once("### step-003").unwrap();
+    assert!(section.contains(line), "{section}");
+    assert!(section.contains("**Recorded (event-002):**"));
+    assert!(
+        !serde_json::to_string(&events(&bundle))
+            .unwrap()
+            .contains("slot")
+    );
 }
 
 #[test]
@@ -640,8 +903,11 @@ fn whatever_is_at_the_destination_stays() {
     std::os::unix::fs::symlink("nowhere", root.join("link")).unwrap();
     let names = ["empty", "file", "folder", "link"];
     for name in names {
-        let refused = fixture.export(name);
-        assert!(matches!(refused, Err(Error::DestinationExists)), "{name}");
+        let refused = fixture.replace(name);
+        assert!(
+            matches!(refused, Err(Error::DestinationExists(Occupied::Unrelated))),
+            "{name}"
+        );
     }
     assert_eq!(fixture.beside(), names);
     assert_eq!(fs::read_dir(root.join("empty")).unwrap().count(), 0);
@@ -660,11 +926,11 @@ fn a_destination_that_appears_meanwhile_stays_too() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
     let staging = Staging::new(&destination).unwrap();
-    staging.add_unlisted("workflow.md", b"ours").unwrap();
+    staging.write("workflow.md", b"ours").unwrap();
     // Even an empty folder, which the system would replace without asking.
     fs::create_dir(&destination).unwrap();
-    let refused = staging.publish(&destination);
-    assert!(matches!(refused, Err(Error::DestinationExists)));
+    let refused = staging.publish(&destination, five_steps().id, Existing::Replace);
+    assert!(matches!(refused, Err(Error::DestinationExists(_))));
     assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 }
@@ -673,9 +939,8 @@ fn a_destination_that_appears_meanwhile_stays_too() {
 fn an_unreadable_image_stops_the_export_and_is_named() {
     let fixture = five_steps();
     fixture.finish_review();
-    let assets = fixture.root.path().join("Sessions");
-    let assets = assets.join(fixture.id.to_string()).join("assets");
-    fs::write(assets.join("asset-002.png"), "not an image").unwrap();
+    let asset = fixture.folder().join("assets/asset-002.png");
+    fs::write(asset, "not an image").unwrap();
     let error = fixture.export("bundle").unwrap_err();
     assert!(matches!(error, Error::Image(StepId(1), Moment::After, _)));
     assert!(error.to_string().contains("after step-001"), "{error}");
@@ -700,8 +965,11 @@ fn only_the_export_time_differs_between_two_exports() {
     let first = files(&fixture.export("first").unwrap());
     let destination = fixture.root.path().join("second");
     let later = SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
-    export(&fixture.store, fixture.id, &destination, later)
-        .unwrap()
+    let preview = fixture.preview().unwrap();
+    preview
+        .export(&fixture.store, &destination, Existing::Keep, later, &|| {
+            false
+        })
         .unwrap();
     let mut second = files(&destination);
     let old = String::from_utf8(first["manifest.json"].clone()).unwrap();
@@ -712,6 +980,457 @@ fn only_the_export_time_differs_between_two_exports() {
     let new = new.replace(r#""exportedAt": "2030-03-17T17:46:40Z""#, time);
     second.insert("manifest.json".into(), new.into_bytes());
     assert_eq!(first, second);
+}
+
+#[test]
+fn the_preview_is_what_is_exported() {
+    let fixture = five_steps();
+    fixture.edit(|workflow| {
+        let id = workflow.steps()[4].id;
+        workflow.decide(id, Decision::Excluded).unwrap();
+        let id = workflow.steps()[1].id;
+        workflow.edit_step(id, |step| {
+            step.approval_gate = Some(ApprovalGate {
+                name: "Confirm".into(),
+                instruction: "Ask".into(),
+            });
+        });
+    });
+    // It is there to be seen before the confirmation, but not before the rest is done.
+    assert!(matches!(fixture.preview(), Err(Error::Remaining(_))));
+    fixture.finish_review();
+    fixture.edit(|workflow| assert!(workflow.confirm(false)));
+    let preview = fixture.preview().unwrap();
+    assert!(fixture.beside().is_empty(), "nothing is written");
+
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    let files = files(&bundle);
+    let guide = guide(&preview);
+    assert_eq!(guide.as_bytes(), files["workflow.md"]);
+    let names: Vec<_> = preview.guide().iter().map(|part| &*part.name).collect();
+    let steps = ["step-001", "step-002", "step-003", "step-004"];
+    assert_eq!(names[1..5], steps);
+    let mut shown = BTreeSet::new();
+    for image in guide.lines().filter_map(|line| preview.image_in(line)) {
+        let png = preview.read_image(&fixture.store, image).unwrap();
+        assert_eq!(png, files[&image.path]);
+        shown.insert(&image.path);
+    }
+    assert_eq!(shown.len(), 3);
+
+    let counts = preview.counts();
+    let expected = serde_json::json!({
+        "steps": 4, "excludedSteps": 1, "approvalGates": 1, "screenshots": 3, "unresolvedItems": 0,
+    });
+    assert_eq!(serde_json::to_value(counts).unwrap(), expected);
+    assert_eq!(json(&bundle, "manifest.json")["counts"], expected);
+}
+
+#[test]
+fn only_what_was_previewed_is_exported() {
+    let fixture = five_steps();
+    fixture.finish_review();
+    let preview = fixture.preview().unwrap();
+    fixture.edit(|workflow| {
+        workflow.set_goal("Another goal");
+        assert!(workflow.confirm(true));
+    });
+    let destination = fixture.root.path().join("bundle");
+    let export = preview.export(
+        &fixture.store,
+        &destination,
+        Existing::Keep,
+        time(),
+        &|| false,
+    );
+    assert!(matches!(export, Err(Error::ChangedSincePreview)));
+    assert!(fixture.beside().is_empty());
+}
+
+/// A bundle, and a later version of the same workflow that is ready to replace it.
+fn earlier_bundle() -> (Fixture, BTreeMap<String, Vec<u8>>) {
+    let fixture = five_steps();
+    fixture.finish_review();
+    let old = files(&fixture.export("bundle").unwrap());
+    fixture.edit(|workflow| {
+        workflow.set_goal("Two slots are booked");
+        let id = workflow.steps()[0].id;
+        workflow.decide(id, Decision::Excluded).unwrap();
+        assert!(workflow.confirm(true));
+    });
+    (fixture, old)
+}
+
+#[test]
+fn a_bundle_is_replaced_as_a_whole_and_only_after_agreement() {
+    let (fixture, old) = earlier_bundle();
+    let bundle = fixture.root.path().join("bundle");
+    // Finder leaves this behind.
+    fs::write(bundle.join(".DS_Store"), "x").unwrap();
+    assert_eq!(
+        inspect(&bundle, fixture.id).unwrap(),
+        Destination::SameWorkflow
+    );
+    let refused = fixture.export("bundle");
+    assert!(matches!(
+        refused,
+        Err(Error::DestinationExists(Occupied::SameWorkflow))
+    ));
+    fs::remove_file(bundle.join(".DS_Store")).unwrap();
+    assert_eq!(files(&bundle), old);
+
+    fixture.replace("bundle").unwrap();
+    assert_sound(&bundle);
+    assert!(markdown(&bundle).starts_with("# Two slots are booked\n"));
+    assert!(!bundle.join("screenshots/step-001-before.png").exists());
+    assert_eq!(fixture.beside(), ["bundle"]);
+    assert_eq!(fixture.state(), SessionState::Completed);
+    // It is the same as a new one.
+    assert_eq!(files(&bundle), files(&fixture.export("new").unwrap()));
+    // Agreement is not needed where nothing is in the way.
+    fixture.replace("another").unwrap();
+}
+
+#[test]
+fn other_workflows_and_other_peoples_files_are_never_replaced() {
+    let (fixture, _) = earlier_bundle();
+    let bundle = fixture.root.path().join("bundle");
+    let refused = |expected: Occupied| {
+        let before = files(&bundle);
+        match fixture.replace("bundle") {
+            Err(Error::DestinationExists(actual)) => assert_eq!(actual, expected),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(files(&bundle), before);
+        assert_eq!(fixture.beside(), ["bundle"]);
+    };
+    for extra in [
+        "notes.txt",
+        "screenshots/mine.png",
+        "screenshots/step-1-before.png",
+    ] {
+        fs::write(bundle.join(extra), "mine").unwrap();
+        refused(Occupied::OtherFiles);
+        fs::remove_file(bundle.join(extra)).unwrap();
+    }
+    fs::create_dir(bundle.join(".git")).unwrap();
+    refused(Occupied::OtherFiles);
+    fs::remove_dir(bundle.join(".git")).unwrap();
+
+    let manifest = fs::read_to_string(bundle.join("manifest.json")).unwrap();
+    let other = manifest.replace(&fixture.id.to_string(), &five_steps().id.to_string());
+    fs::write(bundle.join("manifest.json"), other).unwrap();
+    refused(Occupied::OtherWorkflow);
+    // Something else that happens to have a file of this name.
+    for unrelated in ["{}", "not JSON"] {
+        fs::write(bundle.join("manifest.json"), unrelated).unwrap();
+        refused(Occupied::Unrelated);
+    }
+
+    // A link to a bundle is not the bundle.
+    fs::write(bundle.join("manifest.json"), manifest).unwrap();
+    std::os::unix::fs::symlink(&bundle, fixture.root.path().join("link")).unwrap();
+    let refused = fixture.replace("link");
+    assert!(matches!(
+        refused,
+        Err(Error::DestinationExists(Occupied::Unrelated))
+    ));
+    fixture.replace("bundle").unwrap();
+}
+
+#[test]
+fn cancelling_at_any_moment_leaves_the_old_bundle_and_nothing_else() {
+    let (fixture, old) = earlier_bundle();
+    let bundle = fixture.root.path().join("bundle");
+    let mut moments = 0;
+    loop {
+        let left = Cell::new(moments);
+        let is_cancelled = || match left.get() {
+            0 => true,
+            more => {
+                left.set(more - 1);
+                false
+            }
+        };
+        match fixture.export_over("bundle", Existing::Replace, &is_cancelled) {
+            Err(Error::Cancelled) => {
+                assert_eq!(files(&bundle), old, "{moments}");
+                assert_eq!(fixture.beside(), ["bundle"], "{moments}");
+                assert_eq!(fixture.state(), SessionState::Review);
+            }
+            exported => {
+                exported.unwrap();
+                break;
+            }
+        }
+        moments += 1;
+    }
+    // Before and after every file, and right before it is moved into place.
+    assert!(moments > 6, "{moments}");
+    assert_ne!(files(&bundle), old);
+    assert_eq!(fixture.beside(), ["bundle"]);
+
+    assert!(matches!(
+        Preview::new(&fixture.store, fixture.id, &|| true),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[test]
+fn failing_at_any_stage_leaves_the_old_bundle_and_nothing_else() {
+    let (fixture, old) = earlier_bundle();
+    let bundle = fixture.root.path().join("bundle");
+    let preview = fixture.preview().unwrap();
+    let replace = || {
+        let replace = Existing::Replace;
+        preview.export(&fixture.store, &bundle, replace, time(), &|| false)
+    };
+    let assert_untouched = || {
+        assert_eq!(files(&bundle), old);
+        assert_eq!(fixture.beside(), ["bundle"]);
+        assert_eq!(fixture.state(), SessionState::Review);
+    };
+
+    // While it is put together: an image is lost after the preview.
+    let asset = fixture.folder().join("assets/asset-003.png");
+    let image = fs::read(&asset).unwrap();
+    fs::remove_file(&asset).unwrap();
+    let error = replace().unwrap_err();
+    assert!(error.to_string().contains("after step-002"), "{error}");
+    assert_untouched();
+    fs::write(&asset, image).unwrap();
+
+    // At the very last step: macOS refuses to move the old bundle.
+    let lock = |flag: &str| {
+        let status = Command::new("chflags").arg(flag).arg(&bundle).status();
+        assert!(status.unwrap().success());
+    };
+    lock("uchg");
+    let refused = replace();
+    lock("nouchg");
+    assert!(matches!(refused, Err(Error::Write(_))), "{refused:?}");
+    assert_untouched();
+
+    replace().unwrap().marked.unwrap();
+    assert_ne!(files(&bundle), old);
+}
+
+#[test]
+fn a_damaged_session_is_refused_and_the_step_is_named() {
+    let refused = |change: fn(&mut Value), expected: &str| {
+        let fixture = five_steps();
+        fixture.finish_review();
+        fixture.tamper(change);
+        let error = fixture.export("bundle").unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains(SECRET), "{error}");
+        assert!(fixture.beside().is_empty());
+    };
+    refused(
+        |workflow| workflow["steps"][1]["sourceEvents"] = serde_json::json!(["event-099"]),
+        "step-002 refers to event-099",
+    );
+    refused(
+        |workflow| {
+            workflow["steps"][1]["sourceEvents"] = serde_json::json!(["event-002", "event-002"]);
+        },
+        "step-002 does not follow the schema of workflow.json, at /steps/1/sourceEventIds",
+    );
+    refused(
+        |workflow| workflow["steps"][1]["id"] = "step-001".into(),
+        "conflicting step IDs (step-001)",
+    );
+}
+
+/// The parts of a sound bundle, changed as no session on disk could cause today.
+#[test]
+fn every_kind_of_broken_bundle_is_recognised_and_the_item_is_named() {
+    let fixture = five_steps();
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    let contents = || Contents {
+        manifest: json(&bundle, "manifest.json"),
+        workflow: json(&bundle, "workflow.json"),
+        events: events(&bundle),
+        guide: markdown(&bundle),
+    };
+    contents().check().unwrap();
+    type Change = fn(&mut Contents);
+    let cases: [(Change, &str); 18] = [
+        (
+            |c| c.manifest["counts"]["unresolvedItems"] = 1.into(),
+            "manifest.json does not agree with the other files on the number of unresolved items",
+        ),
+        (
+            |c| c.workflow["steps"][1]["id"] = "step-001".into(),
+            "step-001 is there twice",
+        ),
+        (
+            |c| c.workflow["steps"][1]["id"] = SECRET.into(),
+            "Step number 2 does not follow the schema of workflow.json, at /steps/1/id",
+        ),
+        (
+            |c| c.workflow["steps"][1]["position"] = 3.into(),
+            "step-002 has the wrong position",
+        ),
+        (
+            |c| c.events[1]["id"] = "event-001".into(),
+            "event-001 is there twice",
+        ),
+        (|c| c.events.swap(0, 1), "event-001 is out of order"),
+        (
+            |c| drop(c.events.remove(1)),
+            "step-002 refers to event-002, which is not in the bundle",
+        ),
+        (
+            |c| c.events[1]["stepIds"] = serde_json::json!(["step-003"]),
+            "step-002 refers to event-002, which does not refer back",
+        ),
+        (
+            |c| c.events[1]["stepIds"] = serde_json::json!(["step-002", "step-009"]),
+            "event-002 refers to step-009, which does not refer back",
+        ),
+        (
+            |c| c.events[1]["action"]["title"] = SECRET.into(),
+            "event-002 does not follow the schema of events.jsonl, at /action",
+        ),
+        (
+            |c| c.manifest["exportedAt"] = SECRET.into(),
+            "manifest.json does not follow its schema, at /exportedAt",
+        ),
+        (
+            |c| c.manifest["files"][1]["path"] = "../../secret".into(),
+            "manifest.json does not follow its schema, at /files/1/path",
+        ),
+        (
+            |c| c.workflow["steps"][0]["evidence"]["before"]["path"] = "/etc/hosts".into(),
+            "step-001 does not follow the schema of workflow.json, at /steps/0/evidence/before",
+        ),
+        (
+            |c| drop(c.manifest["files"].as_array_mut().unwrap().remove(2)),
+            "The image from before step-001 is not in the bundle",
+        ),
+        (
+            |c| {
+                let files = c.manifest["files"].as_array_mut().unwrap();
+                let mut again = files[0].clone();
+                again["bytes"] = 1.into();
+                files.push(again);
+            },
+            "events.jsonl is listed twice",
+        ),
+        (
+            |c| {
+                c.guide
+                    .push_str("![Before](screenshots/step-009-before.png)\n")
+            },
+            "workflow.md refers to an unknown image",
+        ),
+        (
+            |c| {
+                let line = "](screenshots/step-002-after.png)";
+                c.guide = c.guide.replace(line, "");
+            },
+            "screenshots/step-002-after.png is missing from workflow.md",
+        ),
+        (
+            |c| c.manifest["counts"]["steps"] = 4.into(),
+            "manifest.json does not agree with the other files on the number of steps",
+        ),
+    ];
+    for (change, expected) in cases {
+        let mut contents = contents();
+        change(&mut contents);
+        let problem = contents.check().unwrap_err().to_string();
+        assert!(problem.starts_with(expected), "{problem} / {expected}");
+        assert!(!problem.contains(SECRET), "{problem}");
+    }
+}
+
+#[test]
+fn what_was_written_is_read_back() {
+    let root = tempfile::tempdir().unwrap();
+    let staging = Staging::new(&root.path().join("bundle")).unwrap();
+    let entry = FileEntry {
+        path: "workflow.md".into(),
+        bytes: 4,
+        sha256: sha256(b"ours"),
+    };
+    let verify = || match staging.verify(std::slice::from_ref(&entry), b"{}") {
+        Err(Error::Invalid(problem)) => problem.to_string(),
+        other => panic!("{other:?}"),
+    };
+    staging.write("manifest.json", b"{}").unwrap();
+    assert_eq!(verify(), "workflow.md was not written correctly");
+    staging.write("workflow.md", b"ours").unwrap();
+    // On some disks macOS keeps attributes of a file next to it.
+    staging.write("._workflow.md", b"").unwrap();
+    staging.write("._screenshots", b"").unwrap();
+    staging.verify(std::slice::from_ref(&entry), b"{}").unwrap();
+    staging.write("screenshots/._x.png", b"").unwrap();
+    assert_eq!(
+        verify(),
+        "screenshots/._x.png does not belong in the bundle"
+    );
+    fs::remove_file(staging.path().join("screenshots/._x.png")).unwrap();
+    staging.write("screenshots/x.png", b"").unwrap();
+    assert_eq!(verify(), "screenshots/x.png does not belong in the bundle");
+}
+
+#[test]
+fn an_earlier_bundle_with_attribute_files_of_macos_can_be_replaced() {
+    let (fixture, _) = earlier_bundle();
+    let bundle = fixture.root.path().join("bundle");
+    for name in [
+        "._workflow.md",
+        "._screenshots",
+        "._.DS_Store",
+        "screenshots/._step-001-before.png",
+    ] {
+        fs::write(bundle.join(name), "x").unwrap();
+    }
+    // Next to nothing that Demonstral made.
+    fs::write(bundle.join("._notes.txt"), "mine").unwrap();
+    assert!(matches!(
+        fixture.replace("bundle"),
+        Err(Error::DestinationExists(Occupied::OtherFiles))
+    ));
+    fs::remove_file(bundle.join("._notes.txt")).unwrap();
+    fixture.replace("bundle").unwrap();
+    assert_sound(&bundle);
+    assert_eq!(fixture.beside(), ["bundle"]);
+}
+
+/// Set `DEMONSTRAL_EXFAT_DIR` to an empty folder on an exFAT disk.
+#[test]
+#[ignore = "needs an exFAT disk"]
+fn exports_to_a_disk_without_extended_attributes() {
+    let fixture = five_steps();
+    fixture.finish_review();
+    let dir = PathBuf::from(std::env::var_os("DEMONSTRAL_EXFAT_DIR").unwrap());
+    let destination = dir.join("bundle");
+    let preview = fixture.preview().unwrap();
+    let export =
+        |existing| preview.export(&fixture.store, &destination, existing, time(), &|| false);
+    export(Existing::Keep).unwrap().marked.unwrap();
+    let status = Command::new("xattr")
+        .args(["-w", "com.example.test", "x"])
+        .arg(destination.join("workflow.md"))
+        .status();
+    assert!(status.unwrap().success());
+    assert!(destination.join("._workflow.md").exists());
+    let found = inspect(&destination, fixture.id).unwrap();
+    assert_eq!(found, Destination::SameWorkflow);
+    // Not every disk can swap two folders. Either way one whole bundle is there.
+    match export(Existing::Replace) {
+        Ok(_) | Err(Error::CannotReplace) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(destination.join("manifest.json").exists());
+    let names = fs::read_dir(&dir).unwrap();
+    let mut names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    assert!(!names.any(|name| name.contains("demonstral-export")));
 }
 
 #[test]
@@ -747,7 +1466,9 @@ fn the_authored_order_is_exported_with_its_recorded_sources() {
         let id: Vec<_> = workflow.steps().iter().map(|step| step.id).collect();
         workflow.combine(id[0], id[1]).unwrap();
         workflow.combine(id[2], id[3]).unwrap();
-        let split = workflow.split(id[2], EventId(4), "Open it").unwrap();
+        let split = workflow
+            .split(id[2], EventId(4), Some("Open it".into()))
+            .unwrap();
         assert!(workflow.move_step(split[1], 0));
         let added = workflow.insert_step_after(split[1]).unwrap();
         workflow.edit_step(added, |step| step.instruction = "Press Return".into());
