@@ -701,6 +701,13 @@ impl Review {
         if annotated.any(|annotations| annotations.has_blank_label()) {
             obstacles.push("Write the text of every label on the images, or remove it.".into());
         }
+        if self
+            .screenshots()
+            .iter()
+            .any(|image| self.cuts_label(image))
+        {
+            obstacles.push("Make room for all of the text of every label on the images.".into());
+        }
         if self.has_marked_areas() {
             obstacles.push("Apply or cancel the redaction.".into());
         }
@@ -724,14 +731,18 @@ impl Review {
         })
     }
 
-    /// Loads the images of the selected step, and lets go of any others.
-    fn load_pictures(&mut self, cx: &mut Context<Self>) {
-        let needed: Vec<Screenshot> = self
-            .selected()
+    /// The captured images of the selected step.
+    fn screenshots(&self) -> Vec<Screenshot> {
+        self.selected()
             .into_iter()
             .flat_map(|(_, step)| [Side::Before, Side::After].map(|side| self.image(step, side)))
             .filter_map(|image| image?.screenshot().copied())
-            .collect();
+            .collect()
+    }
+
+    /// Loads the images of the selected step, and lets go of any others.
+    fn load_pictures(&mut self, cx: &mut Context<Self>) {
+        let needed = self.screenshots();
         let is_needed = |id: &AssetId| needed.iter().any(|screenshot| screenshot.asset == *id);
         for (_, picture) in self.pictures.extract_if(|id, _| !is_needed(id)) {
             drop_picture(picture, cx);

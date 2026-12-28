@@ -4,7 +4,7 @@
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use demonstral_engine::Screenshot;
-use demonstral_exporter::{label_area, unknown_letters, visible_area};
+use demonstral_exporter::{label_area, label_fits, unknown_letters, visible_area};
 use demonstral_model::{AnnotationId, Annotations, Area, AssetId, Kind, Mark, Spot};
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Div, Entity, FocusHandle, Focusable, FontWeight,
@@ -77,7 +77,7 @@ impl Annotating {
         (self.size.0 as f32, self.size.1 as f32)
     }
 
-    /// Moves some sides of an annotation, if it is still large enough then.
+    /// Changes the size of an annotation, if it is still large enough then, or moves it.
     fn dragged(
         &self,
         all: &Annotations,
@@ -88,8 +88,12 @@ impl Annotating {
     ) -> Option<Annotations> {
         let rect = original.drag(sides, by, self.image_size());
         let mut all = all.clone();
-        is_large_enough(&all, id, rect, self.scale as f32, self.image_size())
-            .then(|| place(&mut all, id, rect))?;
+        if sides != Sides::ALL
+            && !is_large_enough(&all, id, rect, self.scale as f32, self.image_size())
+        {
+            return None;
+        }
+        place(&mut all, id, rect);
         Some(all)
     }
 }
@@ -185,11 +189,7 @@ fn is_large_enough(
     size: (f32, f32),
 ) -> bool {
     let mark = match id {
-        // A small image can be cropped to all of it.
-        AnnotationId::Crop => {
-            let smallest = (SMALLEST_CROP * scale).min(size.0).min(size.1);
-            return rect.is_at_least(smallest);
-        }
+        AnnotationId::Crop => return rect.is_at_least(smallest_crop(size, scale)),
         AnnotationId::Mark(index) => all.marks.get(index),
     };
     match mark {
@@ -200,6 +200,52 @@ fn is_large_enough(
         // Its text decides how large it is.
         Some(Mark::Label { .. }) => true,
         None => false,
+    }
+}
+
+fn cuts_label(all: &Annotations, size: (u32, u32), scale: f64) -> bool {
+    // Without anything visible there is no image either, which is said instead.
+    visible_area(size, all)
+        .is_some_and(|visible| all.texts().any(|text| !label_fits(text, visible, scale)))
+}
+
+/// Smallest side of a crop, in pixels. A small image can be cropped to all of it.
+fn smallest_crop(size: (f32, f32), scale: f32) -> f32 {
+    (SMALLEST_CROP * scale).min(size.0).min(size.1)
+}
+
+/// A little less than the whole image, if that is large enough.
+fn first_crop(size: (f32, f32), scale: f32) -> Area {
+    let smallest = smallest_crop(size, scale).ceil();
+    let (width, height) = ((size.0 * 0.8).max(smallest), (size.1 * 0.8).max(smallest));
+    let (left, top) = ((size.0 - width) / 2., (size.1 - height) / 2.);
+    area_of(Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
+
+/// Where the mark with this index begins: in the middle of what is visible, but not exactly on top
+/// of the one before, and large enough to be changed.
+fn first_place(visible: Area, index: usize, scale: f32) -> Rect {
+    let shift = (index % 5) as f32 * 0.05;
+    let smallest = (SMALLEST * scale).ceil();
+    // Where it begins and ends, along one side of what is visible.
+    let along = |start: u32, length: u32, from: f32, part: f32| {
+        let (start, length) = (start as f32, length as f32);
+        let extent = (length * part).max(smallest).min(length);
+        let begin = (length * (from + shift)).min(length - extent);
+        (start + begin, start + begin + extent)
+    };
+    let (left, right) = along(visible.x, visible.width, 0.35, 0.3);
+    let (top, bottom) = along(visible.y, visible.height, 0.4, 0.15);
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
     }
 }
 
@@ -234,6 +280,13 @@ impl Review {
             Some(result) => Some(result.clone()),
             None => self.session.workflow.annotations(asset).cloned(),
         }
+    }
+
+    /// Whether an image has a label with more text than there is room for.
+    pub(super) fn cuts_label(&self, screenshot: &Screenshot) -> bool {
+        let size = (screenshot.width, screenshot.height);
+        self.annotations(screenshot.asset)
+            .is_some_and(|all| cuts_label(&all, size, screenshot.mapping.scale))
     }
 
     /// How an image has to be drawn. `None` if that is as it was captured.
@@ -288,13 +341,7 @@ impl Review {
         for (_, drawn) in gone {
             drawn.discard(cx);
         }
-        let shown: Vec<Screenshot> = self
-            .selected()
-            .into_iter()
-            .flat_map(|(_, step)| [Side::Before, Side::After].map(|side| self.image(step, side)))
-            .filter_map(|image| image?.screenshot().copied())
-            .collect();
-        for screenshot in shown {
+        for screenshot in self.screenshots() {
             let asset = screenshot.asset;
             let Some(Picture::Shown(captured)) = self.pictures.get(&asset) else {
                 continue;
@@ -512,20 +559,7 @@ impl Review {
             height,
         });
         let index = all.marks.len();
-        // Not exactly on top of the one before.
-        let shift = (index % 5) as f32 * 0.05;
-        let visible = rect_of(visible);
-        let (width, height) = (visible.right - visible.left, visible.bottom - visible.top);
-        let (left, top) = (
-            visible.left + width * (0.35 + shift),
-            visible.top + height * (0.4 + shift),
-        );
-        let mark = make(Rect {
-            left,
-            top,
-            right: left + width * 0.3,
-            bottom: top + height * 0.15,
-        });
+        let mark = make(first_place(visible, index, annotating.scale as f32));
         let is_label = matches!(mark, Mark::Label { .. });
         self.change_annotations(|_| Kind::Annotation, cx, |all| all.marks.push(mark));
         if let Some(annotating) = &mut self.annotating {
@@ -544,13 +578,7 @@ impl Review {
             return;
         };
         annotating.selected = Some(AnnotationId::Crop);
-        let (width, height) = annotating.image_size();
-        let crop = area_of(Rect {
-            left: width * 0.1,
-            top: height * 0.1,
-            right: width * 0.9,
-            bottom: height * 0.9,
-        });
+        let crop = first_crop(annotating.image_size(), annotating.scale as f32);
         // Too small to be cropped any further.
         if crop.width == 0 || crop.height == 0 {
             return;
@@ -868,9 +896,17 @@ impl Review {
         let blank = all
             .has_blank_label()
             .then_some("! A label without text is not exported. Write its text, or remove it.");
+        let cut = cuts_label(&all, annotating.size, annotating.scale).then_some(
+            "! There is no room for all of the text of a label. Shorten it, or make the crop larger.",
+        );
         div()
             .font_weight(FontWeight::BOLD)
             .child(text!(id = "status", status))
+            .children(cut.map(|cut| {
+                div()
+                    .debug_selector(|| "cut-label".into())
+                    .child(text!(id = "cut", cut))
+            }))
             .children(blank.map(|blank| {
                 div()
                     .debug_selector(|| "blank-label".into())
@@ -1234,6 +1270,35 @@ mod tests {
         // A label is found where it is drawn, which is inside the crop.
         let rect = find(&all(), AnnotationId::Mark(1), SIZE, 1.).unwrap();
         assert_eq!((rect.left, rect.top), (100., 50.));
+    }
+
+    #[test]
+    fn what_is_added_is_large_enough_wherever_it_is() {
+        for scale in [1., 1.5, 2.] {
+            for (width, height) in [(400, 300), (400, 24), (24, 24), (30, 26)] {
+                let points = |side: u32| (side as f32 * scale) as u32;
+                let size = (points(width), points(height));
+                let whole = Area {
+                    x: 0,
+                    y: 0,
+                    width: size.0,
+                    height: size.1,
+                };
+                let size = (size.0 as f32, size.1 as f32);
+                let crop = first_crop(size, scale);
+                assert_eq!(crop.within(&whole), Some(crop));
+                let all = Annotations::default();
+                let is_large =
+                    is_large_enough(&all, AnnotationId::Crop, rect_of(crop), scale, size);
+                assert!(is_large, "{crop:?} at {scale}");
+                for index in 0..5 {
+                    let area = area_of(first_place(crop, index, scale));
+                    assert_eq!(area.within(&crop), Some(area));
+                    let is_large = rect_of(area).is_at_least(SMALLEST * scale);
+                    assert!(is_large, "{area:?} at {scale}");
+                }
+            }
+        }
     }
 
     #[test]

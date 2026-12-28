@@ -42,7 +42,7 @@ use publish::Staging;
 pub use check::Problem;
 pub use contract::Counts;
 pub use destination::{Destination, Occupied, inspect};
-pub use draw::{annotate, label_area, unknown_letters, visible_area};
+pub use draw::{annotate, label_area, label_fits, unknown_letters, visible_area};
 pub use markdown::Section;
 
 /// Why nothing was exported. Whatever was at the destination is unchanged.

@@ -206,7 +206,7 @@ Neither ever reverses a redaction or a deletion. What they removed is taken out 
 - Annotations are saved like other edits, apart from the image, which stays as it was captured. They can be changed at any later time.
 - They belong to the image, so every step that uses it shows them. Changing one returns each of these steps to "Needs review", unless it is excluded, and a new final privacy check is needed.
 - After "Done", the image is shown as it will be exported: the same code draws both. Only then can the step be marked reviewed. A label without text prevents that.
-- A label is moved and wrapped so that it stays inside the crop. Letters that its font does not have, such as emoji, are drawn as an empty box, and the screen says which.
+- A label is moved and wrapped so that it stays inside the crop. If there is no room for all of its text, the screen says so, and the step cannot be marked reviewed until you shorten it or make the crop larger. Letters that its font does not have, such as emoji, are drawn as an empty box, and the screen says which.
 
 **A crop is not a redaction.** What is outside it is not exported, but stays in Demonstral's storage. To remove it for good, redact the image, which shows all of it for that. Annotations stay in place on a redacted image, and redacting a text also changes labels that contain it.
 

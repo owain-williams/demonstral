@@ -48,6 +48,13 @@ pub fn label_area(at: Spot, text: &str, visible: Area, scale: f64) -> Area {
     Label::new(at, text, visible, usable(scale)).area
 }
 
+/// Whether the visible part of the image has room for all of a label. Otherwise some of its text is
+/// cut off.
+pub fn label_fits(text: &str, visible: Area, scale: f64) -> bool {
+    let at = Spot { x: 0, y: 0 };
+    text.trim().is_empty() || Label::new(at, text, visible, usable(scale)).is_complete
+}
+
 /// The letters of a text that a label cannot show. A box is drawn for each.
 pub fn unknown_letters(text: &str) -> Vec<char> {
     let is_unknown = |letter: &char| !letter.is_whitespace() && FONT.glyph_index(*letter).is_none();
@@ -224,20 +231,24 @@ struct Label {
     area: Area,
     lines: Vec<String>,
     scale: f32,
+    /// Whether all of the text is inside the area.
+    is_complete: bool,
 }
 
 impl Label {
     fn new(at: Spot, text: &str, visible: Area, scale: f32) -> Self {
         let room = visible.width as f32 - 2. * PADDING.0 * scale;
         let widest = room.min(WIDEST_TEXT * scale);
-        let lines = wrap(text, |line| width(line) * scale <= widest);
+        let fits = |line: &str| width(line) * scale <= widest;
+        let lines = wrap(text, fits);
+        let needed = lines.len() as f32 * LINE_HEIGHT + 2. * PADDING.1;
+        // A line can be too wide only if not even one letter fits.
+        let is_complete =
+            lines.iter().all(|line| fits(line)) && (needed * scale).ceil() <= visible.height as f32;
         let text = lines.iter().map(|line| width(line)).fold(0., f32::max);
         let whole = |points: f32, most: u32| ((points * scale).ceil() as u32).clamp(1, most);
         let width = whole(text + 2. * PADDING.0, visible.width);
-        let height = whole(
-            lines.len() as f32 * LINE_HEIGHT + 2. * PADDING.1,
-            visible.height,
-        );
+        let height = whole(needed, visible.height);
         Self {
             area: Area {
                 x: at.x.clamp(visible.x, visible.right() - width),
@@ -247,6 +258,7 @@ impl Label {
             },
             lines,
             scale,
+            is_complete,
         }
     }
 
@@ -542,6 +554,25 @@ mod tests {
         }]);
         let drawn = annotate(image(400, 100), &blank, 1., false).unwrap();
         assert_eq!(changed(&drawn), None);
+    }
+
+    #[test]
+    fn a_label_without_room_for_all_of_its_text_is_known() {
+        // A line needs 20 points, and the box 8 more.
+        for scale in [1, 2] {
+            let fits = |text, width: u32, height: u32| {
+                let visible = area(5, 5, width * scale, height * scale);
+                label_fits(text, visible, scale.into())
+            };
+            assert!(fits("Here", 100, 28) && !fits("Here", 100, 27));
+            let two_lines = "Choose the first free slot of the day";
+            assert!(fits(two_lines, 200, 48) && !fits(two_lines, 200, 47));
+            // Wrapped to a few letters on each line.
+            assert!(!fits(two_lines, 40, 100));
+            // Not even one letter.
+            assert!(!fits("W", 20, 100));
+            assert!(fits(" ", 1, 1));
+        }
     }
 
     #[test]

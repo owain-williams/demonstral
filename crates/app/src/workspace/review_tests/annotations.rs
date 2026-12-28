@@ -1,6 +1,6 @@
 //! Annotating images, from the first click to the exported file.
 
-use demonstral_model::{Annotations, Area, AssetId, Mark, Spot};
+use demonstral_model::{Annotations, Area, AssetId, Kind, Mark, Spot};
 
 use super::*;
 
@@ -413,4 +413,78 @@ fn a_redaction_after_annotating_leaves_the_annotations_in_place(cx: &mut TestApp
     wait_for_save(cx);
     assert!(of(&fixture, 4).is_empty() && first(&fixture).is_empty());
     assert_eq!(assets(&fixture), files);
+}
+
+/// A click whose first image is cropped to the least height there can be, 24 points.
+fn cropped_to_a_row(scale: u32) -> Fixture {
+    let fixture = Fixture::new(|recording| {
+        let origin = ScreenPoint { x: 0., y: 0. };
+        click_button(recording, 1000, origin, scale.into());
+    });
+    let crop = Area {
+        x: 100 * scale,
+        y: 100 * scale,
+        width: 200 * scale,
+        height: 24 * scale,
+    };
+    let mut session = fixture.store.open(fixture.id).unwrap();
+    let cropped = session.annotate(AssetId(1), Kind::Annotation, None, |all| {
+        all.crop = Some(crop);
+    });
+    assert!(cropped);
+    let workflow = &session.workflow;
+    fixture.store.save_workflow(fixture.id, workflow).unwrap();
+    fixture
+}
+
+#[gpui::test]
+fn a_highlight_in_the_smallest_crop_can_be_moved(cx: &mut TestAppContext) {
+    for scale in [1, 2] {
+        let fixture = cropped_to_a_row(scale);
+        let mut cx = cx.new_app();
+        let (_, cx) = fixture.open(&mut cx);
+        click("annotate-before", cx);
+        click("add-highlight", cx);
+        wait_for_save(cx);
+        let added = highlight(&first(&fixture).marks[0]);
+        press("left", cx);
+        press("up", cx);
+        wait_for_save(cx);
+        let expected = Area {
+            x: added.x - 4 * scale,
+            y: added.y - 4 * scale,
+            ..added
+        };
+        assert_eq!(highlight(&first(&fixture).marks[0]), expected);
+        drag("annotation-0", (0.5, 0.5), (1., 0.5), cx);
+        wait_for_save(cx);
+        let dragged = highlight(&first(&fixture).marks[0]);
+        assert!(dragged.x > expected.x && dragged.width == added.width);
+    }
+}
+
+#[gpui::test]
+fn a_label_that_would_be_cut_off_cannot_be_reviewed(cx: &mut TestAppContext) {
+    for scale in [1, 2] {
+        let fixture = cropped_to_a_row(scale);
+        let mut cx = cx.new_app();
+        let (_, cx) = fixture.open(&mut cx);
+        assert!(is_shown("mark-reviewed", cx));
+        click("annotate-before", cx);
+        click("add-label", cx);
+        assert!(!is_shown("cut-label", cx));
+        cx.simulate_input("Here");
+        cx.run_until_parked();
+        assert!(is_shown("cut-label", cx));
+        click("annotated", cx);
+        assert!(!is_shown("mark-reviewed", cx));
+
+        // A line needs 28 points.
+        click("annotate-before", cx);
+        click("crop", cx);
+        press("shift-down", cx);
+        assert!(!is_shown("cut-label", cx));
+        click("annotated", cx);
+        assert!(is_shown("mark-reviewed", cx));
+    }
 }
