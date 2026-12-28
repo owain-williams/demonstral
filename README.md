@@ -17,7 +17,7 @@ Demonstral is a macOS desktop app in early development. The app currently opens 
 ./scripts/check
 ```
 
-This runs the format check, clippy with warnings denied, every test that needs no macOS permission, and a signed debug build of the app. CI runs the same script.
+This runs the format check, clippy with warnings denied, every test that needs no macOS permission, a signed debug build of the app, and a build of the fixture app. CI runs the same script.
 
 One further test renders the library off screen in light and dark. It needs a GPU, so it is run separately:
 
@@ -44,6 +44,16 @@ DEMONSTRAL_SIGNING_IDENTITY="Your identity name" ./scripts/bundle
 ```
 
 The bundle ID, `io.github.owain-williams.demonstral`, stays the same between builds. It may change before a public release. The app is not notarised, so it is for local use only.
+
+## Fixture app
+
+A separate native app with made-up content, for testing capture:
+
+```sh
+./scripts/fixture
+```
+
+[`fixture/README.md`](fixture/README.md) lists each control and the situation it tests.
 
 ## Layout
 

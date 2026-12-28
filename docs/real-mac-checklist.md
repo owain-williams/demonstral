@@ -27,6 +27,20 @@ Build with `./scripts/bundle`, then open `target/release/Demonstral.app` from Fi
 | SH-08 | VoiceOver reads the logo, headings and text in order | not yet verified | | | | |
 | SH-09 | The app opens on macOS 14, the declared minimum | not yet verified | | | | |
 
+## Fixture app
+
+Build and launch with `./scripts/fixture`. The controls are described in [`fixture/README.md`](../fixture/README.md).
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| FX-01 | Four windows open without overlapping, and no text field has focus | not yet verified | | | | |
+| FX-02 | Every control in Fixture Controls behaves as its table describes | not yet verified | | | | |
+| FX-03 | "Open unrelated window" opens a new window on every click | not yet verified | | | | |
+| FX-04 | The list scrolls both ways, and the card can be dragged | not yet verified | | | | |
+| FX-05 | Fixture Motion keeps moving, including while a menu is open | not yet verified | | | | |
+| FX-06 | The appointment flow runs from choices to "Demo finished" | not yet verified | | | | |
+| FX-07 | Accessibility Inspector finds no label on the "Mystery" box, and finds one on Approve | not yet verified | | | | |
+
 ## Notes
 
 None yet.

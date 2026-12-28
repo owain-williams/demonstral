@@ -1,0 +1,34 @@
+#!/bin/bash
+# Builds the capture fixture app and launches a fresh copy. See fixture/README.md.
+#
+#   scripts/fixture                 build and launch
+#   scripts/fixture --build-only    build without launching
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+fail() { echo "fixture: $*" >&2; exit 1; }
+
+launch=true
+case "${1-}" in
+  '') ;;
+  --build-only) launch=false ;;
+  *) fail "unknown option $1" ;;
+esac
+
+mkdir -p "${CARGO_TARGET_DIR:-target}/fixture"
+app="$(cd "${CARGO_TARGET_DIR:-target}/fixture" && pwd -P)/Demonstral Fixture.app"
+minimum="$(plutil -extract LSMinimumSystemVersion raw fixture/Info.plist)"
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS"
+cp fixture/Info.plist "$app/Contents/Info.plist"
+xcrun swiftc -swift-version 5 -O -target "arm64-apple-macosx$minimum" \
+  -o "$app/Contents/MacOS/demonstral-fixture" fixture/Sources/*.swift
+codesign --force --sign - "$app"
+echo "Built $app"
+
+if $launch; then
+  # Quit an earlier copy, so the fixture always starts from the same state.
+  pkill -f "$app/Contents/MacOS/demonstral-fixture" || true
+  open -n "$app"
+fi
