@@ -2,7 +2,10 @@
 //! one, and whether anything secret is being typed. Reads no pixels, observes no input, and
 //! asks nothing of any app but the selected window's, except which process has the keyboard.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 
 use demonstral_policy::{SecureFocus, Surroundings, WindowOwnership};
 use objc2::rc::autoreleasepool;
@@ -13,7 +16,7 @@ use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 
 use crate::{
     AppWindow, Permission, Window,
-    accessibility::{Attribute, Element},
+    accessibility::{Attribute, Element, secure},
     is_granted,
     windows::all_windows,
 };
@@ -34,7 +37,6 @@ trait Node: Clone + PartialEq {
     fn element(&self, attribute: Attribute) -> Result<Self, AXError>;
     fn window_with_frame(&self, frame: CGRect) -> Result<Option<Self>, AXError>;
     fn pid(&self) -> Result<i32, AXError>;
-    fn secure(&self) -> SecureFocus;
     fn until(&self, deadline: Instant) -> Self;
 }
 
@@ -53,10 +55,6 @@ impl Node for Element {
 
     fn pid(&self) -> Result<i32, AXError> {
         self.pid()
-    }
-
-    fn secure(&self) -> SecureFocus {
-        self.secure()
     }
 
     fn until(&self, deadline: Instant) -> Self {
@@ -89,7 +87,11 @@ impl Watcher {
 
     /// `None` if macOS does not say which windows there are. Can take a while if the other
     /// app is slow to reply, so call it away from the UI thread.
-    pub fn look(&mut self) -> Option<Surroundings> {
+    ///
+    /// `panel_has_keyboard` says whether Demonstral's recorder panel has the keyboard. The
+    /// UI thread keeps it up to date, because asking from here would have Accessibility look
+    /// into our own windows away from the UI thread.
+    pub fn look(&mut self, panel_has_keyboard: &AtomicBool) -> Option<Surroundings> {
         autoreleasepool(|_| {
             let deadline = Instant::now() + Self::LIMIT;
             let secure_input = secure_input();
@@ -101,7 +103,7 @@ impl Watcher {
                 front: front.map(|app| app.processIdentifier()),
                 windows: all_windows()?,
             };
-            Some(self.0.surroundings(&scene, deadline))
+            Some(self.0.surroundings(&scene, panel_has_keyboard, deadline))
         })
     }
 }
@@ -147,7 +149,12 @@ fn answer<T>(reply: Result<T, AXError>) -> Result<Result<T, AXError>, AXError> {
 }
 
 impl<N: Node> Selected<N> {
-    fn surroundings(&mut self, scene: &Scene, deadline: Instant) -> Surroundings {
+    fn surroundings(
+        &mut self,
+        scene: &Scene,
+        panel_has_keyboard: &AtomicBool,
+        deadline: Instant,
+    ) -> Surroundings {
         let unknown = Surroundings {
             has_permissions: scene.has_permissions,
             window_exists: true,
@@ -171,7 +178,7 @@ impl<N: Node> Selected<N> {
         self.application = self.application.until(deadline);
         self.system = self.system.until(deadline);
         self.window = self.window.as_ref().map(|window| window.until(deadline));
-        match self.ask(listed, scene) {
+        match self.ask(listed, scene, panel_has_keyboard) {
             Ok((presence, active_window, secure_focus)) => Surroundings {
                 window_exists: presence != Presence::Closed,
                 active_window,
@@ -193,15 +200,21 @@ impl<N: Node> Selected<N> {
         &mut self,
         listed: &Window,
         scene: &Scene,
+        panel_has_keyboard: &AtomicBool,
     ) -> Result<(Presence, WindowOwnership, SecureFocus), AXError> {
         let presence = self.presence(listed, &scene.windows)?;
         let mut active = self.active_window(scene, presence)?;
         // After the menus, so that a field that opened one is noticed along with it.
         let focused = answer(self.application.element(Attribute::FocusedElement))?;
-        if active == WindowOwnership::Selected && !self.has_keyboard(focused.as_ref().ok())? {
+        let secure_focus = secure_focus(&focused)?;
+        // The panel is read as late as possible, so that the answer is not out of date.
+        if active == WindowOwnership::Selected
+            && !panel_has_keyboard.load(Ordering::SeqCst)
+            && !self.has_keyboard(focused.as_ref().ok())?
+        {
             active = WindowOwnership::Unknown;
         }
-        Ok((presence, active, secure_focus(focused)))
+        Ok((presence, active, secure_focus))
     }
 
     fn presence(&mut self, listed: &Window, windows: &[Window]) -> Result<Presence, AXError> {
@@ -262,6 +275,9 @@ impl<N: Node> Selected<N> {
     /// in front and goes on reporting its own focus. Demonstral's recorder panel is the one
     /// exception, because using it is not leaving the window.
     ///
+    /// Not to be called while the panel is known to have the keyboard. It can still turn out
+    /// to, if it was clicked a moment ago.
+    ///
     /// Reads no more of another app than which process it is.
     fn has_keyboard(&self, focused: Option<&N>) -> Result<bool, AXError> {
         let owner = match answer(self.system.element(Attribute::FocusedElement))? {
@@ -301,14 +317,14 @@ fn has_open_menu(pid: i32, windows: &[Window]) -> bool {
     })
 }
 
-fn secure_focus<N: Node>(focused: Result<N, AXError>) -> SecureFocus {
-    match focused {
-        Ok(element) => element.secure(),
+fn secure_focus<N: Node>(focused: &Result<N, AXError>) -> Result<SecureFocus, AXError> {
+    Ok(match focused {
+        Ok(element) => secure(answer(element.text(Attribute::Subrole))?),
         // Nothing has focus, or the app does not say. A click on such a control is flagged
         // for review instead.
         Err(AXError::NoValue | AXError::AttributeUnsupported) => SecureFocus::No,
         Err(_) => SecureFocus::Unknown,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -347,7 +363,7 @@ mod tests {
         system_focus: Result<&'static str, AXError>,
         system_focus_pid: i32,
         focused_app: Result<i32, AXError>,
-        secure: SecureFocus,
+        field_subrole: Result<&'static str, AXError>,
         /// Replies left before the app fails with this error.
         fails_after: Option<(usize, AXError)>,
         asked: usize,
@@ -378,6 +394,7 @@ mod tests {
             world.reply()?;
             let text = match (self.name, attribute) {
                 ("selected", Attribute::Role) => world.window_role?,
+                ("field", Attribute::Subrole) => world.field_subrole?,
                 (_, Attribute::Role) => "AXWindow",
                 (_, Attribute::Subrole) => world.focused_subrole,
                 other => panic!("{other:?} was asked"),
@@ -415,10 +432,6 @@ mod tests {
             }
         }
 
-        fn secure(&self) -> SecureFocus {
-            self.world.borrow().secure
-        }
-
         fn until(&self, _: Instant) -> Self {
             self.clone()
         }
@@ -428,6 +441,7 @@ mod tests {
         world: Rc<RefCell<World>>,
         selected: Selected<Fake>,
         scene: Scene,
+        panel_has_keyboard: AtomicBool,
     }
 
     impl Test {
@@ -441,7 +455,7 @@ mod tests {
                 system_focus: Ok("field"),
                 system_focus_pid: APP,
                 focused_app: Ok(APP),
-                secure: SecureFocus::No,
+                field_subrole: Err(AXError::NoValue),
                 fails_after: None,
                 asked: 0,
             }));
@@ -464,6 +478,7 @@ mod tests {
                     front: Some(APP),
                     windows: vec![window(1, 0, 0.0)],
                 },
+                panel_has_keyboard: AtomicBool::new(false),
             }
         }
 
@@ -473,9 +488,11 @@ mod tests {
 
         fn risk(&mut self) -> Option<SuspendReason> {
             self.world.borrow_mut().asked = 0;
-            risk(Some(
-                self.selected.surroundings(&self.scene, Instant::now()),
-            ))
+            risk(Some(self.selected.surroundings(
+                &self.scene,
+                &self.panel_has_keyboard,
+                Instant::now(),
+            )))
         }
     }
 
@@ -576,6 +593,31 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_asked_about_the_keyboard_while_the_recorder_panel_has_it() {
+        let mut test = Test::new();
+        // Asking the system would fail the look.
+        test.set(|world| world.system_focus = Err(AXError::CannotComplete));
+        assert_eq!(test.risk(), Some(SuspendReason::UnknownWindow));
+        let asked = test.world.borrow().asked;
+        *test.panel_has_keyboard.get_mut() = true;
+        assert_eq!(test.risk(), None);
+        assert_eq!(test.world.borrow().asked, asked - 1);
+        // The other checks still apply.
+        test.set(|world| world.field_subrole = Ok("AXSecureTextField"));
+        assert_eq!(test.risk(), Some(SuspendReason::SecureField));
+        test.set(|world| world.focused_window = Ok("another"));
+        test.set(|world| world.field_subrole = Err(AXError::NoValue));
+        assert_eq!(test.risk(), Some(SuspendReason::OutsideScope));
+    }
+
+    #[test]
+    fn a_failed_check_of_a_field_needs_an_explicit_resume() {
+        let mut test = Test::new();
+        test.set(|world| world.field_subrole = Err(AXError::Failure));
+        assert_eq!(test.risk(), Some(SuspendReason::PolicyUnavailable));
+    }
+
+    #[test]
     fn only_the_selected_window_itself_counts_as_active() {
         use SuspendReason as R;
         let mut test = Test::new();
@@ -637,7 +679,7 @@ mod tests {
     #[test]
     fn a_secure_field_is_noticed_even_with_its_menu_open() {
         let mut test = Test::new();
-        test.set(|world| world.secure = SecureFocus::Yes);
+        test.set(|world| world.field_subrole = Ok("AXSecureTextField"));
         assert_eq!(test.risk(), Some(SuspendReason::SecureField));
         test.scene.windows.push(window(2, 101, 0.0));
         assert_eq!(test.risk(), Some(SuspendReason::SecureField));
@@ -696,13 +738,15 @@ mod tests {
 
     #[test]
     fn a_failed_focus_check_is_not_taken_for_a_safe_field() {
-        assert_eq!(secure_focus::<Fake>(Err(AXError::NoValue)), SecureFocus::No);
+        let nothing = secure_focus::<Fake>(&Err(AXError::NoValue));
+        assert_eq!(nothing, Ok(SecureFocus::No));
         for error in [
             AXError::CannotComplete,
             AXError::APIDisabled,
             AXError::Failure,
         ] {
-            assert_eq!(secure_focus::<Fake>(Err(error)), SecureFocus::Unknown);
+            let failed = secure_focus::<Fake>(&Err(error));
+            assert_eq!(failed, Ok(SecureFocus::Unknown));
         }
     }
 
@@ -725,6 +769,8 @@ mod tests {
             },
             is_on_screen: false,
         };
-        assert!(demonstral_policy::risk(Watcher::new(&missing).look()).is_some());
+        assert!(
+            demonstral_policy::risk(Watcher::new(&missing).look(&AtomicBool::new(false))).is_some()
+        );
     }
 }

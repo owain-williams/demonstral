@@ -30,7 +30,7 @@ pub fn capture_support() -> CaptureSupport {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path, ptr};
+    use std::{fs, path::Path, ptr, sync::atomic::AtomicBool};
 
     use objc2_core_graphics::{CGError, CGEventTapInformation, CGGetEventTapList};
 
@@ -59,7 +59,7 @@ mod tests {
             is_granted(permission);
         }
         for window in app_windows().iter().take(1) {
-            Watcher::new(window).look();
+            Watcher::new(window).look(&AtomicBool::new(false));
         }
         assert_eq!(own_event_taps(), 0);
     }

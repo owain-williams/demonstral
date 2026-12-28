@@ -1,6 +1,9 @@
 //! What the screens use from outside GPUI, so that tests can stand in for macOS.
 
-use std::{any::Any, sync::Arc};
+use std::{
+    any::Any,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use demonstral_platform::{AppWindow, Frame, Outline, Permission, Watcher};
 use demonstral_policy::Surroundings;
@@ -30,12 +33,13 @@ pub trait System: Send + Sync {
 /// Sees whether a window is safely in use.
 pub trait Watch: Send {
     /// `None` if macOS cannot say. Can take a while, so call it in the background.
-    fn look(&mut self) -> Option<Surroundings>;
+    /// `panel_has_keyboard` is kept up to date by the UI thread.
+    fn look(&mut self, panel_has_keyboard: &AtomicBool) -> Option<Surroundings>;
 }
 
 impl Watch for Watcher {
-    fn look(&mut self) -> Option<Surroundings> {
-        Watcher::look(self)
+    fn look(&mut self, panel_has_keyboard: &AtomicBool) -> Option<Surroundings> {
+        Watcher::look(self, panel_has_keyboard)
     }
 }
 
@@ -67,7 +71,7 @@ impl System for Mac {
 pub mod fake {
     use std::{
         path::Path,
-        sync::{Mutex, MutexGuard},
+        sync::{Mutex, MutexGuard, atomic::Ordering},
     };
 
     use demonstral_policy::{App, SecureFocus, WindowOwnership};
@@ -85,6 +89,8 @@ pub mod fake {
         pub outlines: Arc<Mutex<Vec<Frame>>>,
         /// What a guard sees, apart from permissions. `None` when it cannot look.
         pub surroundings: Option<Surroundings>,
+        /// What the last look was told.
+        pub panel_has_keyboard: bool,
     }
 
     /// The chosen window is in use, and nothing secret is being typed.
@@ -104,6 +110,7 @@ pub mod fake {
                 windows: Vec::new(),
                 outlines: Arc::default(),
                 surroundings: Some(SAFE),
+                panel_has_keyboard: false,
             }
         }
     }
@@ -111,8 +118,9 @@ pub mod fake {
     struct FakeWatch(Arc<Mutex<State>>);
 
     impl Watch for FakeWatch {
-        fn look(&mut self) -> Option<Surroundings> {
-            let state = self.0.lock().unwrap();
+        fn look(&mut self, panel_has_keyboard: &AtomicBool) -> Option<Surroundings> {
+            let mut state = self.0.lock().unwrap();
+            state.panel_has_keyboard = panel_has_keyboard.load(Ordering::SeqCst);
             Some(Surroundings {
                 has_permissions: state.granted.len() == Permission::ALL.len(),
                 ..state.surroundings?

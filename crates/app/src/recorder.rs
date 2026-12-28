@@ -4,7 +4,10 @@
 //! so does watching over the chosen window, which suspends the recording by itself.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -49,6 +52,7 @@ pub enum RecorderEvent {
 #[derive(Clone)]
 struct Guard {
     watch: Arc<Mutex<Box<dyn Watch>>>,
+    panel_has_keyboard: Arc<AtomicBool>,
     executor: BackgroundExecutor,
 }
 
@@ -57,7 +61,7 @@ impl Guard {
     fn look(&self) -> (Option<Surroundings>, Instant) {
         let mut watch = self.watch.lock().expect("looking does not panic");
         let began = self.executor.now();
-        (watch.look(), began)
+        (watch.look(&self.panel_has_keyboard), began)
     }
 
     /// Suspends and resumes the recording until it is over.
@@ -118,6 +122,7 @@ impl Recorder {
         let executor = cx.background_executor().clone();
         let guard = Guard {
             watch: Arc::new(Mutex::new(system.watch(window))),
+            panel_has_keyboard: Arc::default(),
             executor: executor.clone(),
         };
         let guarding = [
@@ -491,6 +496,13 @@ impl Panel {
         cx.observe_window_appearance(window, |_, window, cx| {
             cx.set_global(CurrentAppearance(window.appearance()));
             window.refresh();
+        })
+        .detach();
+        // Looks happen on another thread, where the panel must not be asked about its focus.
+        let panel_has_keyboard = recorder.read(cx).guard.panel_has_keyboard.clone();
+        panel_has_keyboard.store(window.is_window_active(), Ordering::SeqCst);
+        cx.observe_window_activation(window, move |_, window, _| {
+            panel_has_keyboard.store(window.is_window_active(), Ordering::SeqCst);
         })
         .detach();
         let closing = recorder.clone();

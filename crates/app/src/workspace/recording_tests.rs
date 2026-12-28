@@ -327,6 +327,20 @@ fn a_manual_pause_is_never_ended_automatically(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn looks_are_told_whether_the_panel_has_the_keyboard(cx: &mut TestAppContext) {
+    let test = Test::started(cx);
+    let mut panel = test.panel().unwrap();
+    for _ in 0..2 {
+        panel.update(|window, _| window.activate_window());
+        test.wait(200);
+        assert!(test.mac.state().panel_has_keyboard);
+        panel.deactivate_window();
+        test.wait(200);
+        assert!(!test.mac.state().panel_has_keyboard);
+    }
+}
+
+#[gpui::test]
 fn a_suspended_recording_can_be_stopped(cx: &mut TestAppContext) {
     let mut test = Test::started(cx);
     test.surround(Some(AWAY));

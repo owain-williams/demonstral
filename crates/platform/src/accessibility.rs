@@ -205,11 +205,7 @@ impl Element {
 
     /// Whether this is a secure field. `Unknown` must be treated as unsafe.
     pub fn secure(&self) -> SecureFocus {
-        match self.text(Attribute::Subrole) {
-            Ok(subrole) if subrole == "AXSecureTextField" => SecureFocus::Yes,
-            Ok(_) | Err(AXError::NoValue | AXError::AttributeUnsupported) => SecureFocus::No,
-            Err(_) => SecureFocus::Unknown,
-        }
+        secure(self.text(Attribute::Subrole))
     }
 
     /// The window this element belongs to, found by following parents. `None` when the
@@ -242,6 +238,15 @@ impl Element {
             }
         }
         Ok(matching.pop().filter(|_| matching.is_empty()))
+    }
+}
+
+/// What an element's subrole says about whether it is a secure field.
+pub(crate) fn secure(subrole: Result<String, AXError>) -> SecureFocus {
+    match subrole {
+        Ok(subrole) if subrole == "AXSecureTextField" => SecureFocus::Yes,
+        Ok(_) | Err(AXError::NoValue | AXError::AttributeUnsupported) => SecureFocus::No,
+        Err(_) => SecureFocus::Unknown,
     }
 }
 

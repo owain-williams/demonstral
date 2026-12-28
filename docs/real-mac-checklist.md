@@ -105,6 +105,8 @@ Record Fixture Controls with all three permissions on, unless the item says othe
 | AS-19 | After all of these, `journal.jsonl` holds only times and reasons, with no app name, window title or typed text | not yet verified | | | | |
 | AS-20 | VoiceOver reads the explanation in the main window and the panel, in light and dark every explanation fits, and Pause or Resume and Stop stay visible | not yet verified | | | | |
 | AS-21 | Ordinary use of a page in Safari and in Chrome, including typing in an ordinary field and clicking where nothing takes focus, stays "Recording" | not yet verified | | | | |
+| AS-22 | With the chosen window active, clicking Pause and Resume in the panel twenty times, also quickly, and then leaving the panel focused for a minute causes no crash, no hang and no suspension. Repeat with VoiceOver on. Typing in Spotlight right after clicking the panel still suspends | not yet verified | | | | |
+| AS-23 | Freezing Demonstral itself while it says "Recording" (`kill -STOP` its process, wait five seconds, then `-CONT`) makes the panel show "Suspended" and "Demonstral could not check whether it is safe to record". Nothing resumes by itself, and Resume works. If it goes straight back to "Recording", a new check finished before the missed one was noticed: try again up to five times, and leave this unverified if it never appears. Checks that fail outright can't be caused by hand; only synthetic tests cover those | not yet verified | | | | |
 
 ## Fixture app
 
