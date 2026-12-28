@@ -1,9 +1,9 @@
 use std::{fs, path::Path, sync::Arc};
 
 use demonstral_engine::{
-    Action, Bounds, Click, Image, Incomplete, IncompleteCause, Label, LabelSource, Mapping,
-    NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction, SessionState,
-    Shot, Target, WindowContext,
+    Action, Bounds, Button, Drag, DragPath, Extent, Image, Incomplete, IncompleteCause,
+    Interaction, Label, LabelSource, Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot,
+    Scroll, SecureFieldCheck, SessionAction, SessionState, Shot, Target, WindowContext,
 };
 use demonstral_model::{ApprovalGate, Decision, Workflow};
 use demonstral_platform::Permission;
@@ -208,7 +208,7 @@ fn leaving_setup_makes_a_ready_session_a_draft_again(cx: &mut TestAppContext) {
     assert!(mac.outlines().is_empty());
 }
 
-/// Clicks in a made-up window of 640 by 480 points on a Retina display, with a grey bar at the
+/// Clicks, scrolling and a drag in a made-up window of 640 by 480 points on a Retina display, with a grey bar at the
 /// top and a dark button at (60, 120).
 fn record_synthetic_steps(recording: &mut Recording) {
     const SIZE: (u32, u32) = (1280, 960);
@@ -275,15 +275,45 @@ fn record_synthetic_steps(recording: &mut Recording) {
                 bounds: Some(button),
             }
         };
-        let click = Click {
+        let click = Interaction {
             window: window.clone(),
             target,
             before: Image::Captured(screenshot(recording, at_ms - 300, false)),
             after: Image::DidNotSettle(screenshot(recording, at_ms + 900, true)),
         };
-        recording
-            .append(at_ms, Action::Click(Box::new(click)), vec![])
-            .unwrap();
+        let action = match index {
+            4 => Action::Scroll(Box::new(Scroll {
+                interaction: click,
+                at: Point { x: 560., y: 260. },
+                extent: Extent {
+                    down: 340,
+                    right: 2,
+                    ..Extent::default()
+                },
+                end_ms: at_ms + 800,
+                is_complete: true,
+            })),
+            5 => {
+                let start = Point { x: 80., y: 136. };
+                let mut path = DragPath::new(start, start);
+                for turn in 0..=40 {
+                    let turn = f64::from(turn) / 40.;
+                    path.extend(Point {
+                        x: 80. + 420. * turn,
+                        y: 136. + 240. * (turn * 4.).sin().abs() + 60. * turn,
+                    });
+                }
+                Action::Drag(Box::new(Drag {
+                    interaction: click,
+                    button: Button::Main,
+                    path,
+                    end_ms: at_ms + 800,
+                    is_complete: false,
+                }))
+            }
+            _ => Action::Click(Box::new(click)),
+        };
+        recording.append(at_ms, action, vec![]).unwrap();
     }
 }
 
@@ -369,7 +399,7 @@ fn renders_in_light_and_dark() {
             secure_field_check: SecureFieldCheck::Unavailable,
         },
     ] {
-        let action = Action::Click(Box::new(Click {
+        let action = Action::Click(Box::new(Interaction {
             window: WindowContext {
                 app: "Fixture".into(),
                 title: Some("Fixture Controls".into()),
@@ -434,7 +464,7 @@ fn renders_in_light_and_dark() {
 
     type Show = fn(&mut Workspace, SessionId, &mut Window, &mut Context<Workspace>);
     let session: Show = |workspace, id, window, cx| workspace.show_session(id, window, cx);
-    let screens: [(&str, &Path, SessionId, Show); 13] = [
+    let screens: [(&str, &Path, SessionId, Show); 15] = [
         ("empty", empty.path(), draft, |_, _, _, _| {}),
         ("library", root.path(), draft, |_, _, _, _| {}),
         ("new", root.path(), draft, |workspace, _, window, cx| {
@@ -447,6 +477,8 @@ fn renders_in_light_and_dark() {
         ("damaged", root.path(), damaged, session),
         ("review", root.path(), review, session),
         ("review-fallback", root.path(), review, session),
+        ("review-scroll", root.path(), review, session),
+        ("review-drag", root.path(), review, session),
         ("review-tall", root.path(), review, session),
         ("review-narrow", root.path(), review, session),
         ("review-empty", root.path(), nothing, session),
@@ -461,7 +493,9 @@ fn renders_in_light_and_dark() {
         };
         let (width, height) = match name {
             "draft" | "setup" => (960., 1700.),
-            "review" | "review-fallback" | "interrupted" => (1280., 800.),
+            "review" | "review-fallback" | "review-scroll" | "review-drag" | "interrupted" => {
+                (1280., 800.)
+            }
             "review-tall" => (1600., 1500.),
             "review-narrow" => (600., 2600.),
             _ => (960., 640.),
@@ -493,14 +527,20 @@ fn renders_in_light_and_dark() {
                 .unwrap();
                 cx.run_until_parked();
             }
-            if name == "review-fallback" {
+            let selected = match name {
+                "review-fallback" => Some(3),
+                "review-scroll" => Some(4),
+                "review-drag" => Some(5),
+                _ => None,
+            };
+            if let Some(index) = selected {
                 cx.update_window(window.into(), |workspace, window, cx| {
                     let workspace = workspace.downcast::<Workspace>().unwrap();
                     let Screen::Session(view) = &workspace.read(cx).screen else {
                         panic!("not opened");
                     };
                     let review = view.read(cx).review().unwrap().clone();
-                    review.update(cx, |review, cx| review.select_index(3, cx));
+                    review.update(cx, |review, cx| review.select_index(index, cx));
                     let focus = review.read(cx).list_focus().clone();
                     window.focus(&focus, cx);
                 })

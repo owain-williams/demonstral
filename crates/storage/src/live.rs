@@ -4,13 +4,14 @@ use std::{
     collections::VecDeque,
     fmt,
     sync::{Mutex, MutexGuard},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use demonstral_engine::{
-    Action, Chosen, Click, FinishedClick, Frame, Frames, Gate, Image, Incomplete, IncompleteCause,
-    Interruption, Interval, InvalidTransition, NoImage, NotRecording, PauseReason, Scope,
-    SessionAction, SessionState, Shot, SuspendReason, Target, WindowContext,
+    Action, Begun, Button, Chosen, Closed, Drag, Extent, Finished, Frame, Frames, Gate, Gesture,
+    Image, Incomplete, IncompleteCause, Interaction, Interruption, Interval, InvalidTransition,
+    NoImage, NotRecording, PauseReason, Point, Scope, Scroll, SessionAction, SessionState, Shot,
+    SuspendReason,
 };
 use demonstral_model::AssetId;
 use demonstral_policy::Surroundings;
@@ -34,7 +35,8 @@ pub struct Observation {
     pub action: Action,
 }
 
-/// A press of the button while recording. Whether it was a click is not known yet.
+/// The start of an interaction while recording: a press of a button, or the first scrolling.
+/// What it becomes is not known yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Press {
     during: Interval,
@@ -74,9 +76,12 @@ pub struct Status {
 /// several times a second for as long as the recording lasts, also while it is paused, and
 /// `expire` from somewhere that keeps running if the checks do not.
 ///
-/// Screenshots are kept in memory until a click needs them. Pausing, suspending or stopping
-/// drops them in the same call. A click is saved once its image from afterwards is known, for
-/// which `settle` has to be called several times a second.
+/// Screenshots are kept in memory until an interaction needs them. Pausing, suspending or
+/// stopping drops them in the same call, and ends whatever is under way, which is then marked
+/// as incomplete. An interaction is saved once its image from afterwards is known, for which
+/// `settle` has to be called several times a second.
+///
+/// Each begins with `press`, followed by `hold` or `start_scroll` if it was in the window.
 pub struct LiveRecording {
     started: Instant,
     live: Mutex<Live>,
@@ -102,7 +107,7 @@ enum Entry {
     /// Made by the user or by a check, so there are few of these.
     Change(SessionAction, u64),
     Action(u64, Action),
-    Click(Box<FinishedClick>),
+    Finished(Box<Finished>),
     /// With the index of the stretch it is in.
     Incomplete(usize, Incomplete),
 }
@@ -146,7 +151,7 @@ impl LiveRecording {
         live.gate.interval().filter(|_| live.risk.is_none())
     }
 
-    /// The button was pressed in, or perhaps outside, the window recorded as `scope`. Keeps the
+    /// Something was pressed or scrolled in, or perhaps outside, the window recorded as `scope`. Keeps the
     /// image from before that. `None` if `at` was before the current stretch of recording, even
     /// if it is only noticed now, or if nothing may be observed.
     pub fn press(&self, at: Instant, scope: Scope) -> Option<Press> {
@@ -162,18 +167,9 @@ impl LiveRecording {
         Some(Press { during, at_ms })
     }
 
-    /// The last press was not in the recorded window, or did not become a click.
+    /// The last press was not in the recorded window, or may not be recorded.
     pub fn forget_press(&self) {
         self.live().frames.forget_press();
-    }
-
-    /// The window was used at `at`, so what it shows from then on is no longer the result of the
-    /// click before. Returns whether there is something to save.
-    pub fn next_interaction(&self, at: Instant) -> bool {
-        let at_ms = self.ms(at);
-        let mut live = self.live();
-        let finished = live.frames.next_interaction(at_ms);
-        live.queue_click(finished)
     }
 
     /// Asks to take a screenshot, which starts now. `None` if nothing may be captured, or if
@@ -208,14 +204,15 @@ impl LiveRecording {
         }
     }
 
-    /// Completes the click that waits for its image from afterwards, if that is known by now.
-    /// Call this only if every press so far has been passed on. Returns whether there is
+    /// Completes the interaction that waits for its image from afterwards, if that is known by
+    /// now, and ends scrolling that has stopped. Call this only if all input so far has been
+    /// passed on. Returns whether there is
     /// something to save.
     pub fn settle(&self, now: Instant) -> bool {
         let now_ms = self.ms(now);
         let mut live = self.live();
         let finished = live.frames.settle(now_ms);
-        live.queue_click(finished)
+        live.queue_finished(finished)
     }
 
     /// Suspends or resumes as the surroundings require. Returns whether that changed
@@ -281,8 +278,8 @@ impl LiveRecording {
     pub fn mark_incomplete(&self, from: Instant, until: Instant, cause: IncompleteCause) -> bool {
         let (from, until) = (self.ms(from), self.ms(until));
         let mut live = self.live();
-        let finished = live.frames.missed(from);
-        let is_finished = live.queue_click(finished);
+        let finished = live.frames.missed(from, until);
+        let is_finished = live.queue_finished(finished);
         live.mark_incomplete(from, until, cause) || is_finished
     }
 
@@ -296,26 +293,89 @@ impl LiveRecording {
         Ok(())
     }
 
-    /// Accepts a click, or drops it like `offer` does. It is saved once its image from
-    /// afterwards is known.
-    pub fn offer_click(
+    /// The press was in the window. This ends every interaction before it, and accepts what it
+    /// becomes for saving, or drops it for good. Then that moment is marked as incomplete,
+    /// which has to be saved. `follows` is when the click began with which this makes a
+    /// double-click.
+    pub fn hold(
         &self,
         press: Press,
-        released: Instant,
-        window: WindowContext,
-        target: Target,
+        button: Button,
+        begun: Begun,
+        follows: Option<Instant>,
     ) -> Result<(), Refused> {
-        let released_ms = self.ms(released);
+        let follows = follows.map(|first| self.ms(first));
+        self.begin(press, |frames| {
+            frames.hold(press.at_ms, button, begun, follows)
+        })
+    }
+
+    /// The same for scrolling. Follow this with `scroll`.
+    pub fn start_scroll(&self, press: Press, begun: Begun) -> Result<(), Refused> {
+        self.begin(press, |frames| frames.start_scroll(press.at_ms, begun))
+    }
+
+    fn begin(
+        &self,
+        press: Press,
+        begin: impl FnOnce(&mut Frames) -> Closed,
+    ) -> Result<(), Refused> {
         let mut live = self.live();
-        if let Err(refused) = live.admit(press.during, press.at_ms) {
+        let at_ms = press.at_ms;
+        if live.gate.admit(press.during).is_err() {
             live.frames.forget_press();
-            return Err(refused);
+            live.mark_incomplete(at_ms, at_ms, IncompleteCause::NotInTime);
+            return Err(Refused::NotRecording);
         }
-        let finished = live.frames.click(press.at_ms, released_ms, window, target);
-        for click in finished {
-            live.queue_click(Some(click));
+        if live.queue.len() >= QUEUE {
+            live.frames.forget_press();
+            // Ends what came before, like any other interaction.
+            live.admit(press.during, at_ms)?;
         }
+        let closed = begin(&mut live.frames);
+        live.queue_closed(closed);
         Ok(())
+    }
+
+    /// The press was released without a drag. Until `repeat` has passed it can still become a
+    /// double-click. Does nothing if recording broke off since the press, which has then been
+    /// marked. Returns whether there is something to save, like the calls below.
+    pub fn click(&self, press: Press, released: Instant, repeat: Duration) -> bool {
+        let released_ms = self.ms(released);
+        let repeat_ms = u64::try_from(repeat.as_millis()).unwrap_or(u64::MAX / 2);
+        self.go_on(press, |frames| {
+            frames.click(press.at_ms, released_ms, repeat_ms)
+        })
+    }
+
+    /// The press became a drag, which was at `to` at that moment, relative to the window.
+    pub fn drag(&self, press: Press, at: Instant, to: Point) -> bool {
+        let at_ms = self.ms(at);
+        self.go_on(press, |frames| frames.drag(press.at_ms, at_ms, to))
+    }
+
+    /// The drag ended where it was last.
+    pub fn end_drag(&self, press: Press, released: Instant) -> bool {
+        let released_ms = self.ms(released);
+        self.go_on(press, |frames| frames.end_drag(press.at_ms, released_ms))
+    }
+
+    fn go_on(&self, press: Press, act: impl FnOnce(&mut Frames) -> Option<Finished>) -> bool {
+        let mut live = self.live();
+        if live.gate.admit(press.during).is_err() {
+            return false;
+        }
+        let finished = act(&mut live.frames);
+        live.queue_finished(finished)
+    }
+
+    /// Adds to the scrolling that began with `press`. False if that has ended, because it
+    /// stopped for a while, something else was done or recording broke off.
+    pub fn scroll(&self, press: Press, from: Instant, until: Instant, by: Extent) -> bool {
+        let (from_ms, until_ms) = (self.ms(from), self.ms(until));
+        let mut live = self.live();
+        live.gate.admit(press.during).is_ok()
+            && live.frames.scroll(press.at_ms, from_ms, until_ms, by)
     }
 
     /// Saves everything that is waiting, including what another call is saving now. After
@@ -327,7 +387,7 @@ impl LiveRecording {
             let Some(entry) = self.live().queue.pop_front() else {
                 return;
             };
-            let is_step = matches!(entry, Entry::Action(..) | Entry::Click(_));
+            let is_step = matches!(entry, Entry::Action(..) | Entry::Finished(_));
             let saved = write(&mut writer, entry);
             let mut live = self.live();
             match saved {
@@ -345,7 +405,7 @@ impl LiveRecording {
                     let interrupted = live.gate.apply(interrupt, 0);
                     debug_assert!(interrupted.is_ok());
                     live.queue.clear();
-                    live.frames.end(NoImage::Stopped);
+                    live.frames.end(NoImage::Stopped, 0);
                     live.problem = Some(error.to_string());
                 }
             }
@@ -369,11 +429,12 @@ impl Live {
             if let Some((_, ended)) = self.stretches.last_mut() {
                 ended.get_or_insert(at_ms);
             }
-            let finished = self.frames.end(match action {
+            let reason = match action {
                 SessionAction::Stop => NoImage::Stopped,
                 _ => NoImage::Paused,
-            });
-            self.queue_click(finished);
+            };
+            let closed = self.frames.end(reason, at_ms);
+            self.queue_closed(closed);
         } else if self.risk.is_none() {
             self.stretches.push((at_ms, None));
         }
@@ -381,14 +442,14 @@ impl Live {
         Ok(())
     }
 
-    /// Whether something observed in `during` can still be accepted. Finishes the click before
-    /// it, so that everything is saved in order.
+    /// Whether something observed in `during` can still be accepted. Finishes what came
+    /// before it, so that everything is saved in order.
     fn admit(&mut self, during: Interval, at_ms: u64) -> Result<(), Refused> {
         self.gate
             .admit(during)
             .map_err(|NotRecording| Refused::NotRecording)?;
         let finished = self.frames.next_interaction(at_ms);
-        self.queue_click(finished);
+        self.queue_finished(finished);
         if self.queue.len() >= QUEUE {
             self.mark_incomplete(at_ms, at_ms, IncompleteCause::QueueFull);
             return Err(Refused::QueueFull);
@@ -396,12 +457,21 @@ impl Live {
         Ok(())
     }
 
-    /// There is always room, because the click was admitted.
-    fn queue_click(&mut self, finished: Option<FinishedClick>) -> bool {
+    /// There is always room, because it was admitted when it began.
+    fn queue_finished(&mut self, finished: Option<Finished>) -> bool {
         let is_finished = finished.is_some();
         self.queue
-            .extend(finished.map(|click| Entry::Click(Box::new(click))));
+            .extend(finished.map(|finished| Entry::Finished(Box::new(finished))));
         is_finished
+    }
+
+    fn queue_closed(&mut self, closed: Closed) {
+        for finished in closed.finished {
+            self.queue_finished(Some(finished));
+        }
+        if let Some(at_ms) = closed.cut_off {
+            self.mark_stretches(at_ms, at_ms, IncompleteCause::NotInTime);
+        }
     }
 
     /// When the stretch that is still going on began.
@@ -415,9 +485,11 @@ impl Live {
             self.gate.state(),
             SessionState::Recording | SessionState::Paused(_)
         );
-        if !can_save {
-            return false;
-        }
+        can_save && self.mark_stretches(from_ms, until_ms, cause)
+    }
+
+    /// Only for a recording that has not been stopped, or is being stopped in this call.
+    fn mark_stretches(&mut self, from_ms: u64, until_ms: u64, cause: IncompleteCause) -> bool {
         let mut is_marked = false;
         for (index, &(began, ended)) in self.stretches.iter().enumerate() {
             let start_ms = from_ms.max(began);
@@ -483,23 +555,55 @@ fn write(writer: &mut Option<Recording>, entry: Entry) -> Result<(), Error> {
         Entry::Change(action, at_ms) => recording.transition(action, at_ms),
         Entry::Incomplete(_, incomplete) => recording.mark_incomplete(incomplete),
         Entry::Action(at_ms, action) => recording.append(at_ms, action, Vec::new()).map(drop),
-        Entry::Click(click) => {
-            let before = save_image(recording, click.before)?;
-            let after = save_image(recording, click.after)?;
-            let mut evidence: Vec<AssetId> = [before, after]
-                .iter()
-                .filter_map(|image| Some(image.screenshot()?.asset))
-                .collect();
-            evidence.dedup();
-            let action = Action::Click(Box::new(Click {
-                window: click.window,
-                target: click.target,
-                before,
-                after,
-            }));
-            recording.append(click.at_ms, action, evidence).map(drop)
-        }
+        Entry::Finished(finished) => save_finished(recording, *finished),
     }
+}
+
+fn save_finished(recording: &mut Recording, finished: Finished) -> Result<(), Error> {
+    let before = save_image(recording, finished.before)?;
+    let after = save_image(recording, finished.after)?;
+    let mut evidence: Vec<AssetId> = [before, after]
+        .iter()
+        .filter_map(|image| Some(image.screenshot()?.asset))
+        .collect();
+    evidence.dedup();
+    let interaction = Interaction {
+        window: finished.begun.window,
+        target: finished.begun.target,
+        before,
+        after,
+    };
+    let action = match finished.gesture {
+        Gesture::Click => Action::Click(Box::new(interaction)),
+        Gesture::DoubleClick => Action::DoubleClick(Box::new(interaction)),
+        Gesture::RightClick => Action::RightClick(Box::new(interaction)),
+        Gesture::Scroll {
+            extent,
+            end_ms,
+            is_complete,
+        } => Action::Scroll(Box::new(Scroll {
+            interaction,
+            at: finished.begun.at,
+            extent,
+            end_ms,
+            is_complete,
+        })),
+        Gesture::Drag {
+            button,
+            path,
+            end_ms,
+            is_complete,
+        } => Action::Drag(Box::new(Drag {
+            interaction,
+            button,
+            path,
+            end_ms,
+            is_complete,
+        })),
+    };
+    recording
+        .append(finished.at_ms, action, evidence)
+        .map(|_| ())
 }
 
 /// Drops the pixels once they are saved.
@@ -549,11 +653,11 @@ mod tests {
         fs::{self, Permissions},
         os::unix::fs::PermissionsExt,
         path::Path,
-        time::Duration,
     };
 
     use demonstral_engine::{
-        Change, Gap, Lifecycle, Mapping, Point, ScreenPoint, Screenshot, SecureFieldCheck,
+        Change, Gap, Lifecycle, Mapping, ScreenPoint, Screenshot, SecureFieldCheck, Target,
+        WindowContext,
     };
     use demonstral_policy::{Focus, WindowOwnership};
 
@@ -1047,6 +1151,23 @@ mod tests {
         }
     }
 
+    const REPEAT: Duration = Duration::from_millis(500);
+
+    fn begun() -> Begun {
+        let at = Point { x: 1.0, y: 1.0 };
+        Begun {
+            window: WindowContext {
+                app: "Fixture".into(),
+                title: None,
+            },
+            target: Target::Fallback {
+                at,
+                secure_field_check: SecureFieldCheck::Unavailable,
+            },
+            at,
+        }
+    }
+
     impl Fixture {
         /// Takes a screenshot between these times.
         fn sample(&self, from: u64, until: u64, shows: u8) {
@@ -1057,20 +1178,35 @@ mod tests {
         }
 
         fn click(&self, at: u64) -> Result<(), Refused> {
-            let press = self.live.press(self.at(at), WINDOW).unwrap();
-            self.release(press, at + 50)
+            let press = self.hold(at)?;
+            self.live.click(press, self.at(at + 50), REPEAT);
+            Ok(())
         }
 
-        fn release(&self, press: Press, at: u64) -> Result<(), Refused> {
-            let window = WindowContext {
-                app: "Fixture".into(),
-                title: None,
+        /// Presses the main button in the window.
+        fn hold(&self, at: u64) -> Result<Press, Refused> {
+            let press = self.live.press(self.at(at), WINDOW).unwrap();
+            self.live
+                .hold(press, Button::Main, begun(), None)
+                .map(|()| press)
+        }
+
+        /// Scrolls down at each of these times.
+        fn scroll(&self, times: &[u64]) -> Press {
+            let press = self.live.press(self.at(times[0]), WINDOW).unwrap();
+            self.live.start_scroll(press, begun()).unwrap();
+            for &at in times {
+                assert!(self.scroll_on(press, at));
+            }
+            press
+        }
+
+        fn scroll_on(&self, press: Press, at: u64) -> bool {
+            let by = Extent {
+                down: 10,
+                ..Extent::default()
             };
-            let target = Target::Fallback {
-                at: Point { x: 1.0, y: 1.0 },
-                secure_field_check: SecureFieldCheck::Unavailable,
-            };
-            self.live.offer_click(press, self.at(at), window, target)
+            self.live.scroll(press, self.at(at), self.at(at), by)
         }
 
         /// The colours of all saved images, by asset.
@@ -1206,7 +1342,8 @@ mod tests {
                 let press = test.live.press(test.at(2050), WINDOW).unwrap();
                 test.live.pause(test.at(2060)).unwrap();
                 test.live.resume(test.at(2070)).unwrap();
-                assert_eq!(test.release(press, 2080), Err(Refused::NotRecording));
+                let held = test.live.hold(press, Button::Main, begun(), None);
+                assert_eq!(held, Err(Refused::NotRecording));
                 test.click(2100).unwrap();
                 test.live.stop(test.at(2200)).unwrap();
             }
@@ -1244,5 +1381,122 @@ mod tests {
         assert_eq!(journal.events.len(), QUEUE);
         assert!(matches!(journal.events[0].action, Action::Click(_)));
         assert_eq!(journal.incomplete[0].start_ms, 500);
+    }
+
+    /// What is done during and after a break must not be added to what was under way.
+    #[test]
+    fn a_break_during_a_gesture_ends_it_there_and_marks_it_as_incomplete() {
+        let breaks: [BreakOff; 3] = [
+            &|live, now| live.pause(now).unwrap(),
+            &|live, now| assert!(live.check(AWAY, now)),
+            &|live, now| live.stop(now).unwrap(),
+        ];
+        for break_off in breaks {
+            let resume = |test: &Fixture| {
+                test.live.save();
+                if test.live.status(test.at(2000)).state == SessionState::Review {
+                    return;
+                }
+                test.live.check(SAFE, test.at(2000));
+                let _ = test.live.resume(test.at(2000));
+                assert!(test.live.interval().is_some());
+            };
+            let finish = |test: &Fixture| {
+                let _ = test.live.stop(test.at(3000));
+                test.live.save();
+                test.open().journal
+            };
+
+            let test = Fixture::new();
+            let press = test.scroll(&[1000, 1200]);
+            break_off(&test.live, test.at(1300));
+            assert!(!test.scroll_on(press, 1310));
+            resume(&test);
+            assert!(!test.scroll_on(press, 1320));
+            let journal = finish(&test);
+            let Action::Scroll(scroll) = &journal.events[0].action else {
+                panic!("{:?}", journal.events);
+            };
+            assert_eq!(journal.events.len(), 1);
+            assert_eq!((scroll.extent.down, scroll.end_ms), (20, 1200));
+            assert!(!scroll.is_complete);
+
+            let test = Fixture::new();
+            let press = test.hold(1000).unwrap();
+            let to = |x| Point { x, y: 1.0 };
+            test.live.drag(press, test.at(1100), to(30.0));
+            break_off(&test.live, test.at(1300));
+            resume(&test);
+            assert!(!test.live.drag(press, test.at(2100), to(4929.0)));
+            assert!(!test.live.end_drag(press, test.at(2200)));
+            let journal = finish(&test);
+            let Action::Drag(drag) = &journal.events[0].action else {
+                panic!("{:?}", journal.events);
+            };
+            assert_eq!(journal.events.len(), 1);
+            assert_eq!((drag.path.end, drag.end_ms), (to(30.0), 1100));
+            assert!(!drag.is_complete);
+            assert!(!contains(&test.dir(), "4929"));
+
+            // Nothing is known about a press yet, except when it was.
+            let test = Fixture::new();
+            let press = test.hold(1000).unwrap();
+            break_off(&test.live, test.at(1300));
+            resume(&test);
+            assert!(!test.live.click(press, test.at(2100), REPEAT));
+            let journal = finish(&test);
+            assert!(journal.events.is_empty());
+            let marked = Incomplete {
+                start_ms: 1000,
+                end_ms: 1000,
+                cause: IncompleteCause::NotInTime,
+            };
+            assert_eq!(journal.incomplete, [marked]);
+        }
+    }
+
+    #[test]
+    fn a_double_click_is_saved_as_one_step() {
+        let test = Fixture::new();
+        test.click(1000).unwrap();
+        let second = test.live.press(test.at(1300), WINDOW).unwrap();
+        let follows = Some(test.at(1000));
+        test.live
+            .hold(second, Button::Main, begun(), follows)
+            .unwrap();
+        test.live.click(second, test.at(1350), REPEAT);
+        test.live.stop(test.at(1500)).unwrap();
+        test.live.save();
+        let session = test.open();
+        let [event] = &session.journal.events[..] else {
+            panic!("{:?}", session.journal.events);
+        };
+        assert_eq!(event.at_ms, 1000);
+        assert!(matches!(event.action, Action::DoubleClick(_)));
+        assert_eq!(session.workflow.steps().len(), 1);
+        assert!(session.journal.incomplete.is_empty());
+    }
+
+    #[test]
+    fn scrolling_is_saved_once_it_has_stopped() {
+        let test = Fixture::new();
+        test.scroll(&[1000, 1300, 1700]);
+        assert!(!test.live.settle(test.at(2300)));
+        test.sample(1800, 1850, 4);
+        test.sample(2300, 2350, 4);
+        assert!(test.live.settle(test.at(2600)));
+        test.live.save();
+        assert_eq!(test.live.status(test.at(2600)).steps, 1);
+        test.live.stop(test.at(2700)).unwrap();
+        test.live.save();
+        let session = test.open();
+        let event = &session.journal.events[0];
+        let Action::Scroll(scroll) = &event.action else {
+            panic!("{event:?}");
+        };
+        assert_eq!((event.at_ms, scroll.end_ms), (1000, 1700));
+        assert_eq!(scroll.extent.down, 30);
+        assert!(scroll.is_complete);
+        assert_eq!(session.workflow.steps().len(), 1);
     }
 }

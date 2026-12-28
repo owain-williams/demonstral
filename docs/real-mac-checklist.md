@@ -62,7 +62,7 @@ Open a draft in the library. Start the fixture with `./scripts/fixture`. To repe
 
 ## Recorder panel and lifecycle
 
-Open a draft, choose a Fixture window, press Start recording and click in that window. The recording is "Suspended" until you do, because Demonstral's own window is active. Steps counts the clicks that are saved. A session's `journal.jsonl` shows what was kept.
+Open a draft, choose a Fixture window, press Start recording and click in that window. The recording is "Suspended" until you do, because Demonstral's own window is active. Steps counts the interactions that are saved. A session's `journal.jsonl` shows what was kept.
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
@@ -112,12 +112,31 @@ Start the fixture with `./scripts/fixture`, choose Fixture Controls unless the i
 | CL-04 | Clicks in another Fixture window, another app, the Dock where it overlaps Fixture Controls, and the menu bar add no step | not yet verified | | | | |
 | CL-05 | Moving the recorder panel over Fixture Controls and clicking or dragging it, including its buttons, adds no step | not yet verified | | | | |
 | CL-06 | Clicks in Fixture Controls while paused add no step, and neither does the click that returns to it from another app | not yet verified | | | | |
-| CL-07 | Dragging the card in Fixture Canvas, right-clicking and Control-clicking add no step. A double-click adds two | not yet verified | | | | |
-| CL-08 | Ten quick clicks on Approve add ten steps in order, and the mouse stays smooth. Note any "Recording incomplete" message | not yet verified | | | | |
+| CL-07 | Moving the pointer over Fixture Controls and Fixture Canvas for 20 seconds, without pressing or scrolling, adds no step and nothing to `journal.jsonl` | not yet verified | | | | |
+| CL-08 | Ten quick clicks on Approve add a double-click and then eight clicks, in order, and the mouse stays smooth. Note any "Recording incomplete" message | not yet verified | | | | |
 | CL-09 | With the window on a display left of or above the main one, and on a Retina display, points and bounds within the window are right | not yet verified | | | | |
 | CL-10 | Clicking links and buttons in a browser and in an Electron app gives the right role and label, or the fallback. Note any that is left out or marked incomplete | not yet verified | | | | |
 | CL-11 | Turning off Input Monitoring during a recording suspends it. After turning it on again and pressing Resume, clicks are recorded. Note whether Demonstral has to be reopened | not yet verified | | | | |
 | CL-12 | The step list is readable in light and dark, and VoiceOver reads each step with its details | not yet verified | | | | |
+
+## Double-clicks, right-clicks, scrolling and drags
+
+Record as under Clicks, and wait 3 seconds after each action unless the item says otherwise. Fixture Canvas has the list and the card.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| GS-01 | Double-clicking the Click pad in Fixture Controls gives one double-click step and no click steps, with images from before the first click and after the second. Two slow clicks give two click steps. Repeat with the slowest and fastest double-click speed in System Settings | not yet verified | | | | |
+| GS-02 | Right-clicking the Click pad gives one right-click step, and so does Control-clicking it. Its target is the pad, not the menu that opens. Note if the moment is marked incomplete instead | not yet verified | | | | |
+| GS-03 | Scrolling the list in Fixture Canvas in one go, with a trackpad and with a wheel mouse, gives one step each. Direction is right with natural scrolling on and off, start and end times are right, and the extent is close to how far the list moved. Repeat sideways | not yet verified | | | | |
+| GS-04 | Scrolling again within half a second adds to the same step, and after a full second gives another. A flick that keeps moving after the fingers leave the trackpad is one step until it stops | not yet verified | | | | |
+| GS-05 | Dragging the card gives one step whose target is "Draggable card", with images from before the press and after the release | not yet verified | | | | |
+| GS-06 | Pressing the card, moving about 2 points and releasing gives a click step, and moving clearly further gives a drag step | not yet verified | | | | |
+| GS-07 | Pressing Colour in Fixture Controls, dragging to Green and releasing gives one drag step | not yet verified | | | | |
+| GS-08 | In review, a scroll step shows its direction and extent at the place of the pointer, and a drag step shows its path from where the card was taken to where it was dropped. Repeat on a Retina display, one at scale 1, and one left of or above the main one | not yet verified | | | | |
+| GS-09 | Pausing with the keyboard in the main window, or switching app with Command-Tab, during a drag and during a scroll gives a step marked "Incomplete" that has nothing from after that moment | not yet verified | | | | |
+| GS-10 | Scrolling another app's window behind or beside Fixture Canvas, and dragging there, adds no step. Scrolling over Passcode suspends and keeps nothing of it | not yet verified | | | | |
+| GS-11 | Dragging Fixture Canvas by its title bar, and dragging the card out of the window, each give one drag step, and in review the part of the path outside the image is left out and mentioned | not yet verified | | | | |
+| GS-12 | Long scrolls and drags stay smooth, also with a mouse that reports very often. Note any "Recording incomplete" message | not yet verified | | | | |
 
 ## Screenshots
 

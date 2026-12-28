@@ -1,8 +1,9 @@
-//! Watches for clicks with a passive, listen-only event tap, for as long as a recording
+//! Watches the mouse with a passive, listen-only event tap, for as long as a recording
 //! lasts.
 //!
 //! The callback only copies numbers into a bounded queue. A second thread takes them out and
-//! looks up what was clicked.
+//! looks up what was pressed or scrolled. Dragging and scrolling can report far more often than
+//! anyone needs, so the callback passes them on a few dozen times a second.
 
 use std::{
     cell::Cell,
@@ -17,8 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use demonstral_engine::IncompleteCause;
+use demonstral_engine::{Button, Extent, IncompleteCause, ScreenPoint};
 use objc2::rc::autoreleasepool;
+use objc2_app_kit::NSEvent;
 use objc2_core_foundation::{
     CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, CGPoint, kCFRunLoopCommonModes,
     kCFRunLoopDefaultMode,
@@ -30,15 +32,19 @@ use objc2_core_graphics::{
 
 use crate::{Found, Guard};
 
-/// Everything the tap asks for: the main mouse button, and movement while it is held, which
-/// tells a drag from a click. No keyboard event type.
-const OBSERVED: [CGEventType; 3] = [
+/// Everything the tap asks for: both mouse buttons, movement while one is held, and scrolling.
+/// No other movement, and no keyboard event type.
+const OBSERVED: [CGEventType; 7] = [
     CGEventType::LeftMouseDown,
     CGEventType::LeftMouseUp,
     CGEventType::LeftMouseDragged,
+    CGEventType::RightMouseDown,
+    CGEventType::RightMouseUp,
+    CGEventType::RightMouseDragged,
+    CGEventType::ScrollWheel,
 ];
 
-/// Presses and releases that may wait for a lookup. Beyond this, more are dropped.
+/// Input that may wait for a lookup. Beyond this, more is dropped.
 const QUEUE: usize = 256;
 /// How often each thread looks up from waiting.
 const WAKE: Duration = Duration::from_millis(100);
@@ -46,33 +52,79 @@ const WAKE: Duration = Duration::from_millis(100);
 const LATEST: Duration = Duration::from_secs(5);
 /// Movement in points that turns a click into a drag.
 const DRAG: f64 = 4.0;
+/// Least time between two reports of the same drag or scroll.
+const THIN: Duration = Duration::from_millis(16);
 
 fn mask() -> CGEventMask {
     OBSERVED.iter().fold(0, |mask, kind| mask | 1 << kind.0)
 }
 
+/// Finds out what is at the place of some input. Can take a moment. Call it only if this may be
+/// observed.
+pub type Look<'a> = &'a mut dyn FnMut() -> Found;
+
 /// Something the user did, or that was missed.
 pub enum Input<'a> {
-    /// The main button was pressed, somewhere on screen.
+    /// A button was pressed, somewhere on screen.
     Down {
         at: Instant,
-        /// Finds out what was pressed. Can take a moment. Call it only if this may be
-        /// observed.
-        look: &'a mut dyn FnMut() -> Found,
+        point: ScreenPoint,
+        button: Button,
+        /// When the click began with which macOS counts this as a double-click.
+        follows: Option<Instant>,
+        look: Look<'a>,
     },
-    /// The button was released. `is_click` is false after a drag.
+    /// The pointer moved with the button held, at least 4 points from where it was pressed at
+    /// some time.
+    Dragged {
+        pressed_at: Instant,
+        at: Instant,
+        to: ScreenPoint,
+    },
+    /// The button was released.
     Up {
         /// When it was pressed. Tells which press this belongs to, because others may have
         /// been missed in between.
         pressed_at: Instant,
         at: Instant,
-        is_click: bool,
+        release: Release,
+    },
+    Scrolled {
+        from: Instant,
+        until: Instant,
+        /// Where the pointer was at the start.
+        place: Place,
+        by: Extent,
+        look: Look<'a>,
     },
     /// Can come before input that is older, which is then not affected.
     Missed(Missed),
 }
 
-/// Clicks between these times may be missing.
+/// What a press turned out to be.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Release {
+    /// Another one within this time could make it a double-click.
+    Click { repeat: Duration },
+    /// It ended at this place.
+    Drag { to: ScreenPoint },
+}
+
+/// Where the pointer was. Scrolling at two places that are equal is in the same window.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub point: ScreenPoint,
+    /// The window that macOS says receives the input, if it says so.
+    pub window: Option<u32>,
+}
+
+impl PartialEq for Place {
+    fn eq(&self, other: &Self) -> bool {
+        self.window == other.window && (self.window.is_some() || self.point == other.point)
+    }
+}
+
+/// Interactions between these times may be missing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Missed {
     pub from: Instant,
@@ -83,28 +135,51 @@ pub struct Missed {
 /// Receives input in order, on a thread of its own.
 pub type Handler = Box<dyn FnMut(Input) + Send>;
 
+/// What the callback queues.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Press {
+enum Report {
     Down {
         at: Instant,
-        point: CGPoint,
-        /// The window that macOS says receives the press, if it says so.
-        window: Option<u32>,
+        button: Button,
+        follows: Option<Instant>,
+        place: Place,
+    },
+    Dragged {
+        pressed_at: Instant,
+        at: Instant,
+        to: ScreenPoint,
     },
     Up {
         pressed_at: Instant,
         at: Instant,
-        is_click: bool,
+        /// Where a drag ended. `None` after a click.
+        dragged_to: Option<ScreenPoint>,
     },
+    Scrolled(Scrolled),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Scrolled {
+    from: Instant,
+    until: Instant,
+    place: Place,
+    by: Extent,
 }
 
 /// The button being held down.
 #[derive(Clone, Copy)]
 struct Held {
     at: Instant,
-    point: CGPoint,
+    point: ScreenPoint,
+    /// The one on the mouse, whatever it counts as.
+    is_left: bool,
+    button: Button,
     /// It has moved too far to be a click.
     is_drag: bool,
+    /// Where it was last, if that was not reported yet, and when.
+    unsent: Option<(Instant, ScreenPoint)>,
+    /// When its last movement was reported.
+    sent: Option<Instant>,
 }
 
 /// A stretch of time that the callback can extend without waiting for anyone.
@@ -147,7 +222,7 @@ fn nanos(base: Instant, at: Instant) -> u64 {
     at.saturating_duration_since(base).as_nanos() as u64
 }
 
-/// Which presses have been queued but not dealt with, readable without waiting for anyone.
+/// Which presses and scrolls have been queued but not dealt with, readable without waiting for anyone.
 struct Waiting {
     base: Instant,
     /// Nanoseconds from `base` to the press being looked at. `u64::MAX` if there is none.
@@ -203,7 +278,7 @@ struct Shared {
     is_stopped: AtomicBool,
     /// Whether macOS delivers events, as far as is known.
     is_working: AtomicBool,
-    /// When presses were dropped because the queue was full.
+    /// When input was dropped because there was too much at once.
     overflow: Span,
     /// When macOS delivered nothing.
     outage: Span,
@@ -243,58 +318,183 @@ impl Shared {
 /// What the callback uses. It stays on the thread of the tap.
 struct Callback {
     shared: Arc<Shared>,
-    queue: SyncSender<Press>,
+    queue: SyncSender<Report>,
     /// The press under way, if it was queued.
     held: Cell<Option<Held>>,
+    /// When the last press was, if it was a click with the main button.
+    clicked: Cell<Option<Instant>>,
+    /// Scrolling that was not reported yet.
+    unsent: Cell<Option<Scrolled>>,
+    /// When scrolling was last reported.
+    sent: Cell<Option<Instant>>,
 }
 
 impl Callback {
-    /// Returns whether there was room.
-    fn send(&self, press: Press) -> bool {
-        self.queue.try_send(press).is_ok()
+    fn new(shared: Arc<Shared>, queue: SyncSender<Report>) -> Self {
+        Self {
+            shared,
+            queue,
+            held: Cell::new(None),
+            clicked: Cell::new(None),
+            unsent: Cell::new(None),
+            sent: Cell::new(None),
+        }
     }
 
-    fn down(&self, point: CGPoint, window: Option<u32>, at: Instant) {
+    /// Returns whether there was room.
+    fn send(&self, report: Report) -> bool {
+        self.queue.try_send(report).is_ok()
+    }
+
+    /// `count` is how many presses macOS counts as one series, with this one.
+    fn down(&self, is_left: bool, button: Button, count: i64, place: Place, at: Instant) {
+        if self.held.get().is_some_and(|held| held.is_left != is_left) {
+            // Only one button is followed at a time.
+            self.shared.overflow.include(at, at);
+            return;
+        }
+        self.send_scrolled(true);
         // The release of a press that was dropped must never be queued, because nothing could
         // tell what it belongs to.
         self.held.set(None);
-        if self.send(Press::Down { at, point, window }) {
+        let clicked = self.clicked.take();
+        let follows = clicked.filter(|_| button == Button::Main && count == 2);
+        let report = Report::Down {
+            at,
+            button,
+            follows,
+            place,
+        };
+        if self.send(report) {
             self.shared.waiting.queue(at);
             self.held.set(Some(Held {
                 at,
-                point,
+                point: place.point,
+                is_left,
+                button,
                 is_drag: false,
+                unsent: None,
+                sent: None,
             }));
         } else {
             self.shared.overflow.include(at, at);
         }
     }
 
-    fn moved(&self, to: CGPoint) {
-        if let Some(mut held) = self.held.get() {
-            held.is_drag |= (to.x - held.point.x).hypot(to.y - held.point.y) >= DRAG;
+    fn moved(&self, is_left: bool, to: ScreenPoint, now: Instant) {
+        let Some(mut held) = self.held.get().filter(|held| held.is_left == is_left) else {
+            return;
+        };
+        held.is_drag |= (to.x - held.point.x).hypot(to.y - held.point.y) >= DRAG;
+        held.unsent = held.is_drag.then_some((now, to));
+        self.held.set(Some(held));
+        if held.sent.is_none_or(|sent| now >= sent + THIN) {
+            self.send_moved();
+        }
+    }
+
+    /// Reports where the pointer is, if it moved. Without room, that is left for later.
+    fn send_moved(&self) {
+        if let Some(mut held) = self.held.get()
+            && let Some((at, to)) = held.unsent
+            && self.send(Report::Dragged {
+                pressed_at: held.at,
+                at,
+                to,
+            })
+        {
+            held.unsent = None;
+            held.sent = Some(at);
             self.held.set(Some(held));
         }
     }
 
-    fn up(&self, point: CGPoint, now: Instant) {
-        self.moved(point);
-        let Some(held) = self.held.take() else {
+    fn up(&self, is_left: bool, point: ScreenPoint, now: Instant) {
+        let Some(mut held) = self.held.get().filter(|held| held.is_left == is_left) else {
             return;
         };
-        let release = Press::Up {
+        held.is_drag |= (point.x - held.point.x).hypot(point.y - held.point.y) >= DRAG;
+        self.held.set(None);
+        let release = Report::Up {
             pressed_at: held.at,
             at: now,
-            is_click: !held.is_drag,
+            dragged_to: held.is_drag.then_some(point),
         };
         if !self.send(release) {
             // Without its release, the press is lost as well.
             self.shared.overflow.include(held.at, now);
+        } else if !held.is_drag && held.button == Button::Main {
+            self.clicked.set(Some(held.at));
         }
+    }
+
+    /// `is_momentum` is set when the content still moves after the fingers have left the
+    /// trackpad.
+    fn scrolled(&self, place: Place, by: Extent, is_momentum: bool, now: Instant) {
+        // macOS also reports when fingers touch the trackpad or leave it.
+        if by.is_none() {
+            return;
+        }
+        if self.held.get().is_some() {
+            // Part of neither the drag nor anything else that is recorded.
+            if !is_momentum {
+                self.shared.overflow.include(now, now);
+            }
+            return;
+        }
+        if self
+            .unsent
+            .get()
+            .is_some_and(|unsent| unsent.place != place)
+        {
+            self.send_scrolled(true);
+        }
+        let scrolled = self.unsent.get().map_or(
+            Scrolled {
+                from: now,
+                until: now,
+                place,
+                by,
+            },
+            |unsent| Scrolled {
+                until: now,
+                by: unsent.by.and(by),
+                ..unsent
+            },
+        );
+        self.unsent.set(Some(scrolled));
+        if self.sent.get().is_none_or(|sent| now >= sent + THIN) {
+            self.send_scrolled(false);
+        }
+    }
+
+    /// Reports scrolling. Without room, it is left for later, or given up if `is_last`.
+    fn send_scrolled(&self, is_last: bool) {
+        let Some(scrolled) = self.unsent.get() else {
+            return;
+        };
+        if self.send(Report::Scrolled(scrolled)) {
+            self.shared.waiting.queue(scrolled.from);
+            self.sent.set(Some(scrolled.until));
+        } else if is_last {
+            self.shared.overflow.include(scrolled.from, scrolled.until);
+        } else {
+            return;
+        }
+        self.unsent.set(None);
+    }
+
+    /// Reports what was held back. Called several times a second, because nothing else may
+    /// happen for a while.
+    fn catch_up(&self) {
+        self.send_moved();
+        self.send_scrolled(false);
     }
 
     /// macOS stopped delivering events some time after `last_working`.
     fn interrupted(&self, last_working: Instant, now: Instant) {
+        self.catch_up();
+        self.clicked.set(None);
         // The release of a press under way may be missing.
         let held = self.held.take().map(|held| held.at);
         let from = held.map_or(last_working, |at| at.min(last_working));
@@ -324,6 +524,17 @@ fn happened(timestamp: u64, uptime: u64, now: Instant) -> Instant {
         .unwrap_or(now)
 }
 
+/// What macOS reports about scrolling, which is positive towards the top and the left.
+fn extent(vertical: i64, horizontal: i64) -> Extent {
+    let towards = |distance: i64| distance.max(0).unsigned_abs();
+    Extent {
+        up: towards(vertical),
+        down: towards(vertical.saturating_neg()),
+        left: towards(horizontal),
+        right: towards(horizontal.saturating_neg()),
+    }
+}
+
 /// Takes no lock, looks nothing up and writes nothing to disk. Anything slow would delay
 /// every app's input, and macOS disables taps that are slow.
 unsafe extern "C-unwind" fn received(
@@ -343,18 +554,47 @@ unsafe extern "C-unwind" fn received(
         // SAFETY: macOS passes a valid event for every other type.
         let source = Some(unsafe { event.as_ref() });
         let now = happened(CGEvent::timestamp(source), uptime(), Instant::now());
-        let point = CGEvent::location(source);
-        match kind {
-            // This opens a context menu, so it is not a click.
-            CGEventType::LeftMouseDown
-                if CGEvent::flags(source).contains(CGEventFlags::MaskControl) => {}
-            CGEventType::LeftMouseDown => {
-                let field = CGEventField::MouseEventWindowUnderMousePointerThatCanHandleThisEvent;
-                let window = u32::try_from(CGEvent::integer_value_field(source, field));
-                callback.down(point, window.ok().filter(|id| *id != 0), now);
+        let number = |field| CGEvent::integer_value_field(source, field);
+        let location = CGEvent::location(source);
+        let point = ScreenPoint {
+            x: location.x,
+            y: location.y,
+        };
+        let place = || {
+            let field = CGEventField::MouseEventWindowUnderMousePointerThatCanHandleThisEvent;
+            let window = u32::try_from(number(field));
+            Place {
+                point,
+                window: window.ok().filter(|id| *id != 0),
             }
-            CGEventType::LeftMouseDragged => callback.moved(point),
-            CGEventType::LeftMouseUp => callback.up(point, now),
+        };
+        let count = || number(CGEventField::MouseEventClickState);
+        match kind {
+            CGEventType::LeftMouseDown => {
+                // macOS takes this for a click with the right button.
+                let is_secondary = CGEvent::flags(source).contains(CGEventFlags::MaskControl);
+                let button = if is_secondary {
+                    Button::Secondary
+                } else {
+                    Button::Main
+                };
+                callback.down(true, button, count(), place(), now);
+            }
+            CGEventType::RightMouseDown => {
+                callback.down(false, Button::Secondary, count(), place(), now);
+            }
+            CGEventType::LeftMouseDragged => callback.moved(true, point, now),
+            CGEventType::RightMouseDragged => callback.moved(false, point, now),
+            CGEventType::LeftMouseUp => callback.up(true, point, now),
+            CGEventType::RightMouseUp => callback.up(false, point, now),
+            CGEventType::ScrollWheel => {
+                let by = extent(
+                    number(CGEventField::ScrollWheelEventPointDeltaAxis1),
+                    number(CGEventField::ScrollWheelEventPointDeltaAxis2),
+                );
+                let phase = number(CGEventField::ScrollWheelEventMomentumPhase);
+                callback.scrolled(place(), by, phase != 0, now);
+            }
             _ => {}
         }
     }
@@ -436,6 +676,7 @@ fn tap(callback: &Callback) {
             // SAFETY: the mode is a constant.
             let mode = unsafe { kCFRunLoopDefaultMode };
             CFRunLoop::run_in_mode(mode, WAKE.as_secs_f64(), false);
+            callback.catch_up();
             if !tap.is_enabled() {
                 shared.is_working.store(false, Ordering::SeqCst);
                 callback.interrupted(last_working, Instant::now());
@@ -449,13 +690,14 @@ fn tap(callback: &Callback) {
 /// Passes on what the callback queued, until the tap has stopped.
 fn work(
     shared: &Shared,
-    queue: &Receiver<Press>,
-    mut look: impl FnMut(CGPoint, Option<u32>) -> Found,
+    queue: &Receiver<Report>,
+    repeat: Duration,
+    mut look: impl FnMut(Place) -> Found,
     mut handler: impl FnMut(Input),
 ) {
     loop {
         let next = match queue.try_recv() {
-            Ok(press) => Ok(press),
+            Ok(report) => Ok(report),
             Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
             Err(TryRecvError::Empty) => {
                 shared.waiting.clear();
@@ -469,51 +711,81 @@ fn work(
             return;
         }
         match next {
-            Ok(Press::Down { at, point, window }) => {
+            Ok(Report::Down {
+                at,
+                button,
+                follows,
+                place,
+            }) => {
                 shared.waiting.take(at);
                 handler(Input::Down {
                     at,
-                    look: &mut || look(point, window),
+                    point: place.point,
+                    button,
+                    follows,
+                    look: &mut || look(place),
                 });
             }
-            Ok(Press::Up {
+            Ok(Report::Dragged { pressed_at, at, to }) => {
+                handler(Input::Dragged { pressed_at, at, to });
+            }
+            Ok(Report::Up {
                 pressed_at,
                 at,
-                is_click,
+                dragged_to,
             }) => handler(Input::Up {
                 pressed_at,
                 at,
-                is_click,
+                release: dragged_to.map_or(Release::Click { repeat }, |to| Release::Drag { to }),
             }),
+            Ok(Report::Scrolled(Scrolled {
+                from,
+                until,
+                place,
+                by,
+            })) => {
+                shared.waiting.take(from);
+                handler(Input::Scrolled {
+                    from,
+                    until,
+                    place,
+                    by,
+                    look: &mut || look(place),
+                });
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }
 
-/// Observes clicks until it is dropped. Create it only once the user has started recording.
+/// Observes the mouse until it is dropped. Create it only once the user has started recording.
 pub struct Observer(Arc<Shared>);
 
 impl Observer {
-    /// Looks up clicks in one window. `handler` decides whether each may be looked at.
+    /// Looks up what is done in one window. `handler` decides whether each may be looked at.
     pub fn start(id: u32, pid: i32, mut handler: Handler) -> Self {
         let shared = Arc::new(Shared::new());
         let (sender, queue) = sync_channel(QUEUE);
         let callback_shared = shared.clone();
-        thread::spawn(move || {
-            tap(&Callback {
-                shared: callback_shared,
-                queue: sender,
-                held: Cell::new(None),
-            });
-        });
+        thread::spawn(move || tap(&Callback::new(callback_shared, sender)));
+        // The user's own setting.
+        let repeat = Duration::try_from_secs_f64(NSEvent::doubleClickInterval());
+        let repeat = repeat.unwrap_or(Duration::from_millis(500));
         let worker_shared = shared.clone();
         thread::spawn(move || {
             let mut guard = Guard::new(id, pid);
             work(
                 &worker_shared,
                 &queue,
-                |point, window| autoreleasepool(|_| guard.look(point, window)),
+                repeat,
+                |Place { point, window }| {
+                    let point = CGPoint {
+                        x: point.x,
+                        y: point.y,
+                    };
+                    autoreleasepool(|_| guard.look(point, window))
+                },
                 &mut handler,
             );
         });
@@ -526,7 +798,7 @@ impl Observer {
         move || shared.is_working.load(Ordering::SeqCst)
     }
 
-    /// Tells when the oldest press was that has not been passed on, or is being passed on now.
+    /// Tells when the oldest press or scroll was that has not been passed on, or is being passed on now.
     /// Never waits, and also works after the observer is dropped.
     pub fn waiting(&self) -> impl Fn() -> Option<Instant> + Send + 'static {
         let shared = self.0.clone();
@@ -534,7 +806,7 @@ impl Observer {
     }
 
     /// What would be lost if observing ended now: what was missed but not passed on yet, and
-    /// presses that are still waiting to be looked at. Never waits.
+    /// input that is still waiting to be looked at. Never waits.
     pub fn unfinished(&self) -> Vec<Missed> {
         let waiting = self.0.waiting.oldest().map(|from| Missed {
             from,
@@ -557,87 +829,271 @@ mod tests {
     use super::*;
 
     #[test]
-    fn observes_the_main_mouse_button_and_nothing_else() {
+    fn observes_mouse_buttons_and_scrolling_but_no_keys_or_other_movement() {
         let bit = |kind: CGEventType| 1_u64 << kind.0;
         for kind in [
             CGEventType::KeyDown,
             CGEventType::KeyUp,
             CGEventType::FlagsChanged,
             CGEventType::MouseMoved,
+            CGEventType::OtherMouseDown,
         ] {
             assert_eq!(mask() & bit(kind), 0, "{kind:?}");
         }
-        assert_eq!(
-            mask(),
-            bit(CGEventType::LeftMouseDown)
-                | bit(CGEventType::LeftMouseUp)
-                | bit(CGEventType::LeftMouseDragged)
-        );
+        assert_eq!(mask().count_ones(), 7);
     }
 
-    fn callback(size: usize) -> (Callback, Receiver<Press>) {
+    fn callback(size: usize) -> (Callback, Receiver<Report>) {
         let (queue, receiver) = sync_channel(size);
-        let callback = Callback {
-            shared: Arc::new(Shared::new()),
-            queue,
-            held: Cell::new(None),
-        };
-        (callback, receiver)
+        (Callback::new(Arc::new(Shared::new()), queue), receiver)
     }
 
-    const fn point(x: f64, y: f64) -> CGPoint {
-        CGPoint { x, y }
+    const fn point(x: f64, y: f64) -> ScreenPoint {
+        ScreenPoint { x, y }
+    }
+
+    const REPEAT: Duration = Duration::from_millis(500);
+
+    impl Callback {
+        /// Presses the main button.
+        fn press(&self, point: ScreenPoint, at: Instant) {
+            let place = Place {
+                point,
+                window: None,
+            };
+            self.down(true, Button::Main, 1, place, at);
+        }
+
+        fn release(&self, point: ScreenPoint, at: Instant) {
+            self.up(true, point, at);
+        }
     }
 
     #[test]
     fn a_press_that_moves_four_points_is_not_a_click() {
         let (callback, queue) = callback(10);
         let start = point(-50.0, 10.0);
-        for (path, expected) in [
-            (vec![], true),
-            (vec![point(-47.0, 12.0)], true),
-            (vec![point(-46.0, 10.0)], false),
+        for (path, is_drag) in [
+            (vec![], false),
+            (vec![point(-47.0, 12.0)], false),
+            (vec![point(-46.0, 10.0)], true),
             // Back where it began.
-            (vec![point(0.0, 10.0), start], false),
+            (vec![point(0.0, 10.0), start], true),
         ] {
             let pressed_at = Instant::now();
-            callback.down(start, Some(3), pressed_at);
+            callback.press(start, pressed_at);
             let end = path.last().copied().unwrap_or(start);
             for to in path {
-                callback.moved(to);
+                callback.moved(true, to, pressed_at);
             }
             let at = Instant::now();
-            callback.up(end, at);
-            assert!(matches!(queue.recv(), Ok(Press::Down { .. })));
-            assert_eq!(
-                queue.recv(),
-                Ok(Press::Up {
-                    pressed_at,
-                    at,
-                    is_click: expected
-                }),
-                "{end:?}"
-            );
+            callback.release(end, at);
+            assert!(matches!(queue.recv(), Ok(Report::Down { .. })));
+            let mut release = queue.recv().unwrap();
+            if is_drag {
+                assert!(matches!(release, Report::Dragged { .. }), "{release:?}");
+                release = queue.recv().unwrap();
+            }
+            let expected = Report::Up {
+                pressed_at,
+                at,
+                dragged_to: is_drag.then_some(end),
+            };
+            assert_eq!(release, expected);
         }
         // Released without a press that was seen.
-        callback.up(start, Instant::now());
+        callback.release(start, Instant::now());
         assert!(queue.try_recv().is_err());
     }
 
+    /// Everything that was queued.
+    fn reports(queue: &Receiver<Report>) -> Vec<Report> {
+        queue.try_iter().collect()
+    }
+
+    #[test]
+    fn a_drag_is_reported_now_and_then_and_never_loses_its_last_place() {
+        let (callback, queue) = callback(100);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        callback.press(point(0.0, 0.0), start);
+        for ms in 1..=100 {
+            callback.moved(true, point(ms as f64 * 5.0, 0.0), at(ms));
+        }
+        callback.catch_up();
+        callback.catch_up();
+        let moved: Vec<_> = reports(&queue)
+            .into_iter()
+            .filter_map(|report| match report {
+                Report::Dragged { at, to, .. } => Some((at, to.x)),
+                _ => None,
+            })
+            .collect();
+        assert!((6..=9).contains(&moved.len()), "{moved:?}");
+        assert_eq!(moved[0], (at(1), 5.0));
+        assert_eq!(moved.last(), Some(&(at(100), 500.0)));
+    }
+
+    #[test]
+    fn only_the_second_click_of_a_series_makes_a_double_click() {
+        let (callback, queue) = callback(100);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let place = Place {
+            point: point(1.0, 1.0),
+            window: Some(3),
+        };
+        let press = |count, ms, button, to| {
+            callback.down(true, button, count, place, at(ms));
+            callback.up(true, to, at(ms + 5));
+        };
+        let here = place.point;
+        press(1, 0, Button::Main, here);
+        press(2, 100, Button::Main, here);
+        press(3, 200, Button::Main, here);
+        // A drag, and a click with Control, cannot be the first half.
+        press(1, 1000, Button::Main, point(50.0, 1.0));
+        press(2, 1100, Button::Main, here);
+        press(1, 2000, Button::Secondary, here);
+        press(2, 2100, Button::Main, here);
+        let follows: Vec<_> = reports(&queue)
+            .into_iter()
+            .filter_map(|report| match report {
+                Report::Down { follows, .. } => Some(follows),
+                _ => None,
+            })
+            .collect();
+        let mut expected = vec![None; 7];
+        expected[1] = Some(at(0));
+        assert_eq!(follows, expected);
+    }
+
+    #[test]
+    fn a_second_button_is_marked_and_does_not_end_the_first() {
+        let (callback, queue) = callback(100);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let place = Place {
+            point: point(1.0, 1.0),
+            window: None,
+        };
+        callback.down(false, Button::Secondary, 1, place, start);
+        callback.press(place.point, at(10));
+        callback.release(place.point, at(20));
+        callback.up(false, place.point, at(30));
+        assert_eq!(callback.shared.overflow.take(), Some((at(10), at(10))));
+        let reports = reports(&queue);
+        assert!(matches!(
+            reports[..],
+            [
+                Report::Down {
+                    button: Button::Secondary,
+                    ..
+                },
+                Report::Up {
+                    dragged_to: None,
+                    ..
+                }
+            ]
+        ));
+    }
+
+    #[test]
+    fn scrolling_adds_up_however_it_is_reported() {
+        assert_eq!(
+            extent(-12, 3),
+            Extent {
+                down: 12,
+                left: 3,
+                ..Extent::default()
+            }
+        );
+        let (callback, queue) = callback(100);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let place = |x, window| Place {
+            point: point(x, 1.0),
+            window: Some(window),
+        };
+        for ms in 0..100 {
+            callback.scrolled(place(ms as f64, 1), extent(-2, 0), false, at(ms));
+        }
+        callback.scrolled(place(0.0, 1), Extent::default(), false, at(100));
+        // In another window, which must not be mixed with the first.
+        callback.scrolled(place(0.0, 2), extent(7, 0), false, at(101));
+        callback.catch_up();
+        let scrolled: Vec<_> = reports(&queue)
+            .into_iter()
+            .map(|report| match report {
+                Report::Scrolled(scrolled) => scrolled,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert!(scrolled.len() < 12, "{}", scrolled.len());
+        let (last, first) = scrolled.split_last().unwrap();
+        assert_eq!((last.place.window, last.by.up), (Some(2), 7));
+        assert!(first.iter().all(|part| part.place.window == Some(1)));
+        assert_eq!(first.iter().map(|part| part.by.down).sum::<u64>(), 200);
+        assert!(first.windows(2).all(|two| two[0].until < two[1].from));
+        assert_eq!(
+            (first[0].from, first.last().unwrap().until),
+            (at(0), at(99))
+        );
+    }
+
+    #[test]
+    fn scrolling_without_room_is_kept_or_marked() {
+        let (callback, queue) = callback(1);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let place = Place {
+            point: point(1.0, 1.0),
+            window: Some(1),
+        };
+        for ms in [0, 50, 100] {
+            callback.scrolled(place, extent(-1, 0), false, at(ms));
+        }
+        assert_eq!(callback.shared.overflow.take(), None);
+        assert_eq!(reports(&queue).len(), 1);
+        callback.catch_up();
+        let [Report::Scrolled(kept)] = reports(&queue)[..] else {
+            panic!("not kept");
+        };
+        assert_eq!((kept.by.down, kept.from, kept.until), (2, at(50), at(100)));
+
+        // A press would otherwise overtake it.
+        callback.scrolled(place, extent(-1, 0), false, at(200));
+        callback.scrolled(place, extent(-1, 0), false, at(300));
+        callback.press(place.point, at(310));
+        assert_eq!(callback.shared.overflow.take(), Some((at(300), at(310))));
+
+        // While a button is held.
+        reports(&queue);
+        callback.press(place.point, at(400));
+        callback.scrolled(place, extent(-1, 0), true, at(410));
+        assert_eq!(callback.shared.overflow.take(), None);
+        callback.scrolled(place, extent(-1, 0), false, at(420));
+        assert_eq!(callback.shared.overflow.take(), Some((at(420), at(420))));
+    }
+
     /// Runs the worker until the queue is empty and closed.
-    fn drain(shared: &Shared, queue: &Receiver<Press>) -> Vec<&'static str> {
+    fn drain(shared: &Shared, queue: &Receiver<Report>) -> Vec<&'static str> {
         let mut seen = Vec::new();
         work(
             shared,
             queue,
-            |_, _| Found::Elsewhere,
+            REPEAT,
+            |_| Found::Elsewhere,
             |input| {
                 seen.push(match input {
                     Input::Down { .. } => "down",
-                    Input::Up { is_click: true, .. } => "click",
                     Input::Up {
-                        is_click: false, ..
-                    } => "drag",
+                        release: Release::Click { repeat: REPEAT },
+                        ..
+                    } => "click",
+                    Input::Up { .. } => "drag",
+                    Input::Dragged { .. } => "dragged",
+                    Input::Scrolled { .. } => "scrolled",
                     Input::Missed(missed) => {
                         assert!(missed.from <= missed.until);
                         match missed.cause {
@@ -656,9 +1112,9 @@ mod tests {
         let (callback, queue) = callback(1);
         let shared = callback.shared.clone();
         let start = point(1.0, 1.0);
-        callback.down(start, None, Instant::now());
+        callback.press(start, Instant::now());
         // The release does not fit.
-        callback.up(start, Instant::now());
+        callback.release(start, Instant::now());
         drop(callback);
         assert_eq!(drain(&shared, &queue), ["overflow", "down"]);
         assert_eq!(shared.overflow.take(), None);
@@ -672,8 +1128,8 @@ mod tests {
         let base = Instant::now();
         let at = |ms| base + Duration::from_millis(ms);
         let here = point(1.0, 1.0);
-        callback.down(here, None, at(1));
-        callback.up(here, at(2));
+        callback.press(here, at(1));
+        callback.release(here, at(2));
         let callback = Cell::new(Some(callback));
         let with = |act: &dyn Fn(&Callback)| {
             let taken = callback.take().unwrap();
@@ -684,16 +1140,17 @@ mod tests {
         work(
             &shared,
             &queue,
-            |_, _| Found::Elsewhere,
+            REPEAT,
+            |_| Found::Elsewhere,
             |input| match input {
                 Input::Down { at: pressed, .. } if pressed == at(1) => {
                     seen.push(("down", at(1), at(1)));
                     with(&|callback| {
                         // Takes the last place, so that the end of the drag does not fit, and
                         // neither does the next press.
-                        callback.down(here, None, at(3));
-                        callback.up(point(90.0, 1.0), at(4));
-                        callback.down(here, None, at(5));
+                        callback.press(here, at(3));
+                        callback.release(point(90.0, 1.0), at(4));
+                        callback.press(here, at(5));
                     });
                 }
                 Input::Down { at: pressed, .. } => {
@@ -703,15 +1160,16 @@ mod tests {
                 }
                 Input::Up {
                     pressed_at,
-                    is_click,
+                    release,
                     ..
                 } => {
-                    assert!(is_click);
+                    assert!(matches!(release, Release::Click { .. }));
                     seen.push(("click", pressed_at, pressed_at));
                     // There is room for this one, but not for the press it belongs to.
-                    with(&|callback| callback.up(here, at(6)));
+                    with(&|callback| callback.release(here, at(6)));
                 }
                 Input::Missed(missed) => seen.push(("missed", missed.from, missed.until)),
+                Input::Dragged { .. } | Input::Scrolled { .. } => panic!("neither was done"),
             },
         );
         assert_eq!(
@@ -731,12 +1189,12 @@ mod tests {
         let (callback, queue) = callback(5);
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        callback.down(point(1.0, 1.0), None, at(10));
+        callback.press(point(1.0, 1.0), at(10));
         callback.interrupted(at(50), at(90));
         assert_eq!(callback.shared.outage.take(), Some((at(10), at(90))));
         // Its release, if it comes after all.
-        callback.up(point(1.0, 1.0), at(95));
-        assert!(matches!(queue.try_recv(), Ok(Press::Down { .. })));
+        callback.release(point(1.0, 1.0), at(95));
+        assert!(matches!(queue.try_recv(), Ok(Report::Down { .. })));
         assert!(queue.try_recv().is_err());
     }
 
@@ -747,7 +1205,7 @@ mod tests {
         let observer = Observer(shared.clone());
         assert_eq!(observer.unfinished(), []);
         let first = Instant::now();
-        callback.down(point(1.0, 1.0), None, first);
+        callback.press(point(1.0, 1.0), first);
         let since_first = || {
             let unfinished = observer.unfinished();
             assert!(
@@ -757,13 +1215,14 @@ mod tests {
             );
         };
         since_first();
-        callback.down(point(1.0, 1.0), None, first + Duration::from_millis(1));
+        callback.press(point(1.0, 1.0), first + Duration::from_millis(1));
         let callback = Cell::new(Some(callback));
         let mut looked = 0;
         work(
             &shared,
             &queue,
-            |_, _| Found::Elsewhere,
+            REPEAT,
+            |_| Found::Elsewhere,
             |input| {
                 if let Input::Down { at, .. } = input {
                     looked += 1;
@@ -804,7 +1263,7 @@ mod tests {
     fn nothing_is_passed_on_after_a_stop() {
         let (callback, queue) = callback(5);
         let shared = callback.shared.clone();
-        callback.down(point(1.0, 1.0), None, Instant::now());
+        callback.press(point(1.0, 1.0), Instant::now());
         drop(Observer(shared.clone()));
         assert!(drain(&shared, &queue).is_empty());
     }

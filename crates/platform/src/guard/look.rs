@@ -1,9 +1,9 @@
-//! What was clicked in the selected window, or in a menu, sheet or dialog tied to it.
+//! What was pressed or scrolled in the selected window, or in a menu, sheet or dialog tied to it.
 //!
 //! Reads the role, label and bounds of that one control. Of the elements around it, it reads
 //! only the role and subrole, on the way up to the window. It never goes down the tree.
 
-use demonstral_engine::{Bounds, Label, LabelSource, Point, SecureFieldCheck, Target};
+use demonstral_engine::{Bounds, Label, LabelSource, Point, ScreenPoint, SecureFieldCheck, Target};
 use demonstral_policy::{Focus, Surroundings};
 use objc2_application_services::AXError;
 use objc2_core_foundation::{CGPoint, CGRect};
@@ -34,7 +34,7 @@ const AREAS: [&str; 5] = [
     "AXUnknown",
 ];
 
-/// The result of looking at a click.
+/// The result of looking at a press or at scrolling.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Found {
     /// It was neither in the selected window nor in anything tied to it.
@@ -45,9 +45,11 @@ pub enum Found {
     Unchecked,
     /// It was in the selected window or something tied to it, and not in a secure field as far
     /// as that can be told.
-    Click {
+    Inside {
         /// The window's title.
         title: Option<String>,
+        /// Where the top left corner of the window was.
+        origin: ScreenPoint,
         target: Target,
     },
 }
@@ -78,7 +80,7 @@ impl Controls for Mac {
 }
 
 impl Guard {
-    /// Looks at a click that just happened. `window` is the one that macOS says receives it,
+    /// Looks at input that just happened. `window` is the one that macOS says receives it,
     /// if it says so. Waits for the selected app to answer.
     pub(crate) fn look(&mut self, point: CGPoint, window: Option<u32>) -> Found {
         self.0.look(point, window)
@@ -145,7 +147,7 @@ impl<S: Controls> Watch<S> {
         let target = match control {
             Some(control) => self.target(control, point, pressed, receiver.is_some(), frame),
             // Nothing says that this place in a menu, sheet or dialog belongs to the window.
-            None if pressed.id != self.id => Err(Found::Unchecked),
+            None if pressed.id != self.id => Err(Found::Unchecked.into()),
             None => Ok(None),
         };
         let surroundings = self.check();
@@ -153,17 +155,24 @@ impl<S: Controls> Watch<S> {
             return Found::Unsafe(surroundings);
         }
         match target {
-            Ok(target) => Found::Click {
-                title: title.filter(|title| !title.trim().is_empty()),
-                target: target.unwrap_or(Target::Fallback {
-                    at: Point {
-                        x: point.x - frame.origin.x,
-                        y: point.y - frame.origin.y,
+            Ok(target) => {
+                let at = Point {
+                    x: point.x - frame.origin.x,
+                    y: point.y - frame.origin.y,
+                };
+                Found::Inside {
+                    title: title.filter(|title| !title.trim().is_empty()),
+                    origin: ScreenPoint {
+                        x: frame.origin.x,
+                        y: frame.origin.y,
                     },
-                    secure_field_check: SecureFieldCheck::Unavailable,
-                }),
-            },
-            Err(refused) => refused,
+                    target: target.unwrap_or(Target::Fallback {
+                        at,
+                        secure_field_check: SecureFieldCheck::Unavailable,
+                    }),
+                }
+            }
+            Err(refused) => *refused,
         }
     }
 
@@ -183,11 +192,11 @@ impl<S: Controls> Watch<S> {
         pressed: &Window,
         is_certain: bool,
         window: CGRect,
-    ) -> Result<Option<Target>, Found> {
+    ) -> Result<Option<Target>, Box<Found>> {
         let path = match self.path(&control) {
             Ok(path) => path,
-            Err(NoPath::Elsewhere) => return Err(Found::Elsewhere),
-            Err(NoPath::Unknown) => return Err(Found::Unchecked),
+            Err(NoPath::Elsewhere) => return Err(Found::Elsewhere.into()),
+            Err(NoPath::Unknown) => return Err(Found::Unchecked.into()),
         };
         // Neither it nor anything around it may be secure.
         let around = path.iter().map(|step| &step.element).chain(&self.window);
@@ -195,18 +204,18 @@ impl<S: Controls> Watch<S> {
             match self.source.secure(element) {
                 Secure::No => {}
                 Secure::Yes => {
-                    return Err(Found::Unsafe(Surroundings {
+                    return Err(Box::new(Found::Unsafe(Surroundings {
                         focus: Focus::Secure,
                         ..Surroundings::SAFE
-                    }));
+                    })));
                 }
-                Secure::Unknown => return Err(Found::Unchecked),
+                Secure::Unknown => return Err(Found::Unchecked.into()),
             }
         }
         let surface = self.surface(&path);
         if surface.is_none() && path.iter().any(|step| step.is_surface) {
             // Another process shows it.
-            return Err(Found::Unchecked);
+            return Err(Found::Unchecked.into());
         }
         // Pressing a control can open a menu at once, which is then what is found there. What
         // was pressed is the control that the menu belongs to.
@@ -217,7 +226,7 @@ impl<S: Controls> Watch<S> {
             let mut first = 0;
             loop {
                 let Some((index, step)) = surfaces.next() else {
-                    return Err(Found::Unchecked);
+                    return Err(Found::Unchecked.into());
                 };
                 if self.is_at(&step.element, pressed.frame) {
                     break;
@@ -236,14 +245,14 @@ impl<S: Controls> Watch<S> {
             && path.get(index + 1).is_some_and(is_at_point)
         {
             // Either the menu was pressed, or the control below it that had yet to open it.
-            return Err(Found::Unchecked);
+            return Err(Found::Unchecked.into());
         }
         let described = match path.get(first) {
             // Found directly, so it is there.
             Some(step) if first == 0 || is_at_point(step) => self.describe(&step.element, window),
             _ => Ok(None),
         };
-        described.map_err(|_| Found::Unchecked)
+        described.map_err(|_| Found::Unchecked.into())
     }
 
     /// `None` if this is not a control but the area around one that Accessibility does not
@@ -334,8 +343,9 @@ mod tests {
     }
 
     fn fallback() -> Found {
-        Found::Click {
+        Found::Inside {
             title: Some("Synthetic".into()),
+            origin: ScreenPoint { x: 100.0, y: 100.0 },
             target: Target::Fallback {
                 at: Point { x: 30.0, y: 50.0 },
                 secure_field_check: SecureFieldCheck::Unavailable,
@@ -345,8 +355,9 @@ mod tests {
 
     #[test]
     fn a_labelled_control_is_described_relative_to_its_window() {
-        let expected = |text: &str, source| Found::Click {
+        let expected = |text: &str, source| Found::Inside {
             title: Some("Synthetic".into()),
+            origin: ScreenPoint { x: 100.0, y: 100.0 },
             target: Target::Accessibility {
                 role: "AXButton".into(),
                 label: Some(Label {
@@ -380,7 +391,7 @@ mod tests {
             title: Err(AXError::NoValue),
             ..button()
         };
-        let Found::Click { target, .. } = ready(unlabelled).look(AT, HERE) else {
+        let Found::Inside { target, .. } = ready(unlabelled).look(AT, HERE) else {
             panic!("not recorded");
         };
         assert!(
@@ -540,7 +551,7 @@ mod tests {
     fn a_click_in_a_menu_beyond_the_window_is_described_relative_to_the_window() {
         let below = CGPoint { x: 96.0, y: 600.0 };
         for receiver in [Some(2), None] {
-            let Found::Click { target, .. } = with_menu(button()).look(below, receiver) else {
+            let Found::Inside { target, .. } = with_menu(button()).look(below, receiver) else {
                 panic!("not recorded");
             };
             let Target::Accessibility { role, bounds, .. } = target else {
@@ -572,14 +583,14 @@ mod tests {
                 secure_field_check: SecureFieldCheck::Unavailable,
             };
             let found = watch.look(at, Some(2));
-            assert!(matches!(found, Found::Click { target, .. } if target == expected));
+            assert!(matches!(found, Found::Inside { target, .. } if target == expected));
         }
     }
 
     #[test]
     fn pressing_a_control_that_opens_a_menu_is_a_click_on_the_control() {
         // The menu is there by the time of the lookup, but macOS says what was pressed.
-        let Found::Click { target, .. } = with_menu(button()).look(AT, HERE) else {
+        let Found::Inside { target, .. } = with_menu(button()).look(AT, HERE) else {
             panic!("not recorded");
         };
         assert!(
@@ -587,7 +598,7 @@ mod tests {
             "{target:?}"
         );
         // In the menu.
-        let Found::Click { target, .. } = with_menu(button()).look(AT, Some(2)) else {
+        let Found::Inside { target, .. } = with_menu(button()).look(AT, Some(2)) else {
             panic!("not recorded");
         };
         assert!(matches!(target, Target::Accessibility { role, .. } if role == "AXMenuItem"));
@@ -607,7 +618,7 @@ mod tests {
             .source
             .open(4, "AXMenu", 3, (120.0, 140.0, 80.0, 90.0));
         for (receiver, expected) in [(2, "AXPopUpButton"), (4, "AXMenu")] {
-            let Found::Click { target, .. } = watch.look(AT, Some(receiver)) else {
+            let Found::Inside { target, .. } = watch.look(AT, Some(receiver)) else {
                 panic!("not recorded");
             };
             match target {
@@ -617,7 +628,7 @@ mod tests {
             }
         }
         // It was pressed in the window, behind the sheet.
-        let Found::Click { target, .. } = watch.look(AT, HERE) else {
+        let Found::Inside { target, .. } = watch.look(AT, HERE) else {
             panic!("not recorded");
         };
         assert!(matches!(target, Target::Fallback { .. }));

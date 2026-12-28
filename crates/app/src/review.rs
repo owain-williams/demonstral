@@ -6,14 +6,14 @@ mod saver;
 
 use std::{collections::HashMap, ops::Range, sync::Arc, thread, time::Duration};
 
-use demonstral_engine::{Action, Event, Image, Screenshot, SessionState};
+use demonstral_engine::{Event, Image, Screenshot, SessionState};
 use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Step, StepId};
 use demonstral_storage::{Session, SessionStore};
 use gpui::{
     AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
-    KeyBinding, ObjectFit, Pixels, RenderImage, Role, ScrollHandle, ScrollStrategy, SharedString,
-    Stateful, StyledText, Subscription, Task, Toggled, UniformListScrollHandle, Window, actions,
-    div, img, point, prelude::*, px, relative, text, uniform_list,
+    KeyBinding, ObjectFit, PathBuilder, Pixels, RenderImage, Role, ScrollHandle, ScrollStrategy,
+    SharedString, Stateful, StyledText, Subscription, Task, Toggled, UniformListScrollHandle,
+    Window, actions, canvas, div, img, point, prelude::*, px, relative, text, uniform_list,
 };
 
 use crate::{
@@ -493,11 +493,11 @@ impl Review {
             Side::Before => events.first(),
             Side::After => events.last(),
         };
-        match (&event?.action, side) {
-            (Action::Click(click), Side::Before) => Some(&click.before),
-            (Action::Click(click), Side::After) => Some(&click.after),
-            (Action::Checkpoint { .. }, _) => None,
-        }
+        let interaction = event?.action.interaction()?;
+        Some(match side {
+            Side::Before => &interaction.before,
+            Side::After => &interaction.after,
+        })
     }
 
     /// Loads the images of the selected step, and lets go of any others.
@@ -644,18 +644,27 @@ impl Review {
         let step = &steps[index];
         let id = step.id;
         let is_selected = self.editor.as_ref().is_some_and(|editor| editor.step == id);
-        let when = match self.events(step).first() {
+        let events = self.events(step);
+        let mut when = match events.first() {
             Some(event) => ui::format_moment(event.at_ms),
             None => "Added by hand".into(),
         };
+        let is_incomplete = events
+            .iter()
+            .any(|event| evidence::is_incomplete(&event.action));
+        if is_incomplete {
+            // Short enough to fit next to "Selected".
+            when.push_str(" · Partial");
+        }
         let gate = step.authored().approval_gate.as_ref();
         div()
             .id(("step", index))
             .role(Role::ListBoxOption)
             .aria_label(format!(
-                "{id}, {}, {}",
+                "{id}, {}, {}{}",
                 heading(step),
-                decision_label(step.decision())
+                decision_label(step.decision()),
+                if is_incomplete { ", partial" } else { "" }
             ))
             .aria_selected(is_selected)
             .aria_position_in_set(index + 1)
@@ -880,20 +889,19 @@ impl Review {
         // the only image there is.
         let has_before =
             matches!(self.image(step, Side::Before), Some(before) if before.screenshot().is_some());
-        let mark = (side == Side::Before || !has_before)
-            .then(|| {
-                let events = self.events(step);
-                let target = evidence::target(events.first()?)?;
-                evidence::mark(target, screenshot)
-            })
-            .flatten();
-        let marked = match mark {
-            Some(Mark::Area { .. }) => " Outlined: the target of the click.",
-            Some(Mark::Point { .. }) => " Marked: the point that was clicked.",
-            None => "",
-        };
+        let events = self.events(step);
+        let marks = events
+            .first()
+            .filter(|_| side == Side::Before || !has_before)
+            .map(|event| evidence::marks(&event.action, screenshot))
+            .unwrap_or_default();
+        let marked: String = marks
+            .iter()
+            .filter(|(_, about)| !about.is_empty())
+            .map(|(_, about)| format!(" {about}"))
+            .collect();
         let (caption, time) = evidence::caption(image).unwrap_or_default();
-        let caption = SharedString::from(caption + marked);
+        let caption = SharedString::from(caption + &marked);
         let (width, height) = (screenshot.width as f32, screenshot.height as f32);
         // Never larger than it was on screen.
         let natural = px(width / screenshot.mapping.scale as f32);
@@ -916,7 +924,7 @@ impl Review {
                             .children(picture.map(|picture| {
                                 img(picture).size_full().object_fit(ObjectFit::Fill)
                             }))
-                            .children(mark.map(|mark| highlight(mark, cx))),
+                            .children(marks.into_iter().map(|(mark, _)| highlight(mark, cx))),
                     ),
             )
             .child(
@@ -1136,7 +1144,7 @@ impl Review {
                         id = "explanation",
                         format!(
                             "There is nothing to review or export, and a recording cannot be \
-                             continued. To try again, make a new demonstration and click in the \
+                             continued. To try again, make a new demonstration and use the \
                              chosen window while the panel says Recording. {}",
                             recording_availability()
                         )
@@ -1249,7 +1257,7 @@ fn field(
     (Some(focus), element.into_any_element())
 }
 
-/// Marks the target on an image that fills the parent element.
+/// Shows a mark on an image that fills the parent element.
 fn highlight(mark: Mark, cx: &App) -> Div {
     let colors = theme::colors(cx);
     // Light and dark lines next to each other can be seen on any screenshot.
@@ -1274,10 +1282,9 @@ fn highlight(mark: Mark, cx: &App) -> Div {
                     ),
             )
     };
-    let label = |text: &'static str| {
+    let label = |text: SharedString| {
         div()
             .absolute()
-            .left(px(-4.))
             .px(px(4.))
             .bg(colors.link)
             .text_color(colors.background)
@@ -1293,12 +1300,36 @@ fn highlight(mark: Mark, cx: &App) -> Div {
             label.top(relative(1.)).mt(px(4.))
         }
     };
+    // A ring around a point, with a label that stays on the image.
+    let ring = |(left, top): (f32, f32), text: SharedString, name: &'static str| {
+        let label = place(label(text), top);
+        div()
+            .absolute()
+            .left(relative(left))
+            .top(relative(top))
+            .size(px(0.))
+            .debug_selector(move || name.into())
+            .child(outline(px(12.)).top(px(-12.)).left(px(-12.)).size(px(24.)))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-12.))
+                    .left(px(-12.))
+                    .size(px(24.))
+                    .child(if left > 0.6 {
+                        label.right(px(-4.))
+                    } else {
+                        label.left(px(-4.))
+                    }),
+            )
+    };
     match mark {
         Mark::Area {
             left,
             top,
             width,
             height,
+            has_label,
         } => div()
             .absolute()
             .left(relative(left))
@@ -1314,22 +1345,50 @@ fn highlight(mark: Mark, cx: &App) -> Div {
                     .left(px(-4.))
                     .right(px(-4.)),
             )
-            .child(place(label("Target"), top)),
-        Mark::Point { left, top } => div()
-            .absolute()
-            .left(relative(left))
-            .top(relative(top))
-            .size(px(0.))
-            .debug_selector(|| "highlight".into())
-            .child(outline(px(12.)).top(px(-12.)).left(px(-12.)).size(px(24.)))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(-12.))
-                    .left(px(-12.))
-                    .size(px(24.))
-                    .child(place(label("Click point"), top)),
-            ),
+            .when(has_label, |area| {
+                area.child(place(label("Target".into()), top).left(px(-4.)))
+            }),
+        Mark::Point { left, top, label } => ring((left, top), label.into(), "mark-point"),
+        Mark::Path { points, end_label } => {
+            let end = points.last().copied();
+            let end = end.filter(|(x, y)| [x, y].iter().all(|at| (0.0..=1.0).contains(*at)));
+            let strokes = [(px(6.), colors.background), (px(3.), colors.link)];
+            let line = canvas(
+                |_, _, _| (),
+                move |image, (), window, _| {
+                    let at = |(x, y): (f32, f32)| {
+                        image.origin + point(image.size.width * x, image.size.height * y)
+                    };
+                    for (width, color) in strokes {
+                        let mut line = PathBuilder::stroke(width);
+                        for (index, place) in points.iter().enumerate() {
+                            if index == 0 {
+                                line.move_to(at(*place));
+                            } else {
+                                line.line_to(at(*place));
+                            }
+                        }
+                        if let Ok(line) = line.build() {
+                            window.paint_path(line, color);
+                        }
+                    }
+                },
+            );
+            div()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .size_full()
+                .child(
+                    // Nothing is drawn outside the image.
+                    div()
+                        .debug_selector(|| "drag-path".into())
+                        .size_full()
+                        .overflow_hidden()
+                        .child(line.size_full()),
+                )
+                .children(end.map(|end| ring(end, end_label.into(), "drag-end")))
+        }
     }
 }
 

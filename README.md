@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review and edit. **Recording has only been tested with a stand-in for macOS. Other interactions, redaction and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps clicks, double-clicks, right-clicks, scrolling and drags, with screenshots of the chosen window from before and after, and turns each into a step that you can review and edit. **Recording has only been tested with a stand-in for macOS. Other interactions, redaction and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -74,7 +74,7 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
 | `crates/exporter` | Deterministic, portable workflow bundles |
-| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
+| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the observer that captures what is done with the mouse, and the camera that takes screenshots. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
 
@@ -116,15 +116,15 @@ The checks read permission status, the window list, which app is active, which o
 
 ### Menus, sheets and dialogs
 
-A menu, sheet or dialog is recorded with the chosen window only if macOS Accessibility shows that it is inside that window. Opening one does not suspend the recording, and clicks in it become steps.
+A menu, sheet or dialog is recorded with the chosen window only if macOS Accessibility shows that it is inside that window. Opening one does not suspend the recording, and what is done in it becomes steps.
 
 - **Usually tied:** pop-up menus, context menus and their submenus, and sheets.
 - **Never tied:** menus of the menu bar, which belong to the whole app; dialogs that do not say which window they belong to; popovers and suggestion lists; other windows; and anything shown by another process. The last includes macOS security prompts, also inside a sheet of the app, and usually Open and Save panels. All of these suspend. Something another process shows is found if it is at least 40 points wide and high and not covered.
 - **Just opened:** a new window of the chosen app has a quarter of a second to become clear. Nothing is captured from it until then.
 
-### Clicks
+### Clicks, scrolling and drags
 
-From Start to Stop, Demonstral watches the main mouse button through a passive macOS event tap that asks for no keyboard events. For a click in the chosen window, or in something tied to it, it saves:
+From Start to Stop, Demonstral watches the mouse buttons and scrolling through a passive macOS event tap that asks for no keyboard events, and for movement only while a button is held. For an interaction in the chosen window, or in something tied to it, it saves:
 
 - the time, the app and the window title
 - the control's role, label and bounds, measured from the window's top left corner even in a menu or sheet that extends beyond it, and that they came from macOS Accessibility
@@ -132,26 +132,35 @@ From Start to Stop, Demonstral watches the main mouse button through a passive m
 
 If the window is certain but no control can be identified, it saves the point within the window instead, marked as fallback evidence with "secure-field check unavailable". It never makes up a role or label.
 
-- **Not looked up:** a click in another window, on the recorder panel, or while paused or suspended.
-- **Secure fields:** the check comes first. A click in one suspends the recording, and nothing about the click is kept.
-- **Not certain to be safe:** if the app does not answer, or the menu or sheet that was clicked has closed before it could be looked up, the click is left out and that moment is marked incomplete. The same happens if clicks arrive faster than they can be handled, macOS stops reporting them, or recording pauses or stops before a click has been checked. The session then says when clicks may be missing.
-- **Not recorded yet:** right-clicks, Control-clicks and drags of 4 points or more. A double-click is saved as two clicks. Pressing a control, dragging to an item of its menu and releasing there is a drag, so it is not recorded either.
+- **Not looked up:** anything done in another window, on the recorder panel, or while paused or suspended.
+- **Secure fields:** the check comes first. Clicking in one, or scrolling or dragging that begins over one, suspends the recording, and nothing about it is kept.
+- **Not certain to be safe:** if the app does not answer, or the menu or sheet that was used has closed before it could be looked up, the interaction is left out and that moment is marked incomplete. The same happens if input arrives faster than it can be handled, a second button is pressed or something is scrolled while a button is held, macOS stops reporting input, or recording pauses or stops before a press has been checked and released. The session then says when interactions may be missing.
+- **Broken off:** if recording pauses, suspends or stops during a drag, or within half a second of scrolling, the step keeps what was seen until then and is marked "Incomplete". Nothing from afterwards is added.
 
-Stopping gives each saved click a step, with a first instruction such as "Click “Approve” (button)".
+What counts as one step:
+
+- **Double-click:** two clicks that macOS counts as one double-click, with the target and the image from before of the first. A third click in a row is a step of its own.
+- **Right-click:** a click with the right button, or with Control held down.
+- **Scroll:** everything scrolled in one window until nothing has been scrolled for 500 ms, or something else is done. It keeps the start and end time and how many points were scrolled in each direction. That is what the mouse or trackpad asked for; the content can have moved less.
+- **Drag:** a press that moves 4 points or more before it is released; less is a click. It keeps the start, the end and at most 64 points of the path, relative to where the window was when the drag began. The path can lead out of the window. What it was dropped on is not looked up.
+
+Moving the pointer without a button held is never observed.
+
+Stopping gives each saved interaction a step, with a first instruction such as "Click “Approve” (button)".
 
 ### Screenshots
 
-While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window about twice a second. It shows that window with the menus, sheets and dialogs tied to it, and nothing else: no other window, pointer or recorder panel. If one of them extends beyond the window, the image is larger and whatever none of them covers is blank. There is no image while the window and a menu are on displays of different scales. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of a click is written to disk.
+While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window about twice a second. It shows that window with the menus, sheets and dialogs tied to it, and nothing else: no other window, pointer or recorder panel. If one of them extends beyond the window, the image is larger and whatever none of them covers is blank. There is no image while the window and a menu are on displays of different scales. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of an interaction is written to disk.
 
 - **Before:** the last one that was finished before the button went down, and begun no more than 1 second before that.
-- **After:** the first one, up to 2 seconds after the release, that is identical to the one before it. If there is none, or the window is clicked again first, the last one in that time is kept and labelled "did not settle". A blinking text cursor or an animation is enough for that.
+- **After:** the first one, up to 2 seconds after the release or the last scrolling, that is identical to the one before it. If there is none, or the window is used again first, the last one in that time is kept and labelled "did not settle". A blinking text cursor or an animation is enough for that.
 - **Unavailable:** if no screenshot qualifies, the step says why.
 
-Clicks and drags end the wait. Right-clicks, scrolling and typing are not observed, so an image from after a click can also show their effect.
+Any click, scrolling or drag in the window ends the wait. Typing is not observed, so an image from after can also show its effect.
 
-Pausing, suspending or stopping drops every screenshot that is not evidence, and one being taken. A click that was still waiting is saved without its image from after. After each screenshot Demonstral also checks again whether the window is safely in use, and if not, drops it and suspends.
+Pausing, suspending or stopping drops every screenshot that is not evidence, and one being taken. An interaction that was still waiting is saved without its image from after. After each screenshot Demonstral also checks again whether the window is safely in use, and if not, drops it and suspends.
 
-A click is saved, and counted under Steps, once its image from after is known. That takes up to about 2.5 seconds, and a crash in that time loses the click.
+An interaction is saved, and counted under Steps, once its image from after is known and it can no longer become a double-click. That takes up to about 2.5 seconds after it ended, or longer if the double-click speed is set very slow in System Settings, and a crash in that time loses it.
 
 Images are PNG files without metadata, and identical ones share a file. The journal has the time, window number, size in pixels, scale and position on screen for each use. **Screenshots can show anything that was in the window, including text you typed.** On macOS 14.0 and 14.1 there are no images, because those versions cannot leave out other windows.
 

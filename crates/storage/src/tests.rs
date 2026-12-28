@@ -387,7 +387,7 @@ fn unreadable_sessions_are_explained_and_left_unchanged() {
         id
     };
     let newer = r#""schemaVersion": 99"#;
-    let session = r#""schemaVersion": 4"#;
+    let session = r#""schemaVersion": 5"#;
     let workflow = r#""schemaVersion": 2"#;
     let cases = [
         (damage("session.json", "{", ""), "session.json", true),

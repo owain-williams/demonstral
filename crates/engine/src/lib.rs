@@ -13,10 +13,11 @@ mod state;
 
 pub use demonstral_policy::SuspendReason;
 pub use event::{
-    Action, Bounds, Click, Event, EventSequence, Incomplete, IncompleteCause, Label, LabelSource,
-    Point, SecureFieldCheck, Target, WindowContext, role_name,
+    Action, Bounds, Button, Drag, DragPath, Event, EventSequence, Extent, Incomplete,
+    IncompleteCause, Interaction, Label, LabelSource, Point, Scroll, SecureFieldCheck, Target,
+    WindowContext, role_name,
 };
-pub use frames::{Chosen, FinishedClick, Frames, MOST_FRAMES};
+pub use frames::{Begun, Chosen, Closed, Finished, Frames, Gesture, MOST_FRAMES, SCROLL_ENDS};
 pub use gate::{Gate, Interval, NotRecording};
 pub use image::{Frame, Image, Mapping, NoImage, PixelArea, Scope, ScreenPoint, Screenshot, Shot};
 pub use lifecycle::{Change, Gap, Lifecycle, gaps};

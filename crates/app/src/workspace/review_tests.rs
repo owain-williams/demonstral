@@ -10,8 +10,9 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Bounds, Click, Image, Label, LabelSource, Mapping, NoImage, Point, Scope, ScreenPoint,
-    Screenshot, SecureFieldCheck, SessionAction, SessionState, Shot, Target, WindowContext,
+    Action, Bounds, Button, Drag, DragPath, Extent, Image, Interaction, Label, LabelSource,
+    Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot, Scroll, SecureFieldCheck,
+    SessionAction, SessionState, Shot, Target, WindowContext,
 };
 use demonstral_model::{Decision, Step, Workflow};
 use demonstral_storage::{Recording, SessionStore};
@@ -113,7 +114,7 @@ fn record_click(
     before: Image,
     after: Image,
 ) {
-    let click = Click {
+    let click = Interaction {
         window: WindowContext {
             app: "Fixture".into(),
             title: Some("Fixture Controls".into()),
@@ -280,9 +281,85 @@ fn the_highlight_is_on_the_clicked_control_on_every_kind_of_display(cx: &mut Tes
             click("step-1", cx);
             let image = cx.debug_bounds("image-after").unwrap();
             let shown = image.size.width / px(WINDOW.0 as f32);
-            let highlight = cx.debug_bounds("highlight").unwrap();
+            let highlight = cx.debug_bounds("mark-point").unwrap();
             assert!(near(highlight.left() - image.left(), px(100.) * shown));
             assert!(near(highlight.top() - image.top(), px(60.) * shown));
+        }
+    }
+}
+
+/// A scroll and a drag, each with an image from before.
+fn scroll_and_drag(recording: &mut Recording, origin: ScreenPoint, scale: f64) {
+    let none = Image::Unavailable(NoImage::NotInTime);
+    let interaction = |before: Screenshot| Interaction {
+        window: WindowContext {
+            app: "Fixture".into(),
+            title: Some("Fixture Canvas".into()),
+        },
+        target: button(),
+        before: Image::Captured(before),
+        after: none,
+    };
+    let before = screenshot(recording, 900, origin, scale, 100);
+    let scroll = Action::Scroll(Box::new(Scroll {
+        interaction: interaction(before),
+        at: Point { x: 100., y: 60. },
+        extent: Extent {
+            down: 340,
+            ..Extent::default()
+        },
+        end_ms: 1800,
+        is_complete: true,
+    }));
+    recording.append(1000, scroll, vec![before.asset]).unwrap();
+    let before = screenshot(recording, 2900, origin, scale, 100);
+    let mut path = DragPath::new(Point { x: 80., y: 105. }, Point { x: 120., y: 250. });
+    path.extend(Point { x: 300., y: 200. });
+    let drag = Action::Drag(Box::new(Drag {
+        interaction: interaction(before),
+        button: Button::Main,
+        path,
+        end_ms: 3800,
+        is_complete: false,
+    }));
+    recording.append(3000, drag, vec![before.asset]).unwrap();
+}
+
+#[gpui::test]
+fn scrolling_and_the_drag_path_are_shown_where_they_were(cx: &mut TestAppContext) {
+    let near = |a: Pixels, b: Pixels| (a - b).abs() < px(1.);
+    for scale in [1., 2.] {
+        for (x, y) in [(0., 0.), (-1920., 130.)] {
+            let fixture = Fixture::new(|recording| {
+                scroll_and_drag(recording, ScreenPoint { x, y }, scale);
+            });
+            let mut cx = cx.new_app();
+            let (_, cx) = fixture.open(&mut cx);
+            let mut is_at = |mark: &'static str, at: (f32, f32)| {
+                let image = cx.debug_bounds("image-before").unwrap();
+                let shown = image.size.width / px(WINDOW.0 as f32);
+                let mark = cx.debug_bounds(mark).unwrap();
+                near(mark.left() - image.left(), px(at.0) * shown)
+                    && near(mark.top() - image.top(), px(at.1) * shown)
+            };
+            assert!(is_at("mark-point", (100., 60.)));
+            click("step-1", cx);
+            let mut is_at = |mark: &'static str, at: (f32, f32)| {
+                let image = cx.debug_bounds("image-before").unwrap();
+                let shown = image.size.width / px(WINDOW.0 as f32);
+                let mark = cx.debug_bounds(mark).unwrap();
+                near(mark.left() - image.left(), px(at.0) * shown)
+                    && near(mark.top() - image.top(), px(at.1) * shown)
+            };
+            assert!(is_at("highlight", (BUTTON.x as f32, BUTTON.y as f32)));
+            assert!(is_at("mark-point", (80., 105.)));
+            assert!(is_at("drag-end", (300., 200.)));
+            // The line is drawn from fractions of this.
+            let image = cx.debug_bounds("image-before").unwrap();
+            let path = cx.debug_bounds("drag-path").unwrap();
+            assert!(near(path.left(), image.left()) && near(path.top(), image.top()));
+            assert!(near(path.size.width, image.size.width));
+            assert!(near(path.size.height, image.size.height));
         }
     }
 }

@@ -110,13 +110,18 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 - **Closed before the lookup:** if the event names a window that has gone from the screen, or a sheet that has moved away, and the selected app is active, the click is marked incomplete. Without the window field this cannot be told, and the click could be taken for one on what was behind the menu.
 - **Images:** each window is captured alone and put together in memory, at its place on screen. No area of the screen is ever captured, so another window cannot appear, and gaps are transparent. The list of windows must be the same before and after. This was chosen over the display filter (7), which works on one display only.
 
-## Clicks during a recording
+## Mouse input during a recording
 
-`Observer` in `crates/platform/src/mouse.rs` owns the event tap, and `crates/platform/src/guard/look.rs` looks up the control. **No run with Accessibility or Input Monitoring granted has been made, so none of this is verified on a real Mac**; see CL-01 to CL-12 in the checklist. The only real run was an automated test on the trial Mac without those permissions: macOS made a disabled tap, the observer reported that it does not work, and no tap was left after it was dropped.
+`Observer` in `crates/platform/src/mouse.rs` owns the event tap, and `crates/platform/src/guard/look.rs` looks up the control. **No run with Accessibility or Input Monitoring granted has been made, so none of this is verified on a real Mac**; see CL-01 to CL-12 and GS-01 to GS-12 in the checklist. The only real run was an automated test on the trial Mac without those permissions: macOS made a disabled tap, the observer reported that it does not work, and no tap was left after it was dropped.
 
-- **Mask:** left button down, up and dragged. The probe's other events come with later work.
+- **Mask:** left and right button down, up and dragged, and scroll. Movement without a button is not asked for.
+- **Double-clicks:** the event's click count decides (`kCGMouseEventClickState`). A click is held back until the double-click time from System Settings has passed since its release.
+- **Control-clicks** count as right-clicks. Only one button is followed at a time. A press of the other one, or scrolling, while a button is held is marked as incomplete.
+- **Scrolling:** the extent comes from the point deltas (`kCGScrollWheelEventPointDeltaAxis1` and `2`), taken to be positive towards the top and left, with natural scrolling already applied. Momentum after the fingers leave the trackpad is part of the same scroll. **The signs, the units for a wheel mouse, and whether scroll events name a window are not yet verified.**
+- **Thinning:** drags and scrolling are passed on at most every 16 ms. Distances are added up, and the last place is always passed on.
+- **Drags:** only what the drag began on is looked up. Later places are numbers relative to the window, also when they are over another app.
 - **Threads:** the callback copies the time, position and receiving window into a queue of 256 and returns. A second thread does the lookups. Saving is done elsewhere again.
-- **Late results:** each press carries the time it happened. It counts only if the current stretch of recording had begun by then, and is checked again when the button is released. If recording paused or stopped first, the target is dropped and only the time of the press is kept, as incomplete.
+- **Late results:** each press carries the time it happened. It counts only if the current stretch of recording had begun by then, and is checked again when the button is released. If recording paused or stopped first, the target is dropped and only the time of the press is kept, as incomplete. A drag or scroll keeps what was seen until then and is marked incomplete itself.
 - **Overflow:** a release carries the time of its press and is never paired with another one. If either half of a click is dropped, the time marked as incomplete starts at the press.
 - **Which window:** the event's field for the window that receives it (`kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent`) decides, if it is filled in. Whether a session tap gets it is unknown. If not, the window list and the process that owns the frontmost element at that point must both agree on the selected window. That is the only use of the system-wide accessibility element, and only its process ID is read.
 - **What is read:** role, subrole, title, description, position and size of the control, and role and subrole of the elements above it, up to the window. Any secure one among them counts.
@@ -129,8 +134,8 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 
 - **Position:** the frames of the window and of what is tied to it are read before and after each screenshot. The window's own corner is stored beside the image's, because targets are relative to the window. If it changed, or its size is not what ScreenCaptureKit reports, there is no image.
 - **Time:** the time at which macOS took the image within the call is not known, so both ends are stored. Each rule uses the end that could break it.
-- **Presses:** a press counts from the time in the event, if that is plausible, not from when it was delivered. The header says only "roughly, nanoseconds since startup".
-- **Presses not looked up yet:** no click is given its image from after while one is waiting, and only 250 ms after the image was taken.
+- **Presses:** a press or scroll counts from the time in the event, if that is plausible, not from when it was delivered. The header says only "roughly, nanoseconds since startup".
+- **Input not looked up yet:** nothing is given its image from after while one is waiting, and only 250 ms after the image was taken.
 - **Safety:** the guard's checks are repeated after each screenshot, before it is kept.
 - **Late replies:** after 1 second the screenshot counts as failed, and is dropped if it still comes.
 

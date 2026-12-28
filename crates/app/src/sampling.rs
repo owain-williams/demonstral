@@ -1,5 +1,6 @@
 //! Takes screenshots of the chosen window about twice a second while recording. They stay in
-//! memory, in the recording, which saves only those that belong to a click.
+//! memory, in the recording, which saves only those that belong to
+//! an interaction.
 
 use std::{sync::Arc, time::Duration};
 
@@ -13,7 +14,7 @@ use crate::system::Camera;
 
 /// From the start of one screenshot to the start of the next.
 const PERIOD: Duration = Duration::from_millis(500);
-/// How often to see whether a screenshot is due, or a click has its evidence.
+/// How often to see whether a screenshot is due, or an interaction has its evidence.
 const TICK: Duration = Duration::from_millis(100);
 
 /// Runs in the background until the recording ends. Takes nothing while it is paused or
@@ -54,7 +55,7 @@ pub fn sample(live: Arc<LiveRecording>, mut camera: Camera, cx: &App) -> Task<()
                     live.finish_sample(sample, shot, taken);
                 }
             }
-            // Read before asking, so that a press reported in between is not overlooked.
+            // Read before asking, so that input reported in between is not overlooked.
             let now = executor.now();
             if (camera.waiting)().is_none() && live.settle(now) {
                 save();

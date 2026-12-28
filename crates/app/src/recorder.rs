@@ -50,7 +50,7 @@ pub struct Recorder {
     status: Status,
     /// Why the last press of Resume did nothing.
     refused: Option<SuspendReason>,
-    /// Observes clicks. `None` once the recording has ended.
+    /// Observes the mouse. `None` once the recording has ended.
     observer: Option<Box<dyn Observing>>,
     _guard: Task<()>,
     _sampling: Task<()>,
@@ -151,7 +151,7 @@ impl Recorder {
         self.changed(stopped.is_ok(), cx);
     }
 
-    /// Stops, after marking the clicks that will now never be looked at.
+    /// Stops, after marking the input that will now never be looked at.
     fn end(&self, cx: &App) -> Result<(), InvalidTransition> {
         for missed in self
             .observer

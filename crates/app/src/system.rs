@@ -23,7 +23,7 @@ pub type Check = Box<dyn FnMut() -> Surroundings + Send>;
 pub struct Watch {
     pub check: Check,
     pub camera: Camera,
-    /// Clicks are observed until this is dropped.
+    /// The mouse is observed until this is dropped.
     pub observer: Box<dyn Observing>,
 }
 
@@ -33,12 +33,12 @@ pub struct Camera {
     pub take: Box<dyn FnMut() -> Result<Shot, NoShot> + Send>,
     /// To be made after each one, before it is used.
     pub check: Check,
-    /// When the oldest press was that is still to be passed on. Never waits.
+    /// When the oldest input was that is still to be passed on. Never waits.
     pub waiting: Box<dyn Fn() -> Option<Instant> + Send>,
 }
 
 pub trait Observing {
-    /// Clicks that would be lost if observing ended now. Never waits.
+    /// Input that would be lost if observing ended now. Never waits.
     fn unfinished(&self) -> Vec<Missed>;
 }
 
@@ -58,9 +58,8 @@ pub trait System: Send + Sync {
     fn windows(&self) -> Vec<AppWindow>;
     /// Outlines an area of the screen until the result is dropped. Main thread only.
     fn outline(&self, frame: Frame, color: [f64; 3]) -> Option<Box<dyn Any>>;
-    /// Starts to observe clicks in this window, and prepares to guard its recording and to take
-    /// screenshots of it. Only for
-    /// a recording that the user has started.
+    /// Starts to observe the mouse in this window, and prepares to guard its recording and to
+    /// take screenshots of it. Only for a recording that the user has started.
     fn watch(&self, window: &AppWindow, handler: Handler) -> Watch;
 }
 
@@ -114,14 +113,19 @@ pub mod fake {
     use std::{
         path::Path,
         sync::{Mutex, MutexGuard},
-        time::Instant,
+        time::{Duration, Instant},
     };
 
-    use demonstral_engine::{Mapping, Scope, ScreenPoint};
-    use demonstral_platform::{Found, Input};
+    use demonstral_engine::{Button, Mapping, Scope, ScreenPoint};
+    use demonstral_platform::{Found, Input, Release};
     use demonstral_policy::App;
 
     use super::*;
+
+    /// A release without a drag.
+    pub const CLICK: Release = Release::Click {
+        repeat: Duration::from_millis(500),
+    };
 
     /// Reports whatever a test puts in it, and remembers what it was asked to do.
     #[derive(Default)]
@@ -134,9 +138,9 @@ pub mod fake {
         pub outlines: Arc<Mutex<Vec<Frame>>>,
         /// What the guard finds.
         pub surroundings: Surroundings,
-        /// Present only while clicks are observed.
+        /// Present only while the mouse is observed.
         handler: Arc<Mutex<Option<Handler>>>,
-        /// Clicks that have not been dealt with.
+        /// Input that has not been dealt with.
         pub unfinished: Vec<Missed>,
         /// What the window shows, as one colour.
         pub shows: u8,
@@ -188,19 +192,31 @@ pub mod fake {
 
         /// Clicks, and returns whether anyone looked at what was clicked.
         pub fn click(&self, at: Instant, found: Found) -> bool {
+            self.click_with(Button::Main, None, at, found)
+        }
+
+        pub fn click_with(
+            &self,
+            button: Button,
+            follows: Option<Instant>,
+            at: Instant,
+            found: Found,
+        ) -> bool {
             let mut was_seen = false;
-            let mut look = || {
-                was_seen = true;
-                found.clone()
-            };
             self.input(Input::Down {
                 at,
-                look: &mut look,
+                point: ScreenPoint { x: -170., y: 100. },
+                button,
+                follows,
+                look: &mut || {
+                    was_seen = true;
+                    found.clone()
+                },
             });
             self.input(Input::Up {
                 pressed_at: at,
                 at,
-                is_click: true,
+                release: CLICK,
             });
             was_seen
         }
