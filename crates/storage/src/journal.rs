@@ -120,9 +120,21 @@ impl Journal {
                 }
                 self.assets.push(asset);
             }
-            Record::Incomplete(incomplete) => self.incomplete.push(incomplete),
+            Record::Incomplete(incomplete) => self.add_incomplete(incomplete),
         }
         Ok(())
+    }
+
+    /// Something that goes on for long is saved in parts, each of which begins where the one
+    /// before it ended.
+    fn add_incomplete(&mut self, part: Incomplete) {
+        let mut earlier = self.incomplete.iter_mut().rev();
+        let before =
+            earlier.find(|before| before.cause == part.cause && before.end_ms == part.start_ms);
+        match before {
+            Some(before) => before.end_ms = part.end_ms,
+            None => self.incomplete.push(part),
+        }
     }
 
     /// The stretches in which recording was paused.

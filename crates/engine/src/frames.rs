@@ -199,6 +199,17 @@ impl Frames {
                 .is_some_and(|click| explains(&click.pressed, click.released_ms))
     }
 
+    /// The focus moved at `at_ms`, and was last known to be elsewhere at `from_ms`. No click
+    /// explains that, so it ends the wait of one from before it. A click after it goes on
+    /// waiting.
+    pub fn focus_moved(&mut self, from_ms: u64, at_ms: u64) -> Option<FinishedClick> {
+        let awaiting = self.awaiting.as_ref()?;
+        if awaiting.pressed.at_ms > at_ms {
+            return None;
+        }
+        self.next_interaction(from_ms)
+    }
+
     /// Interactions may have been missed from `from_ms` on.
     pub fn missed(&mut self, from_ms: u64) -> Option<FinishedClick> {
         if !self.missed.contains(&from_ms) {

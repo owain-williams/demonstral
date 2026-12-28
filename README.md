@@ -146,7 +146,7 @@ Demonstral does not observe the keyboard, and never reads the clipboard or what 
 - **A secure field gets the focus:** the recording suspends, as above. There is no step, only the gap.
 - **At Start and after each pause or suspension:** a text field that already has the focus gets a step, unless it had that step before the break. Another control does not.
 - **No images:** these steps have none, because they could show what was typed. Images of clicks still can.
-- **Limits:** a focus that lasts less than about a tenth of a second can be missed. A text area that cannot be edited is treated as a field, because telling it apart would take asking about its content; exclude that step. If looking fails for a second, that time is marked incomplete.
+- **Limits:** a focus that lasts less than about a tenth of a second can be missed. A text area that cannot be edited is treated as a field, because telling it apart would take asking about its content; exclude that step. If looking fails for a second or longer, all of that time is marked incomplete.
 
 **This has only been tested with a stand-in for macOS.** See TE-01 to TE-13 in the [checklist](docs/real-mac-checklist.md).
 

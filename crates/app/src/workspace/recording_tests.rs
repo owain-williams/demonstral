@@ -1181,19 +1181,34 @@ fn focus_in_a_secure_field_leaves_only_a_gap(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn text_entries_that_may_be_missing_are_marked_once(cx: &mut TestAppContext) {
+fn all_of_the_time_in_which_text_entries_may_be_missing_is_marked(cx: &mut TestAppContext) {
     let mut test = Test::started(cx);
     test.mac.state().focused = Focused::Unchecked;
     test.wait(500);
     test.mac.state().focused = Focused::Nowhere;
     test.wait(500);
     test.mac.state().focused = Focused::Unchecked;
-    for _ in 0..30 {
-        test.wait(100);
-    }
+    let fail = |test: &Test| {
+        for _ in 0..30 {
+            test.wait(100);
+        }
+    };
+    fail(&test);
+    // It still fails after a pause.
+    test.click("pause");
+    test.wait(1000);
+    test.click("resume");
+    fail(&test);
     test.click("stop");
     assert!(test.kinds().is_empty());
     let marked = test.marked();
-    assert_eq!(marked.len(), 1, "{marked:?}");
-    assert_eq!(marked[0].2, IncompleteCause::CheckFailed);
+    assert_eq!(marked.len(), 2, "{marked:?}");
+    // From the first look that failed until recording broke off.
+    for ((start, end, cause), (began, ended)) in
+        marked.into_iter().zip([(1000, 4000), (5000, 8000)])
+    {
+        assert_eq!(cause, IncompleteCause::CheckFailed);
+        assert!((began..=began + 100).contains(&start), "{start}");
+        assert_eq!(end, ended);
+    }
 }

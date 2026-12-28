@@ -3,9 +3,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use demonstral_engine::{
-    FocusedControl, IncompleteCause, PauseReason, SessionState, SuspendReason, WindowContext,
-};
+use demonstral_engine::{FocusedControl, PauseReason, SessionState, SuspendReason, WindowContext};
 use demonstral_platform::Focused;
 use demonstral_storage::{FocusChange, LiveRecording};
 use gpui::{App, AppContext, Task};
@@ -14,8 +12,6 @@ use crate::system::FocusWatch;
 
 /// The pause between two looks.
 const LOOK: Duration = Duration::from_millis(100);
-/// How long looks may fail before text entries count as possibly missing.
-const PATIENCE: Duration = Duration::from_secs(1);
 
 /// Runs in the background until the recording ends. Looks at nothing while it is paused or
 /// suspended. `app` is the name of the app being recorded.
@@ -33,9 +29,6 @@ pub fn watch_focus(
         };
         // The stretch of recording of the last look that worked, and when that was.
         let mut last = None;
-        // Since when looks have failed, until that is marked.
-        let mut failing = None;
-        let mut is_marked = false;
         loop {
             executor.timer(LOOK).await;
             let now = executor.now();
@@ -44,7 +37,6 @@ pub fn watch_focus(
                 return;
             }
             let Some(during) = live.interval() else {
-                failing = None;
                 if matches!(
                     state,
                     SessionState::Paused(PauseReason::Suspended(
@@ -61,9 +53,13 @@ pub fn watch_focus(
                 continue;
             }
             let focused = watch.focus.look();
-            if !matches!(focused, Focused::Unchecked) {
-                failing = None;
-                is_marked = false;
+            let has_marked = if matches!(focused, Focused::Unchecked) {
+                live.focus_unchecked(during, now, executor.now())
+            } else {
+                live.focus_checked(during, now)
+            };
+            if has_marked {
+                save();
             }
             match focused {
                 Focused::Unchanged | Focused::Nowhere => last = Some((during, now)),
@@ -73,15 +69,7 @@ pub fn watch_focus(
                         save();
                     }
                 }
-                Focused::Unchecked => {
-                    let since = *failing.get_or_insert(now);
-                    if !is_marked && now.saturating_duration_since(since) >= PATIENCE {
-                        is_marked = true;
-                        if live.mark_incomplete(since, now, IncompleteCause::CheckFailed) {
-                            save();
-                        }
-                    }
-                }
+                Focused::Unchecked => {}
                 Focused::Moved {
                     at,
                     title,

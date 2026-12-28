@@ -24,6 +24,10 @@ const QUEUE: usize = 64;
 /// unknown whether recording is safe.
 const CHECK_LASTS: u64 = 1000;
 
+/// How long looks at the focus may fail before that is marked, and how often the mark is then
+/// extended, in milliseconds.
+const FOCUS_PATIENCE: u64 = 1000;
+
 /// An interaction without images, on the way to being saved.
 #[derive(Debug)]
 pub struct Observation {
@@ -109,8 +113,16 @@ struct Live {
     queue: VecDeque<Entry>,
     /// Focus changes that wait until the click or press before them is finished.
     focus: VecDeque<(u64, Action)>,
+    /// Set while looks at the focus fail.
+    focus_failing: Option<FocusFailing>,
     steps: usize,
     problem: Option<String>,
+}
+
+struct FocusFailing {
+    /// What is not marked yet starts here.
+    from_ms: u64,
+    is_marked: bool,
 }
 
 enum Entry {
@@ -136,6 +148,7 @@ impl LiveRecording {
                 frames: Frames::default(),
                 queue: VecDeque::new(),
                 focus: VecDeque::new(),
+                focus_failing: None,
                 steps: 0,
                 problem: None,
             }),
@@ -305,6 +318,38 @@ impl LiveRecording {
         live.mark_incomplete(from, until, cause) || is_finished
     }
 
+    /// A look at the focus, made between these times, failed. If that goes on, all of that time
+    /// is marked as incomplete, in parts, so that a crash loses little of it. Says nothing about
+    /// clicks, so one that waits for its image goes on waiting. Returns whether there is
+    /// something to save.
+    pub fn focus_unchecked(&self, during: Interval, from: Instant, until: Instant) -> bool {
+        let (from_ms, until_ms) = (self.ms(from), self.ms(until));
+        let mut live = self.live();
+        if live.gate.admit(during).is_err() {
+            return false;
+        }
+        let failing = live.focus_failing.get_or_insert(FocusFailing {
+            from_ms,
+            is_marked: false,
+        });
+        let from_ms = failing.from_ms;
+        if until_ms.saturating_sub(from_ms) < FOCUS_PATIENCE {
+            return false;
+        }
+        *failing = FocusFailing {
+            from_ms: until_ms,
+            is_marked: true,
+        };
+        live.mark(from_ms, until_ms, IncompleteCause::CheckFailed)
+    }
+
+    /// A look at the focus, begun at `at`, worked. Returns whether there is something to save.
+    pub fn focus_checked(&self, during: Interval, at: Instant) -> bool {
+        let at_ms = self.ms(at);
+        let mut live = self.live();
+        live.gate.admit(during).is_ok() && live.end_focus_failure(at_ms)
+    }
+
     /// Accepts an observation for saving, or drops it for good. If there is no room, that
     /// moment is marked as incomplete, which then has to be saved.
     pub fn offer(&self, observation: Observation) -> Result<(), Refused> {
@@ -339,7 +384,7 @@ impl LiveRecording {
 
     /// Accepts a change of focus, or drops it like `offer` does. If a click explains it, only a
     /// text entry is kept, and saved after that click. Otherwise it is an interaction of its
-    /// own, and ends the wait for the image from after the click before it. Returns whether there
+    /// own, and ends the wait for the image from after a click before it. Returns whether there
     /// is something to save.
     pub fn offer_focus(&self, change: FocusChange) -> Result<bool, Refused> {
         let (from_ms, at_ms) = (self.ms(change.from), self.ms(change.at));
@@ -352,7 +397,7 @@ impl LiveRecording {
             return Ok(false);
         }
         if !is_explained {
-            let finished = live.frames.next_interaction(from_ms);
+            let finished = live.frames.focus_moved(from_ms, at_ms);
             live.queue_click(finished);
         }
         live.require_room(at_ms)?;
@@ -424,6 +469,7 @@ impl Live {
                 _ => NoImage::Paused,
             });
             self.queue_click(finished);
+            self.end_focus_failure(at_ms);
         } else if self.risk.is_none() {
             self.stretches.push((at_ms, None));
         }
@@ -487,9 +533,21 @@ impl Live {
             self.gate.state(),
             SessionState::Recording | SessionState::Paused(_)
         );
-        if !can_save {
-            return false;
-        }
+        can_save && self.mark(from_ms, until_ms, cause)
+    }
+
+    /// Marks the rest of the time in which looks at the focus failed, if it was long enough to
+    /// be marked at all. Returns whether there is something to save.
+    fn end_focus_failure(&mut self, at_ms: u64) -> bool {
+        self.focus_failing.take().is_some_and(|failing| {
+            failing.is_marked
+                && at_ms > failing.from_ms
+                && self.mark(failing.from_ms, at_ms, IncompleteCause::CheckFailed)
+        })
+    }
+
+    /// Call this only if the end of the recording is not in the queue yet.
+    fn mark(&mut self, from_ms: u64, until_ms: u64, cause: IncompleteCause) -> bool {
         let mut is_marked = false;
         for (index, &(began, ended)) in self.stretches.iter().enumerate() {
             let start_ms = from_ms.max(began);
@@ -1412,5 +1470,86 @@ mod tests {
         assert_eq!(test.focus(1000, 1001, true), Err(Refused::QueueFull));
         assert_eq!(test.kinds(2000).len(), QUEUE);
         assert_eq!(test.open().journal.incomplete[0].start_ms, 1001);
+    }
+
+    #[test]
+    fn a_focus_change_reported_after_a_later_click_comes_first_and_leaves_it_waiting() {
+        for is_text_entry in [false, true] {
+            let test = Fixture::new();
+            test.click(1000).unwrap();
+            // Seen before the click, but looking it up took until after it.
+            assert_eq!(test.focus(950, 990, is_text_entry), Ok(true));
+            test.sample(1200, 1250, 4);
+            test.sample(1700, 1750, 4);
+            assert!(test.live.settle(test.at(2100)));
+            let kind = if is_text_entry { "text entry" } else { "focus" };
+            assert_eq!(test.kinds(3000), [(990, kind), (1000, "click")]);
+            let Action::Click(click) = &test.open().journal.events[1].action else {
+                unreachable!()
+            };
+            assert!(matches!(click.after, Image::Captured(_)), "{click:?}");
+        }
+    }
+
+    impl Fixture {
+        /// Looks at the focus every 100 ms, which fails each time.
+        fn fail_to_look(&self, from: u64, until: u64) {
+            let during = self.live.interval().unwrap();
+            for at in (from..=until).step_by(100) {
+                self.live.check(SAFE, self.at(at));
+                if self.live.focus_unchecked(during, self.at(at), self.at(at)) {
+                    self.live.save();
+                }
+            }
+        }
+
+        fn incomplete(&self) -> Vec<(u64, u64)> {
+            let parts = self.open().journal.incomplete.into_iter();
+            parts
+                .inspect(|part| assert_eq!(part.cause, IncompleteCause::CheckFailed))
+                .map(|part| (part.start_ms, part.end_ms))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn all_of_the_time_in_which_the_focus_is_unknown_is_marked() {
+        let test = Fixture::new();
+        let during = test.live.interval().unwrap();
+        // Too short to matter.
+        test.fail_to_look(100, 900);
+        assert!(!test.live.focus_checked(during, test.at(1000)));
+        test.fail_to_look(2000, 32_400);
+        assert!(test.live.focus_checked(during, test.at(32_500)));
+        test.live.save();
+        // It goes on after a pause, and until the end.
+        test.fail_to_look(40_000, 41_500);
+        test.live.pause(test.at(41_550)).unwrap();
+        assert!(
+            !test
+                .live
+                .focus_unchecked(during, test.at(41_600), test.at(43_000))
+        );
+        test.live.check(SAFE, test.at(45_000));
+        test.live.resume(test.at(45_000)).unwrap();
+        test.fail_to_look(45_100, 46_700);
+        test.live.stop(test.at(46_750)).unwrap();
+        test.live.save();
+        let expected = [(2000, 32_500), (40_000, 41_550), (45_100, 46_750)];
+        assert_eq!(test.incomplete(), expected);
+    }
+
+    #[test]
+    fn a_click_keeps_its_image_while_the_focus_is_unknown() {
+        let test = Fixture::new();
+        test.fail_to_look(900, 900);
+        test.click(1000).unwrap();
+        test.sample(1200, 1250, 4);
+        test.sample(1700, 1750, 4);
+        test.fail_to_look(1000, 1900);
+        assert!(test.live.settle(test.at(2100)));
+        let images = test.images(2200);
+        assert!(matches!(images[0].1, Image::Captured(_)), "{images:?}");
+        assert_eq!(test.incomplete(), [(900, 2200)]);
     }
 }
