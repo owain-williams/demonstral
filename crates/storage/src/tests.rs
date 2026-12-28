@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, thread, time::Duration};
 
 use demonstral_engine::{
-    Action, Click, Event, Frame, Image, Label, LabelSource, Mapping, NoImage, PauseReason, Scope,
-    ScreenPoint, Shot, SuspendReason, Target, WindowContext,
+    Action, Event, Frame, Image, Interaction, Label, LabelSource, Mapping, NoImage, PauseReason,
+    Scope, ScreenPoint, Shot, SuspendReason, Target, WindowContext,
 };
 use demonstral_model::{ApprovalGate, Area, AssetId, BranchNote, Decision, EventId, Mark, Spot};
 
@@ -845,7 +845,7 @@ fn private_shot(shows: u8) -> Shot {
 }
 
 fn click(label: &str, title: &str, before: Image, after: Image) -> Action {
-    Action::Click(Box::new(Click {
+    Action::Click(Box::new(Interaction {
         window: WindowContext {
             app: Some("Fixture".into()),
             title: Some(title.into()),

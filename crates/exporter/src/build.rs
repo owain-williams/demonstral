@@ -6,7 +6,7 @@ use std::{
 };
 
 use demonstral_engine::{
-    self as engine, CapturedText, LabelSource, NoImage, Point, SecureFieldCheck,
+    self as engine, CapturedText, CutShort, LabelSource, NoImage, Point, SecureFieldCheck,
 };
 use demonstral_model::{
     self as model, Annotations, Area, AssetId, Decision, Mark, ParameterType, Spot,
@@ -39,9 +39,9 @@ const NOTICES: Notices = Notices {
 };
 /// True of every bundle that this version writes.
 const ALWAYS: [&str; 1] = [
-    "Only single clicks with the main mouse button, changes of keyboard focus and places where \
-     text can be entered are recorded. What was typed is never recorded. Scrolling, dragging and \
-     other actions can be missing.",
+    "Only clicks, scrolling and dragging with the main and right mouse buttons, changes of \
+     keyboard focus and places where text can be entered are recorded. What was typed is never \
+     recorded. Other actions can be missing.",
 ];
 
 /// Everything a bundle consists of but the images, which are only listed.
@@ -195,16 +195,14 @@ fn step(
             "Human-authored: a person added this step, and no evidence was captured for it.".into(),
         );
     }
-    let is_fallback = |event: &&engine::Event| match &event.action {
-        engine::Action::Click(click) => matches!(click.target, engine::Target::Fallback { .. }),
-        engine::Action::Checkpoint { .. }
-        | engine::Action::Focus(_)
-        | engine::Action::TextEntry(_) => false,
+    let is_fallback = |event: &&engine::Event| {
+        let on = event.action.interaction();
+        on.is_some_and(|on| matches!(on.target, engine::Target::Fallback { .. }))
     };
     if events.iter().any(is_fallback) {
         limitations.push(
             "The control could not be identified. The position is fallback evidence of where the \
-             click was, not a way to find the control."
+             pointer was, not a way to find the control."
                 .into(),
         );
         limitations.push(
@@ -217,6 +215,31 @@ fn step(
         limitations.push(
             "What was typed was not recorded, and it is unknown whether anything was. A person \
              wrote what the instruction says about it."
+                .into(),
+        );
+    }
+    let was_cut_short = |why| {
+        let mut events = events.iter();
+        events.any(|event| event.action.cut_short() == Some(why))
+    };
+    if was_cut_short(CutShort::BrokeOff) {
+        limitations.push(
+            "Recording paused, was suspended or stopped during the scroll or drag, so it may have \
+             gone on after what was recorded."
+                .into(),
+        );
+    }
+    if was_cut_short(CutShort::InputMissed) {
+        limitations.push(
+            "Some input was missed during the scroll, so it may have gone on after what was \
+             recorded."
+                .into(),
+        );
+    }
+    if was_cut_short(CutShort::LeftWindow) {
+        limitations.push(
+            "The pointer left the area of the window during the drag. The rest of the drag, and \
+             where it ended, were not recorded."
                 .into(),
         );
     }
@@ -253,13 +276,13 @@ fn step(
             rule: GATE_RULE,
         }),
         actions: events.iter().map(|event| action(event)).collect(),
-        timing: events
-            .first()
-            .zip(events.last())
-            .map(|(first, last)| Timing {
-                start_ms: first.at_ms,
-                end_ms: last.at_ms,
-            }),
+        timing: events.first().map(|first| Timing {
+            start_ms: first.at_ms,
+            end_ms: events
+                .iter()
+                .map(|event| event.action.end_ms().unwrap_or(event.at_ms))
+                .fold(first.at_ms, u64::max),
+        }),
         evidence,
         expected_outcome: statement(&authored.expected_outcome, HUMAN),
         observed_outcome: statement(&authored.observed_outcome, CONFIRMED),
@@ -318,15 +341,13 @@ fn parameters(parameters: &[model::Parameter]) -> Option<Vec<Parameter>> {
 /// A reason as it is called in the bundle, and in words.
 type NoImages = (&'static str, &'static str);
 
-/// Why a step without any click has no images.
+/// Why a step without anything done with the pointer has no images.
 fn no_images(action: &engine::Action) -> NoImages {
     match action {
         engine::Action::Focus(_) => ("focus-change", "a change of focus has no images"),
         engine::Action::TextEntry(_) => ("text-entry", "it could show what was typed"),
-        // A click always has images, or its own reason why there are none.
-        engine::Action::Checkpoint { .. } | engine::Action::Click(_) => {
-            ("checkpoint", "a checkpoint has no images")
-        }
+        // Anything done with the pointer has images, or its own reason why there are none.
+        _ => ("checkpoint", "a checkpoint has no images"),
     }
 }
 
@@ -484,8 +505,12 @@ fn action(event: &engine::Event) -> Action {
                 label: text(event, CapturedText::Label, "human-provided"),
             };
         }
-        engine::Action::Click(click) => &click.target,
         engine::Action::Focus(focus) | engine::Action::TextEntry(focus) => &focus.target,
+        engine::Action::Click(on)
+        | engine::Action::DoubleClick(on)
+        | engine::Action::RightClick(on) => &on.target,
+        engine::Action::Scroll(scroll) => &scroll.on.target,
+        engine::Action::Drag(drag) => &drag.on.target,
     };
     let target = match target {
         engine::Target::Accessibility {
@@ -514,7 +539,35 @@ fn action(event: &engine::Event) -> Action {
     };
     let app = text(event, CapturedText::App, "system");
     let window = WINDOW;
+    let cut_short = event.action.cut_short().map(contract::cut_short);
     match &event.action {
+        engine::Action::DoubleClick(_) => Action::DoubleClick {
+            app,
+            window,
+            target,
+        },
+        engine::Action::RightClick(_) => Action::RightClick {
+            app,
+            window,
+            target,
+        },
+        engine::Action::Scroll(scroll) => Action::Scroll {
+            app,
+            window,
+            target,
+            end_ms: scroll.end_ms,
+            extent: scroll.extent,
+            cut_short,
+        },
+        engine::Action::Drag(drag) => Action::Drag {
+            app,
+            window,
+            target,
+            button: contract::button(drag.button),
+            end_ms: drag.end_ms,
+            path: drag.path.clone(),
+            cut_short,
+        },
         engine::Action::Focus(_) => Action::FocusChange {
             app,
             window,
@@ -526,7 +579,7 @@ fn action(event: &engine::Event) -> Action {
             target,
             typed_text: "not-recorded",
         },
-        _ => Action::Click {
+        engine::Action::Click(_) | engine::Action::Checkpoint { .. } => Action::Click {
             app,
             window,
             target,
@@ -579,9 +632,7 @@ fn recording(session: &Session, workflow: &Workflow) -> Recording {
     actions.sort_by_key(|(event, _)| **event);
     let mut apps = Vec::new();
     for (_, action) in actions {
-        if let Action::Click { app, .. }
-        | Action::FocusChange { app, .. }
-        | Action::TextEntry { app, .. } = action
+        if let Some(app) = action.app()
             && let Some(app) = &app.text
             && !apps.contains(app)
         {
@@ -636,7 +687,7 @@ fn limitations(session: &Session, included: &[&model::Step], has_manifest: bool)
     }
     if !session.journal.incomplete.is_empty() {
         limitations.push(format!(
-            "Some clicks or text entries can be missing. {}",
+            "Some interactions can be missing. {}",
             listed("incomplete")
         ));
     }

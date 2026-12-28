@@ -320,7 +320,7 @@
           "additionalProperties": false
         },
         {
-          "description": "The control could not be identified. Shows where the click was, and is not a selector.",
+          "description": "The control could not be identified. Shows where the pointer was, and is not a selector.",
           "type": "object",
           "properties": {
             "source": {
@@ -367,6 +367,191 @@
             "app",
             "window",
             "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Two clicks in quick succession.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "double-click"
+            },
+            "app": {
+              "$ref": "#/$defs/text"
+            },
+            "window": {
+              "type": "string",
+              "pattern": "^window-[0-9]+$",
+              "description": "A neutral reference. Window titles are left out."
+            },
+            "target": {
+              "$ref": "#/$defs/target"
+            }
+          },
+          "required": [
+            "kind",
+            "app",
+            "window",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "A click with the right mouse button, or with the main one while Control was held.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "right-click"
+            },
+            "app": {
+              "$ref": "#/$defs/text"
+            },
+            "window": {
+              "type": "string",
+              "pattern": "^window-[0-9]+$",
+              "description": "A neutral reference. Window titles are left out."
+            },
+            "target": {
+              "$ref": "#/$defs/target"
+            }
+          },
+          "required": [
+            "kind",
+            "app",
+            "window",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Scrolling without a break of half a second. The target is what the pointer was over at the start.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "scroll"
+            },
+            "app": {
+              "$ref": "#/$defs/text"
+            },
+            "window": {
+              "type": "string",
+              "pattern": "^window-[0-9]+$",
+              "description": "A neutral reference. Window titles are left out."
+            },
+            "target": {
+              "$ref": "#/$defs/target"
+            },
+            "endMs": {
+              "description": "When it was last seen to go on, in milliseconds since the recording started.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "extent": {
+              "description": "How far was scrolled towards each side of the content, in points as reported by macOS. The content can have reached its end before.",
+              "type": "object",
+              "properties": {
+                "up": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "down": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "left": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "right": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "up",
+                "down",
+                "left",
+                "right"
+              ],
+              "additionalProperties": false
+            },
+            "cutShort": {
+              "description": "Why the end was not recorded, or null if it was.",
+              "enum": [
+                null,
+                "recording-broke-off",
+                "input-missed"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "app",
+            "window",
+            "target",
+            "endMs",
+            "extent",
+            "cutShort"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The pointer moved while a mouse button was held. The target is what it began on.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "drag"
+            },
+            "app": {
+              "$ref": "#/$defs/text"
+            },
+            "window": {
+              "type": "string",
+              "pattern": "^window-[0-9]+$",
+              "description": "A neutral reference. Window titles are left out."
+            },
+            "target": {
+              "$ref": "#/$defs/target"
+            },
+            "button": {
+              "enum": [
+                "main",
+                "right"
+              ]
+            },
+            "endMs": {
+              "description": "When it was last seen to go on, in milliseconds since the recording started.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "path": {
+              "description": "From the start to the end, simplified. If the drag was cut short, the last point is not where it ended.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/point"
+              },
+              "minItems": 1,
+              "maxItems": 64
+            },
+            "cutShort": {
+              "description": "Why the end was not recorded, or null if it was.",
+              "enum": [
+                null,
+                "recording-broke-off",
+                "pointer-left-window"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "app",
+            "window",
+            "target",
+            "button",
+            "endMs",
+            "path",
+            "cutShort"
           ],
           "additionalProperties": false
         },

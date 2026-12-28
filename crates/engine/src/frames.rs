@@ -1,7 +1,7 @@
-//! Which of the sampled frames show the moments before and after a click.
+//! Which of the sampled frames show the moments before and after a click, scroll
+//! or drag, and which of those it is.
 //!
-//! Frames are only ever in memory here. One is handed out for saving only as the evidence of
-//! a click; the others are dropped.
+//! Frames are only ever in memory here. One is handed out for saving only as evidence; the others are dropped.
 //!
 //! Times are milliseconds since the recording started. When a frame was taken is known only
 //! as a range, so each rule uses the end of the range that could break it. Two things in the
@@ -12,7 +12,10 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use crate::{Frame, NoImage, Scope, Target, WindowContext};
+use crate::{
+    Button, CutShort, Extent, Frame, Gesture, NoImage, Path, Point, SCROLL_ENDS, Scope, Target,
+    WindowContext,
+};
 
 /// Most frames in memory at once, including one being taken and those not saved yet.
 pub const MOST_FRAMES: usize = 3;
@@ -22,11 +25,13 @@ const BEFORE: u64 = 1000;
 const SETTLE: u64 = 2000;
 /// How soon after a click the keyboard focus moves if the click moved it.
 const FOCUS_FOLLOWS: u64 = 500;
+/// `SCROLL_ENDS` in milliseconds.
+const SCROLL: u64 = SCROLL_ENDS.as_millis() as u64;
 /// How long after a frame it is certain that a click made before it has been reported, unless
 /// it is known to be waiting. Covers the time until a failing observer is noticed.
 const REPORTED: u64 = 250;
 
-/// Evidence chosen for a click, with pixels that are still to be saved.
+/// Evidence chosen for an interaction, with pixels that are still to be saved.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Chosen {
     Captured(Arc<Frame>),
@@ -34,31 +39,65 @@ pub enum Chosen {
     Unavailable(NoImage),
 }
 
-/// A click whose evidence is complete.
+/// Something done with the pointer, with all of its evidence.
 #[derive(Clone, Debug, PartialEq)]
-pub struct FinishedClick {
+pub struct Finished {
     pub at_ms: u64,
     pub window: WindowContext,
     pub target: Target,
     pub before: Chosen,
     pub after: Chosen,
+    pub gesture: Gesture,
 }
 
-/// The button is down.
+/// What a button was pressed on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Held {
+    pub button: Button,
+    /// macOS counts this press as the second of a double-click.
+    pub is_second: bool,
+    pub window: WindowContext,
+    pub target: Target,
+    /// Relative to the window.
+    pub start: Point,
+}
+
+/// A button is down, or a scroll is being looked at.
 struct Pressed {
     at_ms: u64,
     scope: Scope,
     before: Chosen,
+    is_scroll: bool,
+    /// Known once it was looked at.
+    held: Option<Held>,
+    /// Known once it has moved far enough to be a drag.
+    drag: Option<Dragging>,
 }
 
-/// A click that has no image from after it yet.
+struct Dragging {
+    path: Path,
+    /// When the last point of the path was reached.
+    end_ms: u64,
+    cut_short: Option<CutShort>,
+}
+
+/// Something that has no image from after it yet.
 struct Awaiting {
-    pressed: Pressed,
+    at_ms: u64,
+    scope: Scope,
+    before: Chosen,
+    /// When the button was released, or when it was last scrolled.
     released_ms: u64,
     window: WindowContext,
     target: Target,
-    /// The first frame that was the same as the one before it, both after the click.
+    gesture: Gesture,
+    /// Until then, it may turn out to go on: as a double-click, or as the same scroll.
+    open_until_ms: u64,
+    /// The first frame that was the same as the one before it, both after the release.
     settled: Option<Arc<Frame>>,
+    /// Set for a click while the second press of what may be a double-click is held: the image
+    /// from after it if that becomes something else.
+    otherwise: Option<Chosen>,
 }
 
 #[derive(Default)]
@@ -105,8 +144,17 @@ impl Frames {
         self.problem = Some(reason);
     }
 
-    /// The button was pressed. Keeps the last frame from before that.
+    /// A button was pressed. Keeps the last frame from before that.
     pub fn press(&mut self, at_ms: u64, scope: Scope) {
+        self.begin(at_ms, scope, false);
+    }
+
+    /// The same for the start of a scroll.
+    pub fn press_to_scroll(&mut self, at_ms: u64, scope: Scope) {
+        self.begin(at_ms, scope, true);
+    }
+
+    fn begin(&mut self, at_ms: u64, scope: Scope, is_scroll: bool) {
         let before = self
             .samples
             .iter()
@@ -124,104 +172,275 @@ impl Frames {
                 || Chosen::Unavailable(self.problem.unwrap_or(NoImage::NotInTime)),
                 Chosen::Captured,
             ),
+            is_scroll,
+            held: None,
+            drag: None,
         });
     }
 
-    /// The press turned out not to be a click that is recorded.
+    /// The press or scroll turned out not to be one that is recorded.
     pub fn forget_press(&mut self) {
         self.pressed = None;
     }
 
-    /// The press at `at_ms` was a click. Returns clicks that are finished, in order: one that
-    /// was still waiting, and this one if something else is known to have followed it.
-    pub fn click(
-        &mut self,
-        at_ms: u64,
-        released_ms: u64,
-        window: WindowContext,
-        target: Target,
-    ) -> Vec<FinishedClick> {
+    /// Says what was pressed at `at_ms`. That changes the window, whatever it becomes, so it ends
+    /// the wait of what came before, which is returned. Only a click still waits if this may make
+    /// it a double-click.
+    pub fn hold(&mut self, at_ms: u64, held: Held) -> Option<Finished> {
+        let is_second = held.is_second;
+        if let Some(pressed) = self.pressed.as_mut().filter(|p| p.at_ms == at_ms) {
+            pressed.held = Some(held);
+        }
+        let click = self.awaiting.as_ref();
+        if let Some(click) = click.filter(|on| is_second && on.gesture == Gesture::Click) {
+            let after = self.after(click, at_ms);
+            self.awaiting.as_mut()?.otherwise = Some(after);
+            return None;
+        }
+        self.next_interaction(at_ms)
+    }
+
+    /// The button pressed at `pressed_ms` is still down and has moved far enough for a drag.
+    /// `to` is relative to the window, and `None` outside it, where a drag is not followed.
+    /// Returns a click before it that is now known not to be half of a double-click.
+    pub fn drag_to(&mut self, pressed_ms: u64, at_ms: u64, to: Option<Point>) -> Option<Finished> {
+        let pressed = self.pressed.as_mut()?;
+        let held = pressed.held.as_ref()?;
+        if pressed.at_ms != pressed_ms {
+            return None;
+        }
+        let drag = pressed.drag.get_or_insert_with(|| Dragging {
+            path: Path::new(held.start),
+            end_ms: pressed_ms,
+            cut_short: None,
+        });
+        match to {
+            // Not even if the pointer comes back.
+            _ if drag.cut_short.is_some() => {}
+            Some(to) => {
+                drag.path.push(to);
+                drag.end_ms = at_ms;
+            }
+            None => drag.cut_short = Some(CutShort::LeftWindow),
+        }
+        self.next_interaction(pressed_ms)
+    }
+
+    /// Whether this press is still going on, as far as is known.
+    pub fn is_held(&self, at_ms: u64) -> bool {
+        let pressed = self.pressed.as_ref();
+        pressed.is_some_and(|on| on.at_ms == at_ms && on.held.is_some())
+    }
+
+    /// Whether releasing the button now would make what is waiting a double-click.
+    pub fn is_second_click(&self, at_ms: u64) -> bool {
+        let pressed = self.pressed.as_ref();
+        let pressed = pressed.is_some_and(|on| on.at_ms == at_ms && on.drag.is_none());
+        let awaiting = self.awaiting.as_ref();
+        pressed && awaiting.is_some_and(|first| first.otherwise.is_some())
+    }
+
+    /// The button pressed at `at_ms` was released. Until `open_until_ms`, another click may make
+    /// it a double-click. Returns what is finished, in order: what was still waiting, and this
+    /// itself if something else is known to have followed it.
+    pub fn release(&mut self, at_ms: u64, released_ms: u64, open_until_ms: u64) -> Vec<Finished> {
         let mut finished = Vec::new();
-        finished.extend(self.next_interaction(at_ms));
-        let Some(pressed) = self.pressed.take_if(|pressed| pressed.at_ms == at_ms) else {
-            debug_assert!(false, "a click without its press");
+        let is_this = |pressed: &mut Pressed| pressed.at_ms == at_ms && pressed.held.is_some();
+        let Some(mut pressed) = self.pressed.take_if(is_this) else {
+            debug_assert!(false, "a release without its press");
             return finished;
         };
+        let held = pressed.held.take().expect("checked above");
+        let gesture = match (pressed.drag.take(), held.button) {
+            (Some(drag), button) => drag.finish(button),
+            (None, Button::Right) => Gesture::RightClick,
+            (None, Button::Main) => {
+                let first = self.awaiting.as_mut();
+                if let Some(first) = first.filter(|first| first.otherwise.is_some()) {
+                    first.gesture = Gesture::DoubleClick;
+                    first.released_ms = released_ms;
+                    first.open_until_ms = released_ms;
+                    first.settled = None;
+                    first.otherwise = None;
+                    let began_ms = first.at_ms;
+                    finished.extend(self.now_awaiting(began_ms));
+                    return finished;
+                }
+                Gesture::Click
+            }
+        };
+        finished.extend(self.next_interaction(at_ms));
+        let open_until_ms = if gesture == Gesture::Click {
+            open_until_ms
+        } else {
+            released_ms
+        };
         self.awaiting = Some(Awaiting {
-            pressed,
+            at_ms,
+            scope: pressed.scope,
+            before: pressed.before,
             released_ms,
-            window,
-            target,
+            window: held.window,
+            target: held.target,
+            gesture,
+            open_until_ms,
             settled: None,
+            otherwise: None,
         });
-        self.look_for_settled();
-        self.missed.retain(|missed| *missed > at_ms);
-        if let Some(missed) = self.missed.iter().min().copied() {
-            finished.extend(self.next_interaction(missed));
-        }
+        finished.extend(self.now_awaiting(at_ms));
         finished
     }
 
-    /// Something else was done at `at_ms`, so later frames do not show the result of the click
-    /// that is waiting.
-    pub fn next_interaction(&mut self, at_ms: u64) -> Option<FinishedClick> {
-        let awaiting = self.awaiting.take()?;
-        let settled = awaiting.settled.clone();
-        let after = match settled.filter(|frame| frame.taken_until_ms < at_ms) {
-            Some(frame) => Chosen::Captured(frame),
-            None => match self.latest(&awaiting, at_ms) {
-                Some(frame) => Chosen::DidNotSettle(frame),
-                None => Chosen::Unavailable(NoImage::NextInteraction),
-            },
+    /// The scroll that began at `at_ms` is one that is recorded, and has come this far. Returns
+    /// the same as `release`.
+    pub fn scroll(
+        &mut self,
+        at_ms: u64,
+        end_ms: u64,
+        extent: Extent,
+        window: WindowContext,
+        target: Target,
+    ) -> Vec<Finished> {
+        let mut finished = Vec::new();
+        finished.extend(self.next_interaction(at_ms));
+        let is_this = |pressed: &mut Pressed| pressed.at_ms == at_ms && pressed.is_scroll;
+        let Some(pressed) = self.pressed.take_if(is_this) else {
+            debug_assert!(false, "a scroll without its start");
+            return finished;
         };
+        self.awaiting = Some(Awaiting {
+            at_ms,
+            scope: pressed.scope,
+            before: pressed.before,
+            released_ms: end_ms,
+            window,
+            target,
+            gesture: Gesture::Scroll {
+                end_ms,
+                extent,
+                cut_short: None,
+            },
+            open_until_ms: end_ms + SCROLL,
+            settled: None,
+            otherwise: None,
+        });
+        finished.extend(self.now_awaiting(at_ms));
+        finished
+    }
+
+    /// More was scrolled between these times. False if no scroll is going on that this belongs to.
+    pub fn scroll_on(&mut self, from_ms: u64, until_ms: u64, more: Extent) -> bool {
+        let Some(awaiting) = &mut self.awaiting else {
+            return false;
+        };
+        let Gesture::Scroll { end_ms, extent, .. } = &mut awaiting.gesture else {
+            return false;
+        };
+        if from_ms >= awaiting.open_until_ms {
+            return false;
+        }
+        extent.add(more);
+        *end_ms = until_ms.max(*end_ms);
+        awaiting.released_ms = *end_ms;
+        awaiting.open_until_ms = *end_ms + SCROLL;
+        // It showed a moment in the middle.
+        awaiting.settled = None;
+        true
+    }
+
+    /// Something new is waiting. Finishes it if something later was missed.
+    fn now_awaiting(&mut self, at_ms: u64) -> Option<Finished> {
+        self.look_for_settled();
+        self.missed.retain(|missed| *missed > at_ms);
+        let missed = self.missed.iter().min().copied()?;
+        self.finish_missed(missed)
+    }
+
+    /// Something else was done at `at_ms`, so later frames do not show the result of what is
+    /// waiting.
+    pub fn next_interaction(&mut self, at_ms: u64) -> Option<Finished> {
+        let mut awaiting = self.awaiting.take()?;
+        let otherwise = awaiting.otherwise.take();
+        let after = otherwise.unwrap_or_else(|| self.after(&awaiting, at_ms));
         Some(awaiting.finish(after))
     }
 
-    /// The time of the oldest press or click that is not finished. Whatever comes after it has
+    /// The best image of the result if the next interaction came at `at_ms`.
+    fn after(&self, awaiting: &Awaiting, at_ms: u64) -> Chosen {
+        let settled = awaiting.settled.clone();
+        match settled.filter(|frame| frame.taken_until_ms < at_ms) {
+            Some(frame) => Chosen::Captured(frame),
+            None => match self.latest(awaiting, at_ms) {
+                Some(frame) => Chosen::DidNotSettle(frame),
+                None => Chosen::Unavailable(NoImage::NextInteraction),
+            },
+        }
+    }
+
+    /// The time of the oldest interaction that is not finished. Whatever comes after it has
     /// to wait for it, so that everything is saved in order.
     pub fn unfinished(&self) -> Option<u64> {
-        let pressed = self.pressed.as_ref();
-        let awaiting = self.awaiting.as_ref().map(|click| &click.pressed);
-        pressed.into_iter().chain(awaiting).map(|p| p.at_ms).min()
+        let pressed = self.pressed.as_ref().map(|pressed| pressed.at_ms);
+        let awaiting = self.awaiting.as_ref().map(|awaiting| awaiting.at_ms);
+        pressed.into_iter().chain(awaiting).min()
     }
 
     /// Whether a click or press explains that the focus moved, some time after `from_ms` and
-    /// before `at_ms`. If not, it is an interaction of its own.
+    /// before `at_ms`. If not, it is an interaction of its own. A scroll never explains it.
     pub fn explains_focus(&self, from_ms: u64, at_ms: u64) -> bool {
-        let explains = |pressed: &Pressed, released_ms: u64| {
-            pressed.at_ms <= at_ms && from_ms <= released_ms + FOCUS_FOLLOWS
+        let explains = |pressed_ms: u64, released_ms: u64| {
+            pressed_ms <= at_ms && from_ms <= released_ms + FOCUS_FOLLOWS
         };
-        let is_pressed = self.pressed.as_ref();
-        is_pressed.is_some_and(|pressed| explains(pressed, at_ms))
-            || self
-                .awaiting
-                .as_ref()
-                .is_some_and(|click| explains(&click.pressed, click.released_ms))
+        let pressed = self.pressed.as_ref().filter(|pressed| !pressed.is_scroll);
+        let awaiting = self.awaiting.as_ref();
+        let awaiting = awaiting.filter(|on| !matches!(on.gesture, Gesture::Scroll { .. }));
+        pressed.is_some_and(|pressed| explains(pressed.at_ms, at_ms))
+            || awaiting.is_some_and(|on| explains(on.at_ms, on.released_ms))
     }
 
     /// The focus moved at `at_ms`, and was last known to be elsewhere at `from_ms`. No click
-    /// explains that, so it ends the wait of one from before it. A click after it goes on
+    /// explains that, so it ends the wait of what came before it. A click after it goes on
     /// waiting.
-    pub fn focus_moved(&mut self, from_ms: u64, at_ms: u64) -> Option<FinishedClick> {
+    pub fn focus_moved(&mut self, from_ms: u64, at_ms: u64) -> Option<Finished> {
         let awaiting = self.awaiting.as_ref()?;
-        if awaiting.pressed.at_ms > at_ms {
+        if awaiting.at_ms > at_ms {
             return None;
         }
         self.next_interaction(from_ms)
     }
 
-    /// Interactions may have been missed from `from_ms` on.
-    pub fn missed(&mut self, from_ms: u64) -> Option<FinishedClick> {
+    /// Interactions may have been missed from `from_ms` on. If a button was pressed after that,
+    /// its release is among them.
+    pub fn missed(&mut self, from_ms: u64) -> Option<Finished> {
         if !self.missed.contains(&from_ms) {
             self.missed.push(from_ms);
+        }
+        let is_lost = |pressed: &mut Pressed| pressed.held.is_some() && pressed.at_ms >= from_ms;
+        let lost = self.pressed.take_if(is_lost);
+        let is_second = lost.is_some_and(|pressed| pressed.held.is_some_and(|held| held.is_second));
+        let awaiting = self.awaiting.as_mut();
+        if let Some(first) = awaiting.filter(|_| is_second) {
+            // Something may have come before that press too.
+            first.otherwise = None;
+        }
+        self.finish_missed(from_ms)
+    }
+
+    /// Finishes what is waiting, because input was missed from `from_ms` on.
+    fn finish_missed(&mut self, from_ms: u64) -> Option<Finished> {
+        if let Some(awaiting) = &mut self.awaiting {
+            awaiting.cut_scroll_short(from_ms, CutShort::InputMissed);
         }
         self.next_interaction(from_ms)
     }
 
-    /// Finishes the click that is waiting, if its result is known by now. Call this only if no
-    /// press is waiting to be reported.
-    pub fn settle(&mut self, now_ms: u64) -> Option<FinishedClick> {
+    /// Finishes what is waiting, if its result is known by now. Call this only if no
+    /// press or scroll is waiting to be reported.
+    pub fn settle(&mut self, now_ms: u64) -> Option<Finished> {
         let awaiting = self.awaiting.as_ref()?;
+        if awaiting.otherwise.is_some() || awaiting.open_until_ms + REPORTED > now_ms {
+            return None;
+        }
         let deadline = awaiting.released_ms + SETTLE;
         let after = if let Some(frame) = &awaiting.settled {
             if frame.taken_until_ms + REPORTED > now_ms {
@@ -238,19 +457,44 @@ impl Frames {
         Some(self.awaiting.take()?.finish(after))
     }
 
-    /// Recording broke off. Forgets every frame, and finishes the click that is waiting with
-    /// `reason` in place of its image.
-    pub fn end(&mut self, reason: NoImage) -> Option<FinishedClick> {
+    /// When a button was pressed that is still down, unless it is known to be a drag. What it
+    /// would have become is not known.
+    pub fn undecided(&self) -> Option<u64> {
+        let pressed = self.pressed.as_ref();
+        let pressed = pressed.filter(|on| on.held.is_some() && on.drag.is_none());
+        pressed.map(|pressed| pressed.at_ms)
+    }
+
+    /// Recording broke off at `at_ms`. Forgets every frame, and finishes what is waiting or going
+    /// on, with `reason` in place of its image.
+    pub fn end(&mut self, at_ms: u64, reason: NoImage) -> Vec<Finished> {
         let awaiting = self.awaiting.take();
+        let pressed = self.pressed.take();
         *self = Self {
             // They may still be waiting to be saved.
             in_memory: std::mem::take(&mut self.in_memory),
             ..Self::default()
         };
-        Some(awaiting?.finish(Chosen::Unavailable(reason)))
+        let awaiting = awaiting.map(|mut awaiting| {
+            awaiting.cut_scroll_short(at_ms, CutShort::BrokeOff);
+            awaiting.finish(Chosen::Unavailable(reason))
+        });
+        let dragged = pressed.and_then(|pressed| {
+            let (held, mut drag) = (pressed.held?, pressed.drag?);
+            drag.cut_short.get_or_insert(CutShort::BrokeOff);
+            Some(Finished {
+                at_ms: pressed.at_ms,
+                window: held.window,
+                target: held.target,
+                before: pressed.before,
+                after: Chosen::Unavailable(reason),
+                gesture: drag.finish(held.button),
+            })
+        });
+        awaiting.into_iter().chain(dragged).collect()
     }
 
-    /// The last frame from after a click, and before `end_ms`.
+    /// The last frame from after an interaction, and before `end_ms`.
     fn latest(&self, awaiting: &Awaiting, end_ms: u64) -> Option<Arc<Frame>> {
         let mut samples = self.samples.iter().rev();
         samples
@@ -273,21 +517,42 @@ impl Frames {
     }
 }
 
+impl Dragging {
+    fn finish(self, button: Button) -> Gesture {
+        Gesture::Drag {
+            button,
+            end_ms: self.end_ms,
+            path: self.path.into_points(),
+            cut_short: self.cut_short,
+        }
+    }
+}
+
 impl Awaiting {
-    /// Whether a frame shows the window clicked, after the click and in time.
+    /// Whether a frame shows the window that was used, afterwards and in time.
     fn is_after(&self, frame: &Frame) -> bool {
-        frame.shot.scope == self.pressed.scope
+        frame.shot.scope == self.scope
             && frame.taken_from_ms > self.released_ms
             && frame.taken_until_ms <= self.released_ms + SETTLE
     }
 
-    fn finish(self, after: Chosen) -> FinishedClick {
-        FinishedClick {
-            at_ms: self.pressed.at_ms,
+    /// Nothing is known from `at_ms` on. A scroll that had not ended by then may have gone on.
+    fn cut_scroll_short(&mut self, at_ms: u64, why: CutShort) {
+        if let Gesture::Scroll { cut_short, .. } = &mut self.gesture
+            && at_ms < self.open_until_ms
+        {
+            *cut_short = Some(why);
+        }
+    }
+
+    fn finish(self, after: Chosen) -> Finished {
+        Finished {
+            at_ms: self.at_ms,
             window: self.window,
             target: self.target,
-            before: self.pressed.before,
+            before: self.before,
             after,
+            gesture: self.gesture,
         }
     }
 }
@@ -299,6 +564,7 @@ mod tests {
 
     const WINDOW: Scope = Scope::Window(1);
     const OTHER: Scope = Scope::Window(2);
+    const START: Point = Point { x: 1.0, y: 1.0 };
 
     /// A frame of `scope`, with one pixel that tells what it shows.
     fn frame(scope: Scope, from: u64, until: u64, shows: u8) -> Frame {
@@ -327,9 +593,28 @@ mod tests {
         }
     }
 
-    fn click(frames: &mut Frames, at: u64, released: u64) -> Vec<FinishedClick> {
+    fn click(frames: &mut Frames, at: u64, released: u64) -> Vec<Finished> {
+        let mut finished = Vec::from_iter(press(frames, at, Button::Main, false));
+        finished.extend(frames.release(at, released, released));
+        finished
+    }
+
+    fn press(frames: &mut Frames, at: u64, button: Button, is_second: bool) -> Option<Finished> {
         frames.press(at, WINDOW);
-        frames.click(at, released, window(), target())
+        let held = Held {
+            button,
+            is_second,
+            window: window(),
+            target: target(),
+            start: START,
+        };
+        frames.hold(at, held)
+    }
+
+    /// Recording ends at `at`, with one thing waiting.
+    fn end(frames: &mut Frames, at: u64, reason: NoImage) -> Finished {
+        let [finished] = <[_; 1]>::try_from(frames.end(at, reason)).unwrap();
+        finished
     }
 
     fn window() -> WindowContext {
@@ -354,7 +639,7 @@ mod tests {
             frames.add(frame.clone());
         }
         assert!(click(&mut frames, at, at).is_empty());
-        shown(&frames.end(NoImage::Stopped).unwrap().before)
+        shown(&end(&mut frames, 9000, NoImage::Stopped).before)
     }
 
     fn shown(chosen: &Chosen) -> Result<u8, NoImage> {
@@ -472,10 +757,10 @@ mod tests {
     #[test]
     fn a_missed_interaction_counts_even_if_it_is_reported_before_the_click() {
         let mut frames = Frames::default();
-        frames.press(1000, WINDOW);
+        press(&mut frames, 1000, Button::Main, false);
         assert_eq!(frames.missed(1300), None);
         sample(&mut frames, &[(1400, 1), (1900, 1)]);
-        let finished = frames.click(1000, 1050, window(), target());
+        let finished = frames.release(1000, 1050, 1050);
         assert_eq!(finished.len(), 1);
         let after = shown(&finished[0].after);
         assert_eq!(after, Err(NoImage::NextInteraction));
@@ -489,7 +774,7 @@ mod tests {
         click(&mut frames, 1000, 1000);
         let finished = click(&mut frames, 1200, 1200);
         assert_eq!((finished.len(), finished[0].at_ms), (1, 1000));
-        assert_eq!(frames.end(NoImage::Paused).unwrap().at_ms, 1200);
+        assert_eq!(end(&mut frames, 1300, NoImage::Paused).at_ms, 1200);
     }
 
     #[test]
@@ -498,7 +783,7 @@ mod tests {
         sample(&mut frames, &[(500, 1)]);
         click(&mut frames, 1000, 1000);
         sample(&mut frames, &[(1500, 2), (2000, 2)]);
-        let finished = frames.end(NoImage::Paused).unwrap();
+        let finished = end(&mut frames, 2200, NoImage::Paused);
         assert_eq!(shown(&finished.after), Err(NoImage::Paused));
         assert_eq!(shown(&finished.before), Ok(1));
         assert!(frames.samples.is_empty());
@@ -508,15 +793,15 @@ mod tests {
         drop(finished);
         frames.make_room();
         assert!(frames.in_memory.is_empty());
-        assert_eq!(frames.end(NoImage::Paused), None);
+        assert_eq!(frames.end(2300, NoImage::Paused), []);
     }
 
     #[test]
     fn a_press_does_not_outlast_a_break() {
         let mut frames = Frames::default();
         sample(&mut frames, &[(500, 1)]);
-        frames.press(900, WINDOW);
-        assert_eq!(frames.end(NoImage::Paused), None);
+        press(&mut frames, 900, Button::Main, false);
+        assert_eq!(frames.end(2300, NoImage::Paused), []);
         frames.make_room();
         assert!(frames.in_memory.is_empty());
     }
@@ -538,11 +823,213 @@ mod tests {
             frames.in_memory.retain(|frame| frame.strong_count() > 0);
             assert!(frames.in_memory.len() <= MOST_FRAMES);
         }
-        unsaved.extend(frames.end(NoImage::Paused));
+        unsaved.extend(frames.end(12_000, NoImage::Paused));
         assert_eq!(unsaved.len(), 3);
         assert!(!frames.make_room());
         assert_eq!(frames.problem, Some(NoImage::Busy));
         unsaved.clear();
         assert!(frames.make_room());
+    }
+
+    fn is_drag(gesture: &Gesture, expected: &[f64], end: u64, cut: Option<CutShort>) -> bool {
+        let Gesture::Drag {
+            end_ms,
+            path,
+            cut_short,
+            ..
+        } = gesture
+        else {
+            return false;
+        };
+        let xs: Vec<_> = path.iter().map(|point| point.x).collect();
+        xs == expected && *end_ms == end && *cut_short == cut
+    }
+
+    const fn to(x: f64) -> Option<Point> {
+        Some(Point { x, y: 1.0 })
+    }
+
+    #[test]
+    fn a_second_click_makes_one_double_click_of_both() {
+        let mut frames = Frames::default();
+        sample(&mut frames, &[(500, 1)]);
+        press(&mut frames, 1000, Button::Main, false);
+        // The system waits up to a second for the next click.
+        assert!(frames.release(1000, 1050, 2050).is_empty());
+        sample(&mut frames, &[(1100, 2), (1300, 2)]);
+        assert_eq!(frames.settle(2050 + REPORTED - 1), None);
+        assert_eq!(press(&mut frames, 1900, Button::Main, true), None);
+        assert_eq!(frames.settle(9000), None, "it is still held");
+        assert!(frames.release(1900, 1950, 2950).is_empty());
+        sample(&mut frames, &[(2000, 3), (2500, 3)]);
+        let finished = frames.settle(2600 + REPORTED).unwrap();
+        assert_eq!(finished.gesture, Gesture::DoubleClick);
+        assert_eq!(finished.at_ms, 1000);
+        assert_eq!(shown(&finished.before), Ok(1));
+        assert_eq!(shown(&finished.after), Ok(3));
+        assert_eq!(frames.unfinished(), None);
+
+        // Without the first click there is nothing to add it to.
+        press(&mut frames, 5000, Button::Main, true);
+        frames.release(5000, 5050, 5050);
+        let finished = end(&mut frames, 6000, NoImage::Stopped);
+        assert_eq!(finished.gesture, Gesture::Click);
+    }
+
+    #[test]
+    fn a_second_press_that_becomes_a_drag_leaves_the_click_as_it_was() {
+        let mut frames = Frames::default();
+        click(&mut frames, 1000, 1050);
+        sample(&mut frames, &[(1100, 2)]);
+        assert_eq!(press(&mut frames, 1300, Button::Main, true), None);
+        sample(&mut frames, &[(1400, 3), (1600, 3)]);
+        let first = frames.drag_to(1300, 1700, to(9.0)).unwrap();
+        assert_eq!(first.gesture, Gesture::Click);
+        let Chosen::DidNotSettle(after) = first.after else {
+            panic!("{first:?}");
+        };
+        assert_eq!(after.shot.pixels[0], 2, "from before the second press");
+        assert!(frames.release(1300, 1800, 1800).is_empty());
+        let drag = end(&mut frames, 1900, NoImage::Stopped);
+        assert!(is_drag(&drag.gesture, &[1.0, 9.0], 1700, None), "{drag:?}");
+    }
+
+    #[test]
+    fn a_right_click_never_joins_another() {
+        let mut frames = Frames::default();
+        for at in [1000, 1200] {
+            let before = press(&mut frames, at, Button::Right, false);
+            assert_eq!(before.is_some(), at == 1200);
+            assert!(frames.release(at, at + 50, at + 500).is_empty());
+        }
+        let last = end(&mut frames, 1300, NoImage::Stopped);
+        assert_eq!(last.gesture, Gesture::RightClick);
+    }
+
+    #[test]
+    fn a_drag_is_followed_until_it_leaves_the_window() {
+        let mut frames = Frames::default();
+        sample(&mut frames, &[(500, 1)]);
+        press(&mut frames, 1000, Button::Main, false);
+        for (at, x) in [(1100, 5.0), (1200, 30.0), (1300, 20.0)] {
+            assert_eq!(frames.drag_to(1000, at, to(x)), None);
+        }
+        // Of an earlier press.
+        assert_eq!(frames.drag_to(900, 1350, to(99.0)), None);
+        assert_eq!(frames.drag_to(1000, 1400, None), None);
+        assert_eq!(frames.drag_to(1000, 1500, to(10.0)), None);
+        frames.release(1000, 1600, 1600);
+        // Begun before the release.
+        sample(&mut frames, &[(1550, 7), (1700, 8), (2200, 8)]);
+        let finished = frames.settle(2300 + REPORTED).unwrap();
+        let left = Some(CutShort::LeftWindow);
+        let gesture = &finished.gesture;
+        assert!(is_drag(gesture, &[1.0, 30.0, 20.0], 1300, left));
+        assert_eq!(shown(&finished.before), Ok(1));
+        assert_eq!(shown(&finished.after), Ok(8));
+    }
+
+    fn start_scroll(frames: &mut Frames, at: u64) -> Vec<Finished> {
+        frames.press_to_scroll(at, WINDOW);
+        let extent = Extent::new(0.0, 10.0);
+        frames.scroll(at, at, extent, window(), target())
+    }
+
+    #[test]
+    fn a_scroll_ends_after_half_a_second_and_its_image_is_from_after_that() {
+        let mut frames = Frames::default();
+        sample(&mut frames, &[(500, 1)]);
+        assert!(start_scroll(&mut frames, 1000).is_empty());
+        let more = Extent::new(0.0, 10.0);
+        for at in (1050..=3000).step_by(50) {
+            assert!(frames.scroll_on(at, at, more));
+        }
+        // It stood still in between for long enough to look settled.
+        sample(&mut frames, &[(3010, 2), (3200, 2)]);
+        assert!(frames.scroll_on(3499, 3499, more));
+        assert!(!frames.scroll_on(3999, 3999, more));
+        sample(&mut frames, &[(3510, 3), (3700, 3)]);
+        assert_eq!(frames.settle(3999 + REPORTED - 1), None);
+        let finished = frames.settle(3999 + REPORTED).unwrap();
+        let expected = Gesture::Scroll {
+            end_ms: 3499,
+            extent: Extent::new(0.0, 420.0),
+            cut_short: None,
+        };
+        assert_eq!((finished.at_ms, &finished.gesture), (1000, &expected));
+        assert_eq!(shown(&finished.before), Ok(1));
+        assert_eq!(shown(&finished.after), Ok(3));
+        assert!(!frames.scroll_on(4300, 4300, more));
+    }
+
+    #[test]
+    fn a_break_cuts_short_what_is_going_on_but_not_what_has_ended() {
+        let broke_off = Some(CutShort::BrokeOff);
+        for (at, expected) in [(1499, broke_off), (1500, None)] {
+            let mut frames = Frames::default();
+            start_scroll(&mut frames, 1000);
+            let scroll = end(&mut frames, at, NoImage::Paused);
+            let Gesture::Scroll { cut_short, .. } = scroll.gesture else {
+                panic!("{scroll:?}");
+            };
+            assert_eq!(cut_short, expected);
+            assert!(!frames.scroll_on(1501, 1501, Extent::default()));
+        }
+        let mut frames = Frames::default();
+        click(&mut frames, 1000, 1000);
+        press(&mut frames, 1200, Button::Main, false);
+        assert_eq!(frames.undecided(), Some(1200));
+        frames.drag_to(1200, 1300, to(8.0));
+        assert_eq!(frames.undecided(), None);
+        let drag = end(&mut frames, 1400, NoImage::Paused);
+        assert!(is_drag(&drag.gesture, &[1.0, 8.0], 1300, broke_off));
+        assert_eq!(shown(&drag.after), Err(NoImage::Paused));
+        assert_eq!(frames.drag_to(1200, 1500, to(9.0)), None);
+        assert_eq!(frames.end(1600, NoImage::Paused), []);
+    }
+
+    #[test]
+    fn missed_input_cuts_a_scroll_short_unless_it_had_ended() {
+        let missed = Some(CutShort::InputMissed);
+        for (at, expected) in [(1200, missed), (1499, missed), (1500, None)] {
+            // Reported after the scroll was looked up, and before.
+            for is_early in [false, true] {
+                let mut frames = Frames::default();
+                let finished = if is_early {
+                    frames.press_to_scroll(1000, WINDOW);
+                    assert_eq!(frames.missed(at), None);
+                    start_scroll(&mut frames, 1000).pop()
+                } else {
+                    start_scroll(&mut frames, 1000);
+                    frames.missed(at)
+                };
+                let Some(Gesture::Scroll { cut_short, .. }) = finished.map(|on| on.gesture) else {
+                    panic!("not finished at {at}");
+                };
+                assert_eq!(cut_short, expected, "{at} {is_early}");
+                assert_eq!(frames.end(at + 1, NoImage::Stopped), []);
+            }
+        }
+        // Another interaction is known to have ended it.
+        let mut frames = Frames::default();
+        start_scroll(&mut frames, 1000);
+        let scroll = press(&mut frames, 1200, Button::Main, false).unwrap();
+        assert!(matches!(
+            scroll.gesture,
+            Gesture::Scroll {
+                cut_short: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_scroll_does_not_explain_that_the_focus_moved() {
+        let mut frames = Frames::default();
+        frames.press_to_scroll(1000, WINDOW);
+        assert!(!frames.explains_focus(950, 1050));
+        start_scroll(&mut frames, 1000);
+        assert!(!frames.explains_focus(950, 1050));
+        assert_eq!(frames.focus_moved(1040, 1050).unwrap().at_ms, 1000);
     }
 }

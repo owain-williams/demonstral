@@ -448,8 +448,10 @@ fn describe_incomplete(part: &Incomplete) -> String {
     };
     let cause = match part.cause {
         IncompleteCause::QueueFull => "too much happened at once",
-        IncompleteCause::ObserverStopped => "macOS stopped reporting mouse clicks",
-        IncompleteCause::NotInTime => "recording paused or stopped before a click could be checked",
+        IncompleteCause::ObserverStopped => "macOS stopped reporting mouse input",
+        IncompleteCause::NotInTime => {
+            "recording paused or stopped before something could be checked"
+        }
         IncompleteCause::CheckFailed => {
             "Demonstral could not check that something was safe to record"
         }
@@ -493,7 +495,7 @@ fn problems(session: &Session) -> Vec<(&'static str, String)> {
         let list: Vec<_> = parts.map(describe_incomplete).collect();
         problems.push((
             "Recording incomplete",
-            format!("Clicks or text entries may be missing {}.", list.join("; ")),
+            format!("Interactions may be missing {}.", list.join("; ")),
         ));
     }
     if !session.missing_assets.is_empty() {

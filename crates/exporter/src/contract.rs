@@ -4,7 +4,9 @@
 //!
 //! A value that is unknown is there as `null` or says why it is missing.
 
-use demonstral_engine::{Bounds, IncompleteCause, NoImage, PauseReason, Point, SuspendReason};
+use demonstral_engine::{
+    Bounds, Button, CutShort, Extent, IncompleteCause, NoImage, PauseReason, Point, SuspendReason,
+};
 use demonstral_model::{EventId, ParameterType, StepId};
 use demonstral_storage::SessionId;
 use serde::Serialize;
@@ -305,6 +307,38 @@ pub enum Action {
         window: &'static str,
         target: Target,
     },
+    DoubleClick {
+        app: Text,
+        window: &'static str,
+        target: Target,
+    },
+    RightClick {
+        app: Text,
+        window: &'static str,
+        target: Target,
+    },
+    #[serde(rename_all = "camelCase")]
+    Scroll {
+        app: Text,
+        window: &'static str,
+        /// What the pointer was over at the start.
+        target: Target,
+        end_ms: u64,
+        extent: Extent,
+        /// Why the end is not known. `None` if it is.
+        cut_short: Option<&'static str>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Drag {
+        app: Text,
+        window: &'static str,
+        /// What it began on.
+        target: Target,
+        button: &'static str,
+        end_ms: u64,
+        path: Vec<Point>,
+        cut_short: Option<&'static str>,
+    },
     /// The keyboard focus moved to a control, other than by clicking it.
     FocusChange {
         app: Text,
@@ -322,6 +356,21 @@ pub enum Action {
     Checkpoint {
         label: Text,
     },
+}
+
+impl Action {
+    pub fn app(&self) -> Option<&Text> {
+        match self {
+            Self::Click { app, .. }
+            | Self::DoubleClick { app, .. }
+            | Self::RightClick { app, .. }
+            | Self::Scroll { app, .. }
+            | Self::Drag { app, .. }
+            | Self::FocusChange { app, .. }
+            | Self::TextEntry { app, .. } => Some(app),
+            Self::Checkpoint { .. } => None,
+        }
+    }
 }
 
 /// A text that was captured, or what became of it.
@@ -343,7 +392,7 @@ pub enum Target {
         label: Text,
         bounds: Option<Bounds>,
     },
-    /// Shows where the click was. Not a way to find the control again.
+    /// Shows where the pointer was. Not a way to find the control again.
     FallbackPosition {
         position: Point,
         secure_field_check: &'static str,
@@ -358,6 +407,21 @@ pub fn parameter_type(kind: ParameterType) -> &'static str {
         ParameterType::Time => "time",
         ParameterType::Choice => "choice",
         ParameterType::YesNo => "yes-no",
+    }
+}
+
+pub fn button(button: Button) -> &'static str {
+    match button {
+        Button::Main => "main",
+        Button::Right => "right",
+    }
+}
+
+pub fn cut_short(why: CutShort) -> &'static str {
+    match why {
+        CutShort::BrokeOff => "recording-broke-off",
+        CutShort::InputMissed => "input-missed",
+        CutShort::LeftWindow => "pointer-left-window",
     }
 }
 

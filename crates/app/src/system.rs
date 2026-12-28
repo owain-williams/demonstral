@@ -24,7 +24,7 @@ pub struct Watch {
     pub check: Check,
     pub camera: Camera,
     pub focus: FocusWatch,
-    /// Clicks are observed until this is dropped.
+    /// The mouse is observed until this is dropped.
     pub observer: Box<dyn Observing>,
 }
 
@@ -34,7 +34,7 @@ pub struct Camera {
     pub take: Box<dyn FnMut() -> Result<Shot, NoShot> + Send>,
     /// To be made after each one, before it is used.
     pub check: Check,
-    /// When the oldest press was that is still to be passed on. Never waits.
+    /// When the oldest press or scroll was that is still to be passed on. Never waits.
     pub waiting: Box<dyn Fn() -> Option<Instant> + Send>,
 }
 
@@ -63,7 +63,7 @@ impl Focusing for Guard {
 }
 
 pub trait Observing {
-    /// Clicks that would be lost if observing ended now. Never waits.
+    /// Input that would be lost if observing ended now. Never waits.
     fn unfinished(&self) -> Vec<Missed>;
 }
 
@@ -83,7 +83,7 @@ pub trait System: Send + Sync {
     fn windows(&self) -> Vec<AppWindow>;
     /// Outlines an area of the screen until the result is dropped. Main thread only.
     fn outline(&self, frame: Frame, color: [f64; 3]) -> Option<Box<dyn Any>>;
-    /// Starts to observe clicks in this window, and prepares to guard its recording and to take
+    /// Starts to observe the mouse in this window, and prepares to guard its recording and to take
     /// screenshots of it. Only for
     /// a recording that the user has started.
     fn watch(&self, window: &AppWindow, handler: Handler) -> Watch;
@@ -152,7 +152,7 @@ pub mod fake {
         time::Instant,
     };
 
-    use demonstral_engine::{Mapping, Scope, ScreenPoint};
+    use demonstral_engine::{Button, Mapping, Scope, ScreenPoint};
     use demonstral_platform::{Found, Input};
     use demonstral_policy::App;
 
@@ -242,12 +242,15 @@ pub mod fake {
             };
             self.input(Input::Down {
                 at,
+                point: ScreenPoint { x: 31., y: 100. },
+                button: Button::Main,
+                is_second: false,
                 look: &mut look,
             });
             self.input(Input::Up {
                 pressed_at: at,
                 at,
-                is_click: true,
+                open_until: at,
             });
             was_seen
         }
