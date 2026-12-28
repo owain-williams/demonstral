@@ -55,6 +55,16 @@ A separate native app with made-up content, for testing capture:
 
 [`fixture/README.md`](fixture/README.md) lists each control and the situation it tests.
 
+## Capture probe
+
+A developer tool that tries the macOS capture APIs on the fixture. It is a Cargo example and is not part of the app:
+
+```sh
+cargo run -p demonstral-platform --example probe -- "Fixture Controls"
+```
+
+[`docs/capture-trial.md`](docs/capture-trial.md) explains how to run it, what it found and which APIs capture will use.
+
 ## Layout
 
 | Crate | Responsibility |
