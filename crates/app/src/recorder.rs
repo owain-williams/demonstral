@@ -6,7 +6,7 @@
 //! suspends or resumes it. While the recording is paused, its results are only used to decide
 //! whether Resume is allowed. Screenshots are taken in the background too, see `sampling`.
 
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, thread, time::Duration};
 
 use demonstral_engine::{InvalidTransition, PauseReason, Scope, SessionState, SuspendReason};
 use demonstral_platform::AppWindow;
@@ -102,8 +102,11 @@ impl Recorder {
             // Fails only if it was stopped already.
             let _ = this.end(cx);
             this.observer = None;
-            // GPUI gives the returned future only a moment, so wait for the disk here.
-            this.live.save();
+            // GPUI gives the returned future only a moment, so wait here. Encoding and writing
+            // still happen on another thread, as they do everywhere else.
+            thread::scope(|scope| {
+                scope.spawn(|| this.live.save());
+            });
             async {}
         });
         Self {

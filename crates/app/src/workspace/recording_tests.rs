@@ -1004,3 +1004,21 @@ fn a_click_without_screenshots_says_why(cx: &mut TestAppContext) {
     let none = Image::Unavailable(NoImage::SystemTooOld);
     assert_eq!((click.before, click.after), (none, none));
 }
+
+#[gpui::test]
+fn quitting_waits_until_the_last_click_and_its_image_are_saved(cx: &mut TestAppContext) {
+    let mut cx = cx.new_app();
+    let test = Test::started(&mut cx);
+    test.wait(1200);
+    test.press(approve());
+    assert_eq!(test.status().steps, 0, "it still waits for its image");
+    cx.quit();
+    let session = test.session();
+    assert_eq!(session.summary.state, SessionState::Review);
+    assert!(session.missing_assets.is_empty());
+    let clicks = test.clicks();
+    assert_eq!(clicks.len(), 1);
+    assert!(matches!(clicks[0].1.before, Image::Captured(_)));
+    assert_eq!(clicks[0].1.after, Image::Unavailable(NoImage::Stopped));
+    assert_eq!(test.assets(), 1);
+}
