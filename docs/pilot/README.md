@@ -19,7 +19,7 @@ Everything a person needs to run the three pilots in the same way, and to compar
 - **No payments and no bookings.** Nothing in a scenario costs money. If anything asks for payment details, press Stop and delete the recording.
 - **You share the bundle, not Demonstral.** Demonstral never sends anything. Giving files to an agent is your own action, and they then leave your Mac if the agent runs elsewhere. Do it only after the export has passed the [privacy review](#3-review-the-export-for-privacy).
 - **Explain nothing to the agent.** It gets one prompt and one set of files. Do not answer its questions about the workflow.
-- **Record what happens.** Failures count as results. Do not repeat a run to get a better score.
+- **Record what happens.** Failures count as results. Do not repeat a run to get a better score. [Record](#1-record) says when a recording may be made again.
 
 ## Before you start
 
@@ -40,7 +40,17 @@ Everything a person needs to run the three pilots in the same way, and to compar
 
 ### 1. Record
 
-Follow "Set up" and "Record" in the scenario. If something else happens than it describes, delete the recording and start again. This is the only reason to start again, and it has to come before an agent has seen anything.
+Follow "Set up" and "Record" in the scenario. If something else happens than it describes, what to do depends on the cause:
+
+| Cause | Example | What to do |
+|---|---|---|
+| **You or the surroundings** | A wrong click, a notification, a changed page | Delete the recording and start again |
+| **Demonstral,** and something that should not be recorded may have been | The panel does not say Suspended or Paused when it should | Press Stop, and do not export or share this recording. Note the failure, delete the recording, and start again once. If it happens again, stop: the scenario has failed |
+| **Demonstral,** in any other way | A step or an image is missing, or recording does not resume | Note the failure and go on with this recording if every step of the answer key can still be carried out. A missing step may be added by hand, which the export then says. Otherwise start again once, as above |
+
+If you cannot tell, treat it as a failure of Demonstral.
+
+**Note every attempt on the sheet,** under "Recording, review or export", also those you delete: what happened, the cause, and whether you went on or started again. Describe it without copying anything private. Start again only for these reasons, and never after an agent has seen anything.
 
 ### 2. Review and export
 

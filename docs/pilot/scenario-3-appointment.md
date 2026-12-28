@@ -43,7 +43,7 @@ In the menus, click once to open and once on the item. Do not hold the button do
 4. Date: choose **Wednesday 3 March 2027**.
 5. Time: click **11:30**.
 6. Click **Review booking**, and wait 3 seconds.
-7. **Press Pause on the panel**, and check that it says Paused.
+7. **Press Pause on the panel**, and check that it says Paused. If it does not, do not open the next page: press Stop, and go on as the [README](README.md#1-record) says for a failure of Demonstral.
 8. Click **Continue to sensitive page**. Enter nothing. Wait 5 seconds, and click **Back**.
 9. Click the title bar of Fixture Appointment, press Resume on the panel, and check that it says Recording.
 10. Press Stop. Never click Finish demo.

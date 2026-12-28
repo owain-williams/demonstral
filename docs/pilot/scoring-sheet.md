@@ -84,7 +84,7 @@ Copy the IDs from the answer key. Add or remove rows as needed, but keep the fix
 
 Without real personal data. Write "None" if there is nothing.
 
-- **Recording, review or export:**
+- **Recording, review or export,** with every attempt, also deleted ones, its cause, and whether it went on or was started again:
 - **Privacy review:**
 - **Agent runs, including repeated ones:**
 - **Items that got 0, and why:**

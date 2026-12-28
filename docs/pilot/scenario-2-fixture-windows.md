@@ -45,7 +45,7 @@ Fixed before the recording. Every part in **bold** is needed for the mark.
 7. Click into the field **Note** and type `Synthetic note`. Do not press Tab: it would go to the secure field.
 8. Click **Save note**, wait 3 seconds, and press Stop on the panel.
 
-If the panel does not change as described, note it on the sheet as a failure of the recording.
+If the panel does not change as described, that is a failure of Demonstral. Go on as the [README](README.md#1-record) says: if it does not say Suspended in step 5, press Stop and do not export this recording.
 
 ## Review
 
