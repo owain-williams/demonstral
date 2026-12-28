@@ -32,10 +32,9 @@ pub fn on_screen_windows() -> Vec<Window> {
     list(CGWindowListOption::OptionOnScreenOnly)
 }
 
-/// Whether a window still exists, even if it is not on screen.
-pub fn exists(id: u32, pid: i32) -> bool {
-    let windows = list(CGWindowListOption::OptionAll);
-    windows.iter().any(|w| (w.id, w.pid) == (id, pid))
+/// Every window, in no particular order, including those that are not on screen.
+pub fn all_windows() -> Vec<Window> {
+    list(CGWindowListOption::OptionAll)
 }
 
 fn list(which: CGWindowListOption) -> Vec<Window> {

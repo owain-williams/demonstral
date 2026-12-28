@@ -176,15 +176,21 @@ impl Element {
         None
     }
 
+    /// This application's windows, including minimised ones.
+    pub fn windows(&self) -> Result<Vec<Self>, AXError> {
+        let windows = self.copy::<CFArray>(Attribute::Windows)?;
+        // SAFETY: AXWindows is an array of elements.
+        let windows = unsafe { windows.cast_unchecked::<AXUIElement>() };
+        Ok(windows.iter().map(Self::new).collect())
+    }
+
     /// This application's window with the given frame. There is no public call from a window
     /// ID to an element, so anything but exactly one match is `None`.
     pub fn window_with_frame(&self, frame: CGRect) -> Option<Self> {
-        let windows = self.copy::<CFArray>(Attribute::Windows).ok()?;
-        // SAFETY: AXWindows is an array of elements.
-        let windows = unsafe { windows.cast_unchecked::<AXUIElement>() };
-        let mut matching = windows
-            .iter()
-            .map(Self::new)
+        let mut matching = self
+            .windows()
+            .ok()?
+            .into_iter()
             .filter(|window| window.frame() == Some(frame));
         let window = matching.next()?;
         matching.next().is_none().then_some(window)
