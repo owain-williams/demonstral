@@ -140,8 +140,9 @@ pub struct Frames {
     /// At most one of these two is there, because whatever begins ends what is waiting.
     ongoing: Option<Ongoing>,
     awaiting: Option<Awaiting>,
-    /// When interactions were missed. This can be reported before one that came earlier.
-    missed: Vec<u64>,
+    /// From when until when interactions were missed. This can be reported before one that came
+    /// earlier.
+    missed: Vec<(u64, u64)>,
 }
 
 impl Frames {
@@ -266,7 +267,7 @@ impl Frames {
             open_until_ms = ended_ms + repeat_ms + REPORTED;
             Gesture::Click
         };
-        self.wait_for_result(at_ms, pressed, begun, gesture, ended_ms, open_until_ms)
+        self.wait_for_result(pressed, begun, gesture, ended_ms, open_until_ms)
     }
 
     /// The pointer was moved far enough since the press at `at_ms` for this to be a drag.
@@ -312,7 +313,7 @@ impl Frames {
             end_ms: ended_ms,
             is_complete: true,
         };
-        self.wait_for_result(at_ms, ongoing.pressed, ongoing.begun, gesture, ended_ms, 0)
+        self.wait_for_result(ongoing.pressed, ongoing.begun, gesture, ended_ms, 0)
     }
 
     /// Adds to the scrolling that began at `at_ms`. False if that has ended, so that this is
@@ -345,14 +346,11 @@ impl Frames {
             end_ms: seen_ms,
             is_complete: true,
         };
-        let at_ms = ongoing.pressed.at_ms;
-        self.wait_for_result(at_ms, ongoing.pressed, ongoing.begun, gesture, seen_ms, 0)
+        self.wait_for_result(ongoing.pressed, ongoing.begun, gesture, seen_ms, 0)
     }
 
-    /// `last_ms` is the last press or start of scrolling that it consists of.
     fn wait_for_result(
         &mut self,
-        last_ms: u64,
         pressed: Pressed,
         begun: Begun,
         gesture: Gesture,
@@ -369,8 +367,9 @@ impl Frames {
             after: None,
         });
         self.look_for_settled();
-        self.missed.retain(|missed| *missed > last_ms);
-        let missed = self.missed.iter().min().copied()?;
+        // What was missed before the end changes nothing about what is seen after it.
+        self.missed.retain(|(_, until_ms)| *until_ms > ended_ms);
+        let (missed, _) = self.missed.iter().min().copied()?;
         self.finish_waiting(missed)
     }
 
@@ -398,11 +397,18 @@ impl Frames {
 
     /// Interactions may have been missed between these times.
     pub fn missed(&mut self, from_ms: u64, until_ms: u64) -> Option<Finished> {
-        if !self.missed.contains(&from_ms) {
-            self.missed.push(from_ms);
+        if !self.missed.contains(&(from_ms, until_ms)) {
+            self.missed.push((from_ms, until_ms));
         }
         if let Some(ongoing) = &mut self.ongoing {
             ongoing.is_missed |= (from_ms..=until_ms).contains(&ongoing.pressed.at_ms);
+        }
+        if self
+            .awaiting
+            .as_ref()
+            .is_some_and(|awaiting| until_ms <= awaiting.ended_ms)
+        {
+            return None;
         }
         self.finish_waiting(from_ms)
     }
@@ -928,6 +934,37 @@ mod tests {
             panic!("{finished:?}");
         };
         assert_eq!((path.start.x, path.end.x), (1.0, 90.0));
+    }
+
+    /// Such as a press of the other button, or a stray scroll.
+    #[test]
+    fn what_was_missed_during_a_gesture_does_not_cost_its_image() {
+        let missed_until = |until, is_late: bool| {
+            let mut frames = Frames::default();
+            hold(&mut frames, 1000, None);
+            frames.drag(1000, 1500, Point { x: 50.0, y: 1.0 });
+            if !is_late {
+                assert_eq!(frames.missed(2000, until), None);
+            }
+            let mut finished = frames.end_drag(1000, 3000);
+            if is_late {
+                finished = frames.missed(2000, until);
+            }
+            sample(&mut frames, &[(3100, 2), (3600, 2)]);
+            shown(&finished.or_else(|| frames.settle(5000)).unwrap().after)
+        };
+        for is_late in [false, true] {
+            assert_eq!(missed_until(2000, is_late), Ok(2));
+            // Something may have been done after the release as well.
+            let none = Err(NoImage::NextInteraction);
+            assert_eq!(missed_until(3050, is_late), none);
+        }
+
+        let mut frames = Frames::default();
+        scroll(&mut frames, &[1000, 1400, 1800]);
+        assert_eq!(frames.missed(1500, 1500), None);
+        sample(&mut frames, &[(1900, 2), (2400, 2)]);
+        assert_eq!(shown(&frames.settle(3000).unwrap().after), Ok(2));
     }
 
     fn down(distance: u64) -> Extent {

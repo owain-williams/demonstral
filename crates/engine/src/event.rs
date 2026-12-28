@@ -175,7 +175,7 @@ impl DragPath {
         let points: Vec<_> = self.points().collect();
         let least = points
             .windows(3)
-            .map(|near| area(near[0], near[1], near[2]))
+            .map(|near| detour(near[0], near[1], near[2]))
             .enumerate()
             .min_by(|(_, a), (_, b)| a.total_cmp(b));
         if let Some((index, _)) = least {
@@ -192,9 +192,17 @@ impl DragPath {
     }
 }
 
-/// Twice the area of a triangle.
-fn area(a: Point, b: Point, c: Point) -> f64 {
-    ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs()
+/// How far `via` is from the straight line between its neighbours, which ends at both. So a
+/// place where the pointer turned back counts, even if it did so along the same line.
+fn detour(from: Point, via: Point, to: Point) -> f64 {
+    let (x, y) = (to.x - from.x, to.y - from.y);
+    let length = x * x + y * y;
+    let along = if length > 0.0 {
+        (((via.x - from.x) * x + (via.y - from.y) * y) / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (via.x - from.x - along * x).hypot(via.y - from.y - along * y)
 }
 
 /// Where an interaction happened.
@@ -517,6 +525,27 @@ mod tests {
             }
         );
         assert!(points.contains(&corner));
+    }
+
+    #[test]
+    fn a_long_path_keeps_where_it_turned_back_along_the_same_line() {
+        // Level, and at an angle.
+        for slope in [0.0, 0.3] {
+            let at = |x: i32| Point {
+                x: f64::from(x),
+                y: 40.0 + f64::from(x) * slope,
+            };
+            let mut path = DragPath::new(at(0), at(5));
+            let out = (2..=100).map(|step| step * 5);
+            let back = (0..100).rev().map(|step| step * 5);
+            for x in out.chain(back) {
+                path.extend(at(x));
+            }
+            let points: Vec<_> = path.points().collect();
+            assert_eq!(points.len(), DragPath::MOST_POINTS);
+            assert_eq!((points[0], points[63]), (at(0), at(0)));
+            assert!(points.contains(&at(500)), "{points:?}");
+        }
     }
 
     #[test]
