@@ -180,7 +180,7 @@ In the step list, Up, Down, Home and End select a step. With the evidence focuse
 
 Every step that either one affects returns to "Needs review", also if it was excluded. As with deleting, copies in backups and traces for disk forensics can remain.
 
-The new image is saved first. The change then takes effect when `workflow.json` is replaced, which lists what is left to do without the original text, until the old image is removed and the journal has been rewritten. If a crash comes before that point, the step still shows the original. If it comes after, the rest is done the next time the library or the session is opened, and if that fails, the session says that the original may still be there.
+The new image is saved first. The change then takes effect when `workflow.json` is replaced, which lists what is left to do without the original text, until the old image is removed and the journal has been rewritten. If a crash comes before that point, the step still shows the original. If it comes after, the rest is done the next time the library or the session is opened, and if that fails, the session says that the original may still be there. If the recording ended with a record that was cut short, what was left of its content is dropped as well, because it could hold the same text.
 
 ### Deleting a step
 

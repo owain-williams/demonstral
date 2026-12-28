@@ -280,9 +280,13 @@ impl Sink for NoSink {
     }
 }
 
+/// What is left of a last record that was cut short: enough to still report it.
+const CUT_SHORT: &[u8] = b"{";
+
 /// Carries out a removal in the journal file, in one step. `assets` are the ones that remain,
-/// new ones included. Every record that is not affected keeps its exact bytes, including one that
-/// was cut short. The caller holds the lock of the old journal, and must also hold the returned
+/// new ones included. Every whole record that is not affected keeps its exact bytes. Of one that
+/// was cut short only the fact remains: it can hold the very text that is removed, and nobody can
+/// see or redact it. The caller holds the lock of the old journal, and must also hold the returned
 /// file for as long as it needs the lock.
 pub fn rewrite(dir: &Path, removal: &Removal, assets: &[Asset]) -> io::Result<File> {
     let old = fs::read(dir.join(JOURNAL_FILE))?;
@@ -313,7 +317,9 @@ pub fn rewrite(dir: &Path, removal: &Removal, assets: &[Asset]) -> io::Result<Fi
                 listed.insert(asset.id);
                 new.extend(line);
             }
-            _ => new.extend(line),
+            Some(_) => new.extend(line),
+            // Only the last one, or the journal would have been refused as damaged.
+            None => new.extend(CUT_SHORT),
         }
         if is_whole {
             end = new.len();

@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, thread, time::Duration};
 
 use demonstral_engine::{
-    Action, Click, Frame, Image, Label, LabelSource, Mapping, NoImage, PauseReason, Scope,
+    Action, Click, Event, Frame, Image, Label, LabelSource, Mapping, NoImage, PauseReason, Scope,
     ScreenPoint, Shot, SuspendReason, Target, WindowContext,
 };
 use demonstral_model::{ApprovalGate, AssetId, Decision, EventId};
@@ -1147,4 +1147,62 @@ fn an_image_that_cannot_be_read_is_not_redacted() {
     let removed = store.remove(id, &session.workflow, removal);
     assert!(matches!(removed, Err(Error::Damaged(_))));
     assert_eq!(snapshot(root.path()), before);
+}
+
+#[test]
+fn a_record_that_was_cut_short_does_not_keep_what_was_removed() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let redact_text: fn(&mut Session) -> Removal = |session| {
+        let label = CapturedText::Label;
+        session.redact_text(EventId(2), label, "").unwrap()
+    };
+    let redact_image: fn(&mut Session) -> Removal =
+        |session| session.redact_image(AssetId(1), private_area()).unwrap().1;
+    let whole = serde_json::to_string(&journal::Record::Event(Event {
+        id: EventId(4),
+        at_ms: 4,
+        action: click(
+            SECRET,
+            SECRET,
+            Image::Unavailable(NoImage::NotInTime),
+            Image::Unavailable(NoImage::NotInTime),
+        ),
+        evidence: Vec::new(),
+        redacted: Vec::new(),
+    }))
+    .unwrap();
+    let after_secret = whole.rfind(SECRET).unwrap() + SECRET.len();
+    // Cut short after the secret, or only without its newline.
+    for tail in [&whole[..after_secret], &whole] {
+        for (remove, is_text) in [(redact_text, true), (redact_image, false)] {
+            let id = session_with_private_image(&store, false);
+            let path = store.dir(id).join(JOURNAL_FILE);
+            let mut journal = OpenOptions::new().append(true).open(&path).unwrap();
+            journal.write_all(tail.as_bytes()).unwrap();
+            drop(journal);
+
+            let mut session = store.open(id).unwrap();
+            assert_eq!(session.journal.events.len(), 3);
+            let removal = remove(&mut session);
+            store.remove(id, &session.workflow, removal).unwrap();
+            let left = fs::read_to_string(&path).unwrap();
+            assert!(left.ends_with("\n{"));
+            // Redacting the label removes the secret everywhere.
+            if is_text {
+                assert!(!contains_secret(&store, id));
+            }
+
+            // It is still reported, and another removal changes nothing about that.
+            let mut session = store.open(id).unwrap();
+            assert!(session.journal.ignored_last_record);
+            assert_eq!(session.journal.events.len(), 3);
+            let removal = session.delete_step(StepId(1));
+            store.remove(id, &session.workflow, removal).unwrap();
+            let session = store.open(id).unwrap();
+            assert!(session.journal.ignored_last_record);
+            assert_eq!(session.journal.events.len(), 2);
+        }
+    }
 }
