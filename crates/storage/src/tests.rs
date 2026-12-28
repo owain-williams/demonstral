@@ -289,6 +289,66 @@ fn a_live_recording_is_left_alone() {
 }
 
 #[test]
+fn changes_are_refused_while_someone_else_holds_the_session() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = ready_session(&store);
+    // As a recording does just before it saves that it has started.
+    let journal = File::open(store.dir(id).join(JOURNAL_FILE)).unwrap();
+    journal::lock(&journal).unwrap();
+    let before = snapshot(root.path());
+
+    let transition = store.transition(id, SessionAction::BackToDraft);
+    assert!(matches!(transition, Err(Error::InUse)));
+    let edit = store.save_workflow(id, &Workflow::default());
+    assert!(matches!(edit, Err(Error::InUse)));
+    assert_eq!(snapshot(root.path()), before);
+
+    drop(journal);
+    store.transition(id, SessionAction::BackToDraft).unwrap();
+}
+
+#[test]
+fn a_concurrent_edit_cannot_undo_the_start_of_a_recording() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    for _ in 0..10 {
+        let id = ready_session(&store);
+        let recording = thread::scope(|scope| {
+            // Saves until the recording holds the session.
+            let editor = scope.spawn(|| {
+                while !matches!(
+                    store.save_workflow(id, &Workflow::default()),
+                    Err(Error::InUse)
+                ) {}
+            });
+            let recording = loop {
+                match store.start_recording(id) {
+                    Err(Error::InUse) => thread::yield_now(),
+                    result => break result.unwrap(),
+                }
+            };
+            editor.join().unwrap();
+            recording
+        });
+        let saved = SessionRecord::read(&store.dir(id)).unwrap();
+        assert_eq!(saved.state, SessionState::Recording);
+        recording.finish().unwrap();
+    }
+}
+
+#[test]
+fn recording_never_starts_on_top_of_earlier_events() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = ready_session(&store);
+    fs::write(store.dir(id).join(JOURNAL_FILE), "{}\n").unwrap();
+    let before = snapshot(root.path());
+    assert!(matches!(store.start_recording(id), Err(Error::Damaged(_))));
+    assert_eq!(snapshot(root.path()), before);
+}
+
+#[test]
 fn an_abandoned_recording_is_interrupted_and_stays_so() {
     let root = tempfile::tempdir().unwrap();
     let store = SessionStore::new(root.path());

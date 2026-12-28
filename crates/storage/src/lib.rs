@@ -197,17 +197,20 @@ impl SessionStore {
     }
 
     /// Reads a session in full. If its recording ended unexpectedly, marks it as
-    /// interrupted; nothing else is changed, and nothing at all if it is unreadable.
+    /// interrupted if the disk allows it; nothing else is changed, and nothing at all if
+    /// it is unreadable.
     pub fn open(&self, id: SessionId) -> Result<Session> {
         let dir = self.dir(id);
         let (record, liveness) = read_record(&dir)?;
-        if liveness == Liveness::Live {
+        if matches!(liveness, Liveness::Live) {
             return Err(Error::InUse);
         }
         let workflow = document::read_workflow(&dir)?;
         let journal = Journal::read(&dir, record.interruption.is_some())?;
-        if liveness == Liveness::Abandoned {
-            record.write(&dir)?;
+        if let Liveness::Abandoned(_lock) = &liveness {
+            // Best effort: a full disk must not hide what was saved. If this fails, the
+            // session is recognised as interrupted again the next time it is read.
+            let _ = record.write(&dir);
         }
         Ok(Session {
             id,
@@ -224,7 +227,7 @@ impl SessionStore {
     /// allowed changes nothing. Recording itself goes through `start_recording`.
     pub fn transition(&self, id: SessionId, action: SessionAction) -> Result<()> {
         let dir = self.dir(id);
-        let record = read_idle_record(&dir)?;
+        let (_lock, record) = lock_record(&dir)?;
         let next = record.after(action)?;
         if next.state.is_active() {
             return Err(Error::WrongTime(record.state));
@@ -236,7 +239,7 @@ impl SessionStore {
     /// session goes back to review.
     pub fn save_workflow(&self, id: SessionId, workflow: &Workflow) -> Result<()> {
         let dir = self.dir(id);
-        let mut record = read_idle_record(&dir)?;
+        let (_lock, mut record) = lock_record(&dir)?;
         // Refuses to replace a damaged or newer document.
         document::read_workflow(&dir)?;
         if record.state == SessionState::Completed {
@@ -272,14 +275,14 @@ impl SessionStore {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Liveness {
     /// Not being recorded.
     Idle,
     /// Being recorded now.
     Live,
-    /// Saved as being recorded, but nothing is recording it.
-    Abandoned,
+    /// Saved as being recorded, but nothing is recording it. While the file is held,
+    /// no other part of Demonstral can change the session.
+    Abandoned(File),
 }
 
 /// Reads a session's record. An abandoned recording is returned as interrupted, which
@@ -289,7 +292,7 @@ fn read_record(dir: &Path) -> Result<(SessionRecord, Liveness)> {
     if !record.state.is_active() {
         return Ok((record, Liveness::Idle));
     }
-    let journal = File::open(dir.join(JOURNAL_FILE)).doing("open the recorded events")?;
+    let journal = open_journal(dir)?;
     match journal.try_lock_shared() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Ok((record, Liveness::Live)),
@@ -302,6 +305,29 @@ fn read_record(dir: &Path) -> Result<(SessionRecord, Liveness)> {
     if !record.state.is_active() {
         return Ok((record, Liveness::Idle));
     }
+    let interrupted = interrupted(&record, &journal)?;
+    Ok((interrupted, Liveness::Abandoned(journal)))
+}
+
+/// Locks a session that is not being recorded, then reads its record. Hold the file
+/// until every change is written, so that no recording can start in between.
+fn lock_record(dir: &Path) -> Result<(File, SessionRecord)> {
+    let journal = open_journal(dir)?;
+    journal::lock(&journal)?;
+    let mut record = SessionRecord::read(dir)?;
+    if record.state.is_active() {
+        // A live recording would hold the lock.
+        record = interrupted(&record, &journal)?;
+    }
+    Ok((journal, record))
+}
+
+fn open_journal(dir: &Path) -> Result<File> {
+    File::open(dir.join(JOURNAL_FILE)).doing("open the recorded events")
+}
+
+/// The record of an abandoned recording, marked as interrupted.
+fn interrupted(record: &SessionRecord, journal: &File) -> Result<SessionRecord> {
     let mut interrupted = record.after(SessionAction::Interrupt(Interruption::UnexpectedExit))?;
     // The last saved event is the last change, not the moment we noticed.
     let last_event = journal
@@ -309,14 +335,7 @@ fn read_record(dir: &Path) -> Result<(SessionRecord, Liveness)> {
         .and_then(|metadata| metadata.modified())
         .map_or(0, to_ms);
     interrupted.modified_at_ms = record.modified_at_ms.max(last_event);
-    Ok((interrupted, Liveness::Abandoned))
-}
-
-fn read_idle_record(dir: &Path) -> Result<SessionRecord> {
-    match read_record(dir)? {
-        (_, Liveness::Live) => Err(Error::InUse),
-        (record, _) => Ok(record),
-    }
+    Ok(interrupted)
 }
 
 fn summary(record: &SessionRecord) -> Summary {

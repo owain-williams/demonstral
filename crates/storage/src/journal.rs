@@ -182,6 +182,10 @@ impl JournalWriter {
         })
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
     /// Returns once the record is durable.
     pub fn append(&mut self, record: &Record) -> io::Result<()> {
         let mut line = serde_json::to_vec(record)?;
@@ -216,7 +220,8 @@ impl Sink for NoSink {
     }
 }
 
-/// Locks a journal, or fails with `InUse` if a recording holds it.
+/// Locks a journal, or fails with `InUse` if a recording or another change
+/// holds it.
 pub fn lock(file: &File) -> Result<()> {
     match file.try_lock() {
         Ok(()) => Ok(()),

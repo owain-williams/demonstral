@@ -19,7 +19,8 @@ pub enum Error {
         found: u32,
         supported: u32,
     },
-    /// Another part of Demonstral, or another copy of it, is recording this session.
+    /// Another part of Demonstral, or another copy of it, is recording or changing this
+    /// session.
     InUse,
     NameRequired,
     InvalidTransition(InvalidTransition),
@@ -37,7 +38,7 @@ impl fmt::Display for Error {
                 "It was saved by a newer version of Demonstral (format {found}; this version \
                  reads up to {supported}). Update Demonstral to open it."
             ),
-            Self::InUse => f.write_str("It is being recorded at the moment."),
+            Self::InUse => f.write_str("It is being recorded or changed at the moment."),
             Self::NameRequired => f.write_str("Enter a name."),
             Self::InvalidTransition(error) => error.fmt(f),
             Self::WrongTime(state) => {

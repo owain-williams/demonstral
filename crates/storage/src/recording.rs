@@ -10,7 +10,7 @@ use crate::{
     document::SessionRecord,
     error::{Error, Result, While},
     files,
-    journal::{Asset, JournalWriter, Record},
+    journal::{Asset, JOURNAL_FILE, JournalWriter, Record},
 };
 
 /// The only way to add events to a session. Holds the session's lock, so there is at
@@ -33,6 +33,12 @@ impl Recording {
     pub(crate) fn start(dir: PathBuf) -> Result<Self> {
         let journal = JournalWriter::open(&dir)?;
         let record = SessionRecord::read(&dir)?.after(SessionAction::Start)?;
+        // Event IDs start at 1, so adding to earlier records would make them unreadable.
+        if !journal.is_empty() {
+            return Err(Error::Damaged(format!(
+                "{JOURNAL_FILE} already has recorded events"
+            )));
+        }
         record.write(&dir)?;
         Ok(Self {
             dir,
@@ -251,13 +257,20 @@ mod tests {
         let dir = recording.dir.clone();
         fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
         assert!(recording.transition(SessionAction::Pause).is_err());
-        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
         assert!(recording.append(2, checkpoint(), vec![]).is_err());
         drop(recording);
 
-        // Not even the interruption could be written, but it is still recognised.
-        let session = store.open(id).unwrap();
-        assert_eq!(session.journal.events.len(), 1);
-        assert_eq!(session.summary.state, SessionState::Interrupted);
+        // Not even the interruption could be written, but it is recognised and the saved
+        // event is readable, both while the folder is still unwritable and afterwards.
+        for (mode, saved_state) in [
+            (0o500, SessionState::Recording),
+            (0o700, SessionState::Interrupted),
+        ] {
+            fs::set_permissions(&dir, Permissions::from_mode(mode)).unwrap();
+            let session = store.open(id).unwrap();
+            assert_eq!(session.journal.events.len(), 1);
+            assert_eq!(session.summary.state, SessionState::Interrupted);
+            assert_eq!(SessionRecord::read(&dir).unwrap().state, saved_state);
+        }
     }
 }
