@@ -1403,3 +1403,37 @@ fn undo_brings_back_nothing_that_was_redacted_or_deleted(cx: &mut TestAppContext
     assert_eq!(step.authored().instruction, "Click “Submit” (button)");
     assert_eq!(fixture.decisions(), [Decision::NeedsReview; 2]);
 }
+
+#[gpui::test]
+fn undo_waits_while_a_replacement_is_being_typed(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let (_, cx) = fixture.open(cx);
+    click("combine-next", cx);
+    click("step-1", cx);
+    wait_for_save(cx);
+    let before = fixture.workflow();
+    assert!(is_shown("undo", cx));
+
+    click("redact-text-label", cx);
+    cx.simulate_input("Submti");
+    assert!(!is_shown("undo", cx));
+    press("cmd-z", cx);
+    wait_for_save(cx);
+    assert!(is_shown("field-replacement", cx));
+    assert_eq!(fixture.workflow(), before);
+
+    // What was typed is still there, and is what gets applied.
+    press("backspace", cx);
+    press("backspace", cx);
+    cx.simulate_input("it");
+    click("apply-text", cx);
+    cx.simulate_prompt_answer("Replace text");
+    cx.run_until_parked();
+    let instruction = fixture.step(1).authored().instruction.clone();
+    assert_eq!(instruction, "Click “Submit” (button)");
+
+    // It can be undone again as soon as the form is gone.
+    click("undo", cx);
+    wait_for_save(cx);
+    assert_eq!(outline(&fixture).len(), 3);
+}

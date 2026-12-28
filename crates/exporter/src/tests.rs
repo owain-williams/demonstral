@@ -813,3 +813,25 @@ fn the_authored_order_is_exported_with_its_recorded_sources() {
         assert!(markdown.contains(part), "{part}");
     }
 }
+
+#[test]
+fn a_combined_step_around_another_counts_as_a_changed_order() {
+    const CHANGED: &str = "A person changed the order of the steps";
+    let fixture = five_steps();
+    fixture.finish_review();
+    let bundle = fixture.export("recorded-order").unwrap();
+    assert!(!markdown(&bundle).contains(CHANGED));
+
+    // Events 1 and 3, then 2: the first event of each step is still in order.
+    fixture.edit(|workflow| {
+        let id: Vec<_> = workflow.steps().iter().map(|step| step.id).collect();
+        assert!(workflow.move_step(id[2], 1));
+        workflow.combine(id[0], id[2]).unwrap();
+    });
+    fixture.finish_review();
+    let bundle = fixture.export("changed-order").unwrap();
+    assert_sound(&bundle);
+    assert!(markdown(&bundle).contains(CHANGED));
+    let limitations = json(&bundle, "workflow.json")["limitations"].to_string();
+    assert!(limitations.contains(CHANGED));
+}

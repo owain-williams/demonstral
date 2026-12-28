@@ -398,9 +398,8 @@ fn recording(session: &Session, workflow: &Workflow) -> Recording {
 
 fn limitations(session: &Session, included: &[&model::Step]) -> Vec<String> {
     let mut limitations: Vec<String> = ALWAYS.map(String::from).into();
-    let recorded = included
-        .iter()
-        .filter_map(|step| step.source_events.first());
+    // All of them: a combined step can have events from before and after those of another.
+    let recorded = included.iter().flat_map(|step| &step.source_events);
     if !recorded.is_sorted() {
         limitations.push(
             "A person changed the order of the steps, so it is not the order in which they were \

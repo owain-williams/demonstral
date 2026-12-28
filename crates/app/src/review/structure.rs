@@ -144,9 +144,15 @@ impl Review {
         self.changed(cx);
     }
 
+    /// Not during a redaction: what was marked or typed for it would be lost, and an earlier change
+    /// reversed instead.
+    fn can_undo(&self) -> bool {
+        !self.has_marked_areas() && self.text_edit.is_none()
+    }
+
     /// Reverses the last change of this session that was not permanent.
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_marked_areas() {
+        if !self.can_undo() {
             return;
         }
         // The fields are made anew, so the focus has to go from the old one to the new.
@@ -218,7 +224,7 @@ impl Review {
     /// Only while there is something to undo.
     pub(super) fn undo_button(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let kind = self.session.history.last()?;
-        if self.has_marked_areas() {
+        if !self.can_undo() {
             return None;
         }
         let undo = cx.listener(|this, _, window, cx| this.undo(window, cx));
