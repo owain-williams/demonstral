@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. **A recording keeps only its timing so far: capturing clicks and screenshots, review and export are not implemented yet**. See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording, which also suspends itself when the chosen window is not safely in use. **A recording keeps only its timing so far: capturing clicks and screenshots, review and export are not implemented yet**. See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -70,11 +70,11 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 | Crate | Responsibility |
 |---|---|
 | `crates/model` | Editable workflow (goal and steps so far) and stable IDs |
-| `crates/policy` | Which apps and windows may be recorded |
+| `crates/policy` | Which apps and windows may be recorded, and when a recording must suspend |
 | `crates/engine` | Session state machine, what a recording accepts at any moment, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
 | `crates/exporter` | Deterministic, portable workflow bundles |
-| `crates/platform` | macOS adapter: permissions, the window list and the outline. The only place for capture code, of which there is none yet |
+| `crates/platform` | macOS adapter: permissions, the window list, the outline and the check of what surrounds the chosen window. The only place for capture code, of which there is none yet |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
 
@@ -94,7 +94,32 @@ Start recording opens a small panel that stays above other apps. It shows the st
 
 Pause and stop take effect in memory at once, and are then saved in the background. Anything observed before a pause or stop but delivered after it is dropped, even if recording has resumed by then. All that is kept of a pause is when it started and ended, and a generic reason.
 
-Closing the panel, closing the main window or quitting stops the recording and saves it for review. If saving fails, the recording ends as interrupted, the panel says why, and what was already saved can still be opened. Demonstral does not notice yet when the chosen window closes or a permission is turned off during a recording.
+Closing the panel, closing the main window or quitting stops the recording and saves it for review. If saving fails, the recording ends as interrupted, the panel says why, and what was already saved can still be opened.
+
+### Automatic suspension
+
+About ten times a second, Demonstral checks the permissions, whether the chosen window still exists and is the active one, whether a password field has focus in its app, and whether macOS is protecting what is typed. It asks only the chosen window's own app, and it keeps none of what it sees except a time and one of these reasons:
+
+| Reason | Goes on |
+|---|---|
+| Another window is active, including Demonstral's own | By itself, on return to the chosen window |
+| It cannot be confirmed which window is active, or a menu, sheet or dialog is open | By itself, on return to the chosen window |
+| A permission was turned off | After Resume |
+| The chosen window closed | After Resume, if the same window comes back |
+| A password field has focus | After Resume |
+| Some app has turned on secure input | After Resume |
+| The checks could not run, or none finished for a second | After Resume |
+
+Resume is refused, with the reason, while the reason still applies. If a reason that needs Resume appears while recording waits for the window, Resume is needed. A manual pause never ends by itself, and Pause also works while recording waits. Pressing Resume from another window makes it wait for the chosen one.
+
+A recording starts out suspended when Demonstral's own window is in front, until you go to the chosen window.
+
+Known limits:
+
+- **None of this has been tried with Accessibility allowed on a real Mac**, so far only with synthetic input. See AS-01 to AS-20 in the checklist.
+- Something shorter than the time between two checks can be missed. Capture, once it exists, has to make its own check for each interaction.
+- The chosen window is recognised by its position, because macOS offers no public way to match a window ID to its accessibility element. If two windows of an app are in exactly the same place, recording stays suspended until one is moved.
+- macOS may keep reporting an old permission status until Demonstral is reopened.
 
 ## Where sessions are kept
 

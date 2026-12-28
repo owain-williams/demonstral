@@ -2,7 +2,8 @@
 
 use std::{any::Any, sync::Arc};
 
-use demonstral_platform::{AppWindow, Frame, Outline, Permission};
+use demonstral_platform::{AppWindow, Frame, Outline, Permission, Watcher};
+use demonstral_policy::Surroundings;
 use demonstral_storage::{BlockedAppsStore, SessionStore};
 
 #[derive(Clone)]
@@ -12,7 +13,7 @@ pub struct Services {
     pub system: Arc<dyn System>,
 }
 
-/// What setting up a recording needs from macOS. There is deliberately nothing here that
+/// What setting up and guarding a recording needs from macOS. There is deliberately nothing here that
 /// observes input or reads a window's pixels.
 pub trait System: Send + Sync {
     fn is_granted(&self, permission: Permission) -> bool;
@@ -22,6 +23,20 @@ pub trait System: Send + Sync {
     fn windows(&self) -> Vec<AppWindow>;
     /// Outlines an area of the screen until the result is dropped. Main thread only.
     fn outline(&self, frame: Frame, color: [f64; 3]) -> Option<Box<dyn Any>>;
+    /// Prepares to watch over a window while it is recorded.
+    fn watch(&self, window: &AppWindow) -> Box<dyn Watch>;
+}
+
+/// Sees whether a window is safely in use.
+pub trait Watch: Send {
+    /// `None` if macOS cannot say. Can take a while, so call it in the background.
+    fn look(&mut self) -> Option<Surroundings>;
+}
+
+impl Watch for Watcher {
+    fn look(&mut self) -> Option<Surroundings> {
+        Watcher::look(self)
+    }
 }
 
 pub struct Mac;
@@ -42,6 +57,10 @@ impl System for Mac {
     fn outline(&self, frame: Frame, color: [f64; 3]) -> Option<Box<dyn Any>> {
         Some(Box::new(Outline::new(frame, color)?))
     }
+
+    fn watch(&self, window: &AppWindow) -> Box<dyn Watch> {
+        Box::new(Watcher::new(window))
+    }
 }
 
 #[cfg(test)]
@@ -51,20 +70,54 @@ pub mod fake {
         sync::{Mutex, MutexGuard},
     };
 
-    use demonstral_policy::App;
+    use demonstral_policy::{App, SecureFocus, WindowOwnership};
 
     use super::*;
 
     /// Reports whatever a test puts in it, and remembers what it was asked to do.
     #[derive(Default)]
-    pub struct FakeMac(Mutex<State>);
+    pub struct FakeMac(Arc<Mutex<State>>);
 
-    #[derive(Default)]
     pub struct State {
         pub granted: Vec<Permission>,
         pub requested: Vec<Permission>,
         pub windows: Vec<AppWindow>,
         pub outlines: Arc<Mutex<Vec<Frame>>>,
+        /// What a guard sees, apart from permissions. `None` when it cannot look.
+        pub surroundings: Option<Surroundings>,
+    }
+
+    /// The chosen window is in use, and nothing secret is being typed.
+    pub const SAFE: Surroundings = Surroundings {
+        has_permissions: true,
+        window_exists: true,
+        active_window: WindowOwnership::Selected,
+        secure_focus: SecureFocus::No,
+        secure_input: false,
+    };
+
+    impl Default for State {
+        fn default() -> Self {
+            Self {
+                granted: Vec::new(),
+                requested: Vec::new(),
+                windows: Vec::new(),
+                outlines: Arc::default(),
+                surroundings: Some(SAFE),
+            }
+        }
+    }
+
+    struct FakeWatch(Arc<Mutex<State>>);
+
+    impl Watch for FakeWatch {
+        fn look(&mut self) -> Option<Surroundings> {
+            let state = self.0.lock().unwrap();
+            Some(Surroundings {
+                has_permissions: state.granted.len() == Permission::ALL.len(),
+                ..state.surroundings?
+            })
+        }
     }
 
     impl FakeMac {
@@ -103,6 +156,10 @@ pub mod fake {
             let outlines = self.state().outlines.clone();
             outlines.lock().unwrap().push(frame);
             Some(Box::new(Shown(outlines, frame)))
+        }
+
+        fn watch(&self, _: &AppWindow) -> Box<dyn Watch> {
+            Box::new(FakeWatch(self.0.clone()))
         }
     }
 

@@ -2,16 +2,19 @@
 //!
 //! No capture is implemented yet, so a recording keeps only its timing. The adapter says
 //! so explicitly, so that the app never implies otherwise. What is here serves the setup
-//! screen: it reads permission
-//! status and the window list, and draws an outline. None of it observes input or reads
-//! a window's pixels.
+//! screen, which reads permission status and the window list and draws an outline, and the
+//! guard that suspends a recording when its window is not safely in use. None of it observes
+//! input or reads a window's pixels.
 
+pub mod accessibility;
 mod outline;
 mod permissions;
+mod watcher;
 mod windows;
 
 pub use outline::Outline;
 pub use permissions::{Permission, is_granted, request};
+pub use watcher::{Watcher, secure_input};
 pub use windows::{AppWindow, Frame, Window, app_windows, on_screen_windows};
 
 /// Whether this build can capture what the user does.
@@ -51,11 +54,13 @@ mod tests {
     }
 
     #[test]
-    fn what_setup_reads_starts_no_input_observer() {
+    fn what_setup_and_the_guard_read_starts_no_input_observer() {
         for permission in Permission::ALL {
             is_granted(permission);
         }
-        app_windows();
+        for window in app_windows().iter().take(1) {
+            Watcher::new(window).look();
+        }
         assert_eq!(own_event_taps(), 0);
     }
 

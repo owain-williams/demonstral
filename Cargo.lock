@@ -1059,6 +1059,7 @@ name = "demonstral-engine"
 version = "0.1.0"
 dependencies = [
  "demonstral-model",
+ "demonstral-policy",
  "serde",
 ]
 

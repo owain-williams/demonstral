@@ -29,17 +29,21 @@ pub struct Window {
 
 /// Windows now on screen, front to back.
 pub fn on_screen_windows() -> Vec<Window> {
-    list(CGWindowListOption::OptionOnScreenOnly)
+    list(CGWindowListOption::OptionOnScreenOnly).unwrap_or_default()
 }
 
-fn list(which: CGWindowListOption) -> Vec<Window> {
+/// Every window, on screen or not. `None` if macOS did not give a list, which must not be
+/// mistaken for there being no windows.
+pub(crate) fn all_windows() -> Option<Vec<Window>> {
+    list(CGWindowListOption::OptionAll)
+}
+
+fn list(which: CGWindowListOption) -> Option<Vec<Window>> {
     let options = which | CGWindowListOption::ExcludeDesktopElements;
-    let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
-        return Vec::new();
-    };
+    let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
     // SAFETY: the call is documented to return dictionaries with string keys.
     let list: &CFArray<CFDictionary<CFString, CFType>> = unsafe { list.cast_unchecked() };
-    list.iter().filter_map(|info| window(&info)).collect()
+    Some(list.iter().filter_map(|info| window(&info)).collect())
 }
 
 fn window(info: &CFDictionary<CFString, CFType>) -> Option<Window> {
@@ -97,7 +101,8 @@ pub fn app_windows() -> Vec<AppWindow> {
     let own = std::process::id() as i32;
     autoreleasepool(|_| {
         // In no particular order.
-        list(CGWindowListOption::OptionAll)
+        all_windows()
+            .unwrap_or_default()
             .into_iter()
             .filter(|window| {
                 window.pid != own

@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+pub use demonstral_policy::SuspendReason;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,19 +31,6 @@ pub enum PauseReason {
     Manual,
     /// Demonstral stopped capturing by itself.
     Suspended(SuspendReason),
-}
-
-/// Why Demonstral suspended capture. Deliberately generic: it never describes the
-/// window or content that caused it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SuspendReason {
-    OutsideScope,
-    UnknownWindow,
-    PermissionLost,
-    WindowClosed,
-    SecureField,
-    SecureInput,
 }
 
 /// Why a recording ended unexpectedly.
@@ -84,6 +72,18 @@ impl SessionState {
             (S::Ready, A::Start) | (S::Paused(_), A::Resume) => S::Recording,
             (S::Recording, A::Pause) => S::Paused(PauseReason::Manual),
             (S::Recording, A::Suspend(reason)) => S::Paused(PauseReason::Suspended(reason)),
+            // While waiting to go on automatically, the user can take over, and a more
+            // serious reason replaces the first. Either way Resume has to be pressed.
+            (S::Paused(PauseReason::Suspended(reason)), A::Pause)
+                if reason.resumes_automatically() =>
+            {
+                S::Paused(PauseReason::Manual)
+            }
+            (S::Paused(PauseReason::Suspended(reason)), A::Suspend(next))
+                if reason.resumes_automatically() && !next.resumes_automatically() =>
+            {
+                S::Paused(PauseReason::Suspended(next))
+            }
             (S::Recording | S::Paused(_), A::Stop) => S::Stopping,
             (S::Stopping, A::FinishStopping) => S::Review,
             (S::Recording | S::Paused(_) | S::Stopping, A::Interrupt(_)) => S::Interrupted,
@@ -125,13 +125,15 @@ mod tests {
     use SessionState as S;
 
     const SUSPENDED: S = S::Paused(PauseReason::Suspended(SuspendReason::OutsideScope));
+    const SECURED: S = S::Paused(PauseReason::Suspended(SuspendReason::SecureField));
     const PAUSED: S = S::Paused(PauseReason::Manual);
-    const STATES: [S; 9] = [
+    const STATES: [S; 10] = [
         S::Draft,
         S::Ready,
         S::Recording,
         PAUSED,
         SUSPENDED,
+        SECURED,
         S::Stopping,
         S::Review,
         S::Completed,
@@ -139,12 +141,14 @@ mod tests {
     ];
     const CRASH: A = A::Interrupt(Interruption::UnexpectedExit);
     const SUSPEND: A = A::Suspend(SuspendReason::OutsideScope);
-    const ACTIONS: [A; 11] = [
+    const SECURE: A = A::Suspend(SuspendReason::SecureField);
+    const ACTIONS: [A; 12] = [
         A::MakeReady,
         A::BackToDraft,
         A::Start,
         A::Pause,
         SUSPEND,
+        SECURE,
         A::Resume,
         A::Stop,
         A::FinishStopping,
@@ -153,20 +157,26 @@ mod tests {
         A::Edit,
     ];
     /// Every allowed transition. Anything else must be rejected.
-    const ALLOWED: [(S, A, S); 18] = [
+    const ALLOWED: [(S, A, S); 24] = [
         (S::Draft, A::MakeReady, S::Ready),
         (S::Ready, A::BackToDraft, S::Draft),
         (S::Ready, A::Start, S::Recording),
         (S::Recording, A::Pause, PAUSED),
         (S::Recording, SUSPEND, SUSPENDED),
+        (S::Recording, SECURE, SECURED),
         (S::Recording, A::Stop, S::Stopping),
         (S::Recording, CRASH, S::Interrupted),
         (PAUSED, A::Resume, S::Recording),
         (PAUSED, A::Stop, S::Stopping),
         (PAUSED, CRASH, S::Interrupted),
+        (SUSPENDED, A::Pause, PAUSED),
+        (SUSPENDED, SECURE, SECURED),
         (SUSPENDED, A::Resume, S::Recording),
         (SUSPENDED, A::Stop, S::Stopping),
         (SUSPENDED, CRASH, S::Interrupted),
+        (SECURED, A::Resume, S::Recording),
+        (SECURED, A::Stop, S::Stopping),
+        (SECURED, CRASH, S::Interrupted),
         (S::Stopping, A::FinishStopping, S::Review),
         (S::Stopping, CRASH, S::Interrupted),
         (S::Review, A::Export, S::Completed),

@@ -15,6 +15,7 @@ use std::{
 };
 
 use ax::{Attribute, Element, Secure};
+use demonstral_platform::secure_input;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_application_services::AXIsProcessTrusted;
 use objc2_core_foundation::{CFRunLoop, CGPoint, CGRect, kCFRunLoopDefaultMode};
@@ -29,11 +30,6 @@ const FIXTURE: &str = "io.github.owain-williams.demonstral.fixture";
 const USAGE: &str = "usage: probe [WINDOW_TITLE_OR_ID] [--seconds N]
 Without a window, lists the fixture's windows. Start the fixture with ./scripts/fixture.";
 const POLL: Duration = Duration::from_millis(250);
-
-#[link(name = "Carbon", kind = "framework")]
-unsafe extern "C" {
-    safe fn IsSecureEventInputEnabled() -> u8;
-}
 
 /// Read without asking for anything: none of these calls shows a prompt.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -560,10 +556,6 @@ fn own_windows(pid: i32) -> Vec<Window> {
     windows
 }
 
-fn secure_input() -> bool {
-    IsSecureEventInputEnabled() != 0
-}
-
 fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
@@ -587,17 +579,6 @@ mod tests {
             CGEventType::FlagsChanged,
         ] {
             assert_eq!(tap::mask() & (1 << keyboard.0), 0, "{keyboard:?}");
-        }
-    }
-
-    #[test]
-    fn reads_no_field_contents() {
-        for attribute in Attribute::ALL {
-            let name = attribute.name();
-            assert!(
-                !name.contains("Value") && !name.contains("Selected"),
-                "{name}"
-            );
         }
     }
 

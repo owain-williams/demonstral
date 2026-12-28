@@ -4,18 +4,21 @@ use std::{
     collections::VecDeque,
     fmt,
     sync::{Mutex, MutexGuard},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use demonstral_engine::{
-    Action, Gate, Interruption, Interval, InvalidTransition, NotRecording, SessionAction,
-    SessionState,
+    Action, Gate, Interruption, Interval, InvalidTransition, NotRecording, PauseReason,
+    SessionAction, SessionState, SuspendReason,
 };
+use demonstral_policy::{Surroundings, risk};
 
 use crate::{Error, Recording};
 
 /// Observations that may wait to be saved. Beyond this, more are refused.
 const QUEUE: usize = 64;
+/// How long recording may go on without a new check of the surroundings.
+const CHECK_LIMIT: Duration = Duration::from_secs(1);
 
 /// An interaction and its evidence, on the way to being saved.
 #[derive(Debug)]
@@ -38,6 +41,10 @@ pub struct Status {
     pub active_ms: u64,
     /// Interactions that are saved.
     pub steps: usize,
+    /// Why recording would be unsafe now, whatever the state is.
+    pub risk: Option<SuspendReason>,
+    /// Recording last went on by itself, rather than because the user asked.
+    pub resumed_automatically: bool,
     /// Why the recording could not be saved.
     pub problem: Option<String>,
 }
@@ -48,6 +55,11 @@ pub struct Status {
 /// Only `save` waits for the disk; everything else is safe on the UI thread. Call `save`
 /// in the background after every accepted change or observation. Dropping this without
 /// stopping leaves the session interrupted.
+///
+/// Nothing is accepted until `check` has found the surroundings safe, and it has to go on
+/// being called while the recording is active. It suspends the recording when they are not
+/// safe. There is time between checks, so whatever observes the user has to make
+/// its own as well, right before it looks.
 pub struct LiveRecording {
     started: Instant,
     live: Mutex<Live>,
@@ -57,13 +69,16 @@ pub struct LiveRecording {
 
 struct Live {
     gate: Gate,
+    /// When the newest check began, and what it found.
+    checked: Option<(Instant, Option<SuspendReason>)>,
+    resumed_automatically: bool,
     queue: VecDeque<Entry>,
     steps: usize,
     problem: Option<String>,
 }
 
 enum Entry {
-    /// Something the user did to the recording, so there are few of these.
+    /// Not refused when the queue is full: losing one would misreport a gap.
     Change(SessionAction, u64),
     Observation(Observation),
 }
@@ -75,6 +90,8 @@ impl LiveRecording {
             started: now,
             live: Mutex::new(Live {
                 gate: Gate::open(),
+                checked: None,
+                resumed_automatically: false,
                 queue: VecDeque::new(),
                 steps: 0,
                 problem: None,
@@ -91,21 +108,88 @@ impl LiveRecording {
             elapsed_ms: live.gate.elapsed_ms(now),
             active_ms: live.gate.active_ms(now),
             steps: live.steps,
+            risk: live.checked.and_then(|(_, risk)| risk),
+            resumed_automatically: live.resumed_automatically,
             problem: live.problem.clone(),
         }
     }
 
-    /// The current stretch of recording. `None` when nothing may be observed.
-    pub fn interval(&self) -> Option<Interval> {
-        self.live().gate.interval()
+    /// The current stretch of recording. `None` when nothing may be observed, which is also
+    /// the case when the surroundings have not been checked lately.
+    pub fn interval(&self, now: Instant) -> Option<Interval> {
+        let live = self.live();
+        live.is_checked(now).then(|| live.gate.interval())?
+    }
+
+    /// Suspends or resumes the recording according to what was seen around it. `began` is
+    /// when looking began, and `None` means that looking failed. Returns whether anything
+    /// changed.
+    pub fn check(&self, seen: Option<Surroundings>, began: Instant, now: Instant) -> bool {
+        let mut live = self.live();
+        let action = match (live.note(seen, began), live.gate.state()) {
+            (Some(risk), _) => SessionAction::Suspend(risk),
+            (None, SessionState::Paused(PauseReason::Suspended(reason)))
+                if reason.resumes_automatically() =>
+            {
+                SessionAction::Resume
+            }
+            (None, _) => return false,
+        };
+        // Refused if it is paused or over already.
+        let changed = live.change(action, self.ms(now)).is_ok();
+        if changed {
+            live.resumed_automatically = action == SessionAction::Resume;
+        }
+        changed
+    }
+
+    /// Suspends the recording if checks have stopped coming. Returns whether it did.
+    pub fn suspend_if_unchecked(&self, now: Instant) -> bool {
+        let mut live = self.live();
+        let since = live.checked.map_or(self.started, |(began, _)| began);
+        if now.saturating_duration_since(since) <= CHECK_LIMIT {
+            return false;
+        }
+        let action = SessionAction::Suspend(SuspendReason::PolicyUnavailable);
+        live.gate.state() == SessionState::Recording && live.change(action, self.ms(now)).is_ok()
     }
 
     pub fn pause(&self, now: Instant) -> Result<(), InvalidTransition> {
         self.change(SessionAction::Pause, now)
     }
 
-    pub fn resume(&self, now: Instant) -> Result<(), InvalidTransition> {
-        self.change(SessionAction::Resume, now)
+    /// Resumes because the user asked to. Takes a new check, made after that.
+    ///
+    /// If all that is wrong is that another window is active, a recording that the user
+    /// paused goes on as soon as that is no longer so.
+    pub fn resume(
+        &self,
+        seen: Option<Surroundings>,
+        began: Instant,
+        now: Instant,
+    ) -> Result<(), CannotResume> {
+        let mut live = self.live();
+        let risk = live.note(seen, began);
+        let state = live.gate.state();
+        state
+            .after(SessionAction::Resume)
+            .map_err(CannotResume::NotPaused)?;
+        let is_waiting = matches!(state, SessionState::Paused(PauseReason::Suspended(reason))
+            if reason.resumes_automatically());
+        if let Some(risk) = risk
+            && (is_waiting || !risk.resumes_automatically())
+        {
+            return Err(CannotResume::Unsafe(risk));
+        }
+        let now = self.ms(now);
+        live.change(SessionAction::Resume, now)
+            .map_err(CannotResume::NotPaused)?;
+        if let Some(risk) = risk {
+            // In the same moment, so nothing is accepted in between.
+            live.change(SessionAction::Suspend(risk), now)
+                .map_err(CannotResume::NotPaused)?;
+        }
+        Ok(())
     }
 
     pub fn stop(&self, now: Instant) -> Result<(), InvalidTransition> {
@@ -113,10 +197,7 @@ impl LiveRecording {
     }
 
     fn change(&self, action: SessionAction, now: Instant) -> Result<(), InvalidTransition> {
-        let mut live = self.live();
-        let at_ms = live.gate.apply(action, self.ms(now))?;
-        live.queue.push_back(Entry::Change(action, at_ms));
-        Ok(())
+        self.live().change(action, self.ms(now))
     }
 
     /// Accepts an observation for saving, or drops it for good.
@@ -175,6 +256,41 @@ impl LiveRecording {
     }
 }
 
+impl Live {
+    fn change(&mut self, action: SessionAction, at_ms: u64) -> Result<(), InvalidTransition> {
+        let at_ms = self.gate.apply(action, at_ms)?;
+        self.queue.push_back(Entry::Change(action, at_ms));
+        self.resumed_automatically = false;
+        Ok(())
+    }
+
+    /// Returns the risk found by the newest check, which may be another one: checks can
+    /// finish out of order.
+    fn note(&mut self, seen: Option<Surroundings>, began: Instant) -> Option<SuspendReason> {
+        match self.checked {
+            Some((newest, risk)) if newest > began => risk,
+            _ => {
+                let risk = risk(seen);
+                self.checked = Some((began, risk));
+                risk
+            }
+        }
+    }
+
+    fn is_checked(&self, now: Instant) -> bool {
+        self.checked
+            .is_some_and(|(began, _)| now.saturating_duration_since(began) <= CHECK_LIMIT)
+    }
+}
+
+/// Why pressing Resume did nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CannotResume {
+    /// It is recording already, or it is over.
+    NotPaused(InvalidTransition),
+    Unsafe(SuspendReason),
+}
+
 /// Leaves `writer` empty if this was the end of the recording.
 fn write(writer: &mut Option<Recording>, entry: Entry) -> Result<(), Error> {
     if let Entry::Change(SessionAction::Stop, at_ms) = entry {
@@ -227,12 +343,25 @@ mod tests {
         time::Duration,
     };
 
-    use demonstral_engine::{Change, Gap, Lifecycle, PauseReason};
+    use demonstral_engine::{Change, Gap, Lifecycle};
+    use demonstral_policy::{SecureFocus, WindowOwnership};
 
     use super::*;
     use crate::{Session, SessionId, SessionStore, tests::ready_session};
 
     const SECRET: &str = "synthetic-secret-4929";
+
+    const SAFE: Surroundings = Surroundings {
+        has_permissions: true,
+        window_exists: true,
+        active_window: WindowOwnership::Selected,
+        secure_focus: SecureFocus::No,
+        secure_input: false,
+    };
+    const AWAY: Surroundings = Surroundings {
+        active_window: WindowOwnership::Unselected,
+        ..SAFE
+    };
 
     struct Fixture {
         root: tempfile::TempDir,
@@ -264,6 +393,30 @@ mod tests {
 
         fn dir(&self) -> std::path::PathBuf {
             self.root.path().join(self.id.to_string())
+        }
+
+        fn check(&self, seen: Surroundings, ms: u64) -> bool {
+            self.live.check(Some(seen), self.at(ms), self.at(ms))
+        }
+
+        fn resume(&self, seen: Surroundings, ms: u64) -> Result<(), CannotResume> {
+            self.live.resume(Some(seen), self.at(ms), self.at(ms))
+        }
+
+        /// The current stretch of recording, after finding that all is well.
+        fn interval(&self, ms: u64) -> Option<Interval> {
+            self.check(SAFE, ms);
+            self.live.interval(self.at(ms))
+        }
+
+        fn state(&self) -> SessionState {
+            self.live.status(self.at(0)).state
+        }
+
+        /// The gaps saved so far, of a session that is still being recorded.
+        fn gaps(&self) -> Vec<Gap> {
+            self.live.save();
+            crate::Journal::read(&self.dir(), false).unwrap().gaps()
         }
 
         /// Offers an event with an image, both containing `text`.
@@ -299,18 +452,18 @@ mod tests {
     #[test]
     fn a_secret_handled_while_paused_leaves_only_a_gap() {
         let test = Fixture::new();
-        let first = test.live.interval().unwrap();
+        let first = test.interval(0).unwrap();
         test.offer(first, 500, "before").unwrap();
         test.live.pause(test.at(1000)).unwrap();
         // Work that was under way when the pause took effect, arriving during and after it.
-        assert_eq!(test.live.interval(), None);
+        assert_eq!(test.interval(1000), None);
         assert_eq!(test.offer(first, 900, SECRET), Err(Refused::NotRecording));
         test.live.save();
         assert_eq!(test.offer(first, 1500, SECRET), Err(Refused::NotRecording));
         test.live.save();
-        test.live.resume(test.at(4000)).unwrap();
+        test.resume(SAFE, 4000).unwrap();
         assert_eq!(test.offer(first, 1500, SECRET), Err(Refused::NotRecording));
-        let second = test.live.interval().unwrap();
+        let second = test.interval(4000).unwrap();
         test.offer(second, 4500, "after").unwrap();
         test.live.stop(test.at(5000)).unwrap();
         assert_eq!(test.offer(second, 4900, SECRET), Err(Refused::NotRecording));
@@ -325,6 +478,8 @@ mod tests {
                 elapsed_ms: 5000,
                 active_ms: 2000,
                 steps: 2,
+                risk: None,
+                resumed_automatically: false,
                 problem: None,
             }
         );
@@ -350,7 +505,7 @@ mod tests {
         test.live.pause(test.at(10)).unwrap();
         test.live.stop(test.at(30)).unwrap();
         assert!(test.live.stop(test.at(40)).is_err());
-        assert!(test.live.resume(test.at(40)).is_err());
+        assert!(test.resume(SAFE, 40).is_err());
         test.live.save();
         let journal = test.open().journal;
         let lifecycle = [
@@ -392,14 +547,14 @@ mod tests {
     #[test]
     fn a_failed_save_ends_the_recording_and_keeps_what_was_saved() {
         let test = Fixture::new();
-        let during = test.live.interval().unwrap();
+        let during = test.interval(0).unwrap();
         test.offer(during, 1, "saved").unwrap();
         test.live.save();
 
         fs::set_permissions(test.dir(), Permissions::from_mode(0o500)).unwrap();
         test.live.pause(test.at(100)).unwrap();
-        test.live.resume(test.at(200)).unwrap();
-        let during = test.live.interval().unwrap();
+        test.resume(SAFE, 200).unwrap();
+        let during = test.interval(200).unwrap();
         test.offer(during, 300, SECRET).unwrap();
         test.live.save();
         fs::set_permissions(test.dir(), Permissions::from_mode(0o700)).unwrap();
@@ -408,9 +563,9 @@ mod tests {
         assert_eq!(status.state, SessionState::Interrupted);
         assert_eq!(status.steps, 1);
         assert!(status.problem.unwrap().contains("save the session"));
-        assert_eq!(test.live.interval(), None);
+        assert_eq!(test.interval(400), None);
         assert_eq!(test.offer(during, 300, SECRET), Err(Refused::NotRecording));
-        assert!(test.live.resume(test.at(500)).is_err());
+        assert!(test.resume(SAFE, 500).is_err());
         test.live.save();
 
         let session = test.open();
@@ -423,7 +578,7 @@ mod tests {
     #[test]
     fn a_full_queue_refuses_observations_but_never_a_pause() {
         let test = Fixture::new();
-        let during = test.live.interval().unwrap();
+        let during = test.interval(0).unwrap();
         for _ in 0..QUEUE {
             test.offer(during, 1, "queued").unwrap();
         }
@@ -431,14 +586,208 @@ mod tests {
         test.live.pause(test.at(10)).unwrap();
         test.live.save();
         assert_eq!(test.live.status(test.at(20)).steps, QUEUE);
-        assert_eq!(test.open_gaps(), 1);
+        assert_eq!(test.gaps().len(), 1);
     }
 
-    impl Fixture {
-        /// Reads the journal of a session that is still being recorded.
-        fn open_gaps(&self) -> usize {
-            let journal = crate::Journal::read(&self.dir(), false).unwrap();
-            journal.gaps().len()
+    fn suspended(reason: SuspendReason) -> SessionState {
+        SessionState::Paused(PauseReason::Suspended(reason))
+    }
+
+    /// Every way in which the surroundings can be unsafe, with the reason for it.
+    fn risks() -> [(Option<Surroundings>, SuspendReason); 8] {
+        use SuspendReason as R;
+        let unknown = WindowOwnership::Unknown;
+        [
+            (Some(AWAY), R::OutsideScope),
+            (
+                Some(Surroundings {
+                    active_window: unknown,
+                    ..SAFE
+                }),
+                R::UnknownWindow,
+            ),
+            (
+                Some(Surroundings {
+                    has_permissions: false,
+                    ..SAFE
+                }),
+                R::PermissionLost,
+            ),
+            (
+                Some(Surroundings {
+                    window_exists: false,
+                    ..AWAY
+                }),
+                R::WindowClosed,
+            ),
+            (
+                Some(Surroundings {
+                    secure_focus: SecureFocus::Yes,
+                    ..SAFE
+                }),
+                R::SecureField,
+            ),
+            (
+                Some(Surroundings {
+                    secure_input: true,
+                    ..SAFE
+                }),
+                R::SecureInput,
+            ),
+            (
+                Some(Surroundings {
+                    secure_focus: SecureFocus::Unknown,
+                    ..SAFE
+                }),
+                R::PolicyUnavailable,
+            ),
+            (None, R::PolicyUnavailable),
+        ]
+    }
+
+    #[test]
+    fn every_risk_suspends_and_leaves_only_a_gap() {
+        for (seen, reason) in risks() {
+            let test = Fixture::new();
+            let during = test.interval(0).unwrap();
+            assert!(test.live.check(seen, test.at(100), test.at(100)));
+            assert_eq!(test.state(), suspended(reason));
+            assert_eq!(test.live.interval(test.at(100)), None);
+            assert_eq!(test.offer(during, 90, SECRET), Err(Refused::NotRecording));
+            // The same again is not news.
+            assert!(!test.live.check(seen, test.at(200), test.at(200)));
+
+            // Once all is well again, it goes on by itself or waits for the user.
+            assert_eq!(test.check(SAFE, 300), reason.resumes_automatically());
+            let status = test.live.status(test.at(300));
+            assert_eq!(status.resumed_automatically, reason.resumes_automatically());
+            assert_eq!(status.risk, None);
+            if !reason.resumes_automatically() {
+                assert_eq!(test.state(), suspended(reason));
+                assert_eq!(test.resume(SAFE, 300), Ok(()));
+            }
+            assert_eq!(test.state(), SessionState::Recording);
+            assert_eq!(test.offer(during, 90, SECRET), Err(Refused::NotRecording));
+            let gap = Gap {
+                start_ms: 100,
+                end_ms: Some(300),
+                reason: PauseReason::Suspended(reason),
+            };
+            assert_eq!(test.gaps(), [gap]);
+            assert!(!contains(&test.dir(), SECRET));
         }
+    }
+
+    #[test]
+    fn resume_is_refused_while_the_reason_still_applies() {
+        for (seen, reason) in risks() {
+            let test = Fixture::new();
+            test.live.check(seen, test.at(100), test.at(100));
+            assert_eq!(
+                test.live.resume(seen, test.at(200), test.at(200)),
+                Err(CannotResume::Unsafe(reason))
+            );
+            assert_eq!(test.state(), suspended(reason));
+            assert_eq!(test.live.status(test.at(200)).risk, Some(reason));
+            assert_eq!(test.gaps().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_manual_pause_ends_only_when_the_user_resumes() {
+        for (seen, reason) in risks() {
+            let test = Fixture::new();
+            test.check(SAFE, 0);
+            test.live.pause(test.at(100)).unwrap();
+            assert!(!test.live.check(seen, test.at(200), test.at(200)));
+            assert!(!test.check(SAFE, 300));
+            assert_eq!(test.state(), SessionState::Paused(PauseReason::Manual));
+
+            // A reason that needs an explicit Resume refuses this one. With the others,
+            // recording waits for the chosen window, and nothing is accepted before.
+            let resumed = test.live.resume(seen, test.at(400), test.at(400));
+            if reason.resumes_automatically() {
+                assert_eq!(resumed, Ok(()));
+                assert_eq!(test.state(), suspended(reason));
+                assert_eq!(test.live.interval(test.at(400)), None);
+                assert!(test.check(SAFE, 500));
+            } else {
+                assert_eq!(resumed, Err(CannotResume::Unsafe(reason)));
+                assert_eq!(test.state(), SessionState::Paused(PauseReason::Manual));
+                assert_eq!(test.resume(SAFE, 500), Ok(()));
+            }
+            assert_eq!(test.state(), SessionState::Recording);
+        }
+    }
+
+    #[test]
+    fn pausing_during_a_suspension_stops_it_from_ending_by_itself() {
+        let test = Fixture::new();
+        test.check(AWAY, 100);
+        test.live.pause(test.at(200)).unwrap();
+        assert!(!test.check(SAFE, 300));
+        assert_eq!(test.state(), SessionState::Paused(PauseReason::Manual));
+        let reasons: Vec<_> = test.gaps().iter().map(|gap| gap.reason).collect();
+        assert_eq!(
+            reasons,
+            [
+                PauseReason::Suspended(SuspendReason::OutsideScope),
+                PauseReason::Manual
+            ]
+        );
+    }
+
+    #[test]
+    fn a_more_serious_reason_during_a_suspension_requires_resume() {
+        for (seen, reason) in risks() {
+            let test = Fixture::new();
+            test.check(AWAY, 100);
+            test.live.check(seen, test.at(200), test.at(200));
+            assert_eq!(test.check(SAFE, 300), reason.resumes_automatically());
+        }
+    }
+
+    #[test]
+    fn a_check_that_began_earlier_does_not_undo_a_later_one() {
+        let test = Fixture::new();
+        test.check(AWAY, 200);
+        let (early, late) = (test.at(100), test.at(300));
+        assert!(!test.live.check(Some(SAFE), early, late));
+        assert_eq!(
+            test.live.resume(Some(SAFE), early, late),
+            Err(CannotResume::Unsafe(SuspendReason::OutsideScope))
+        );
+    }
+
+    #[test]
+    fn nothing_is_accepted_without_a_recent_check() {
+        let test = Fixture::new();
+        assert_eq!(test.live.interval(test.at(0)), None);
+        assert!(!test.live.suspend_if_unchecked(test.at(1000)));
+        assert!(test.interval(1000).is_some());
+        assert!(!test.live.suspend_if_unchecked(test.at(2000)));
+        assert_eq!(test.live.interval(test.at(2001)), None);
+        assert!(test.live.suspend_if_unchecked(test.at(2001)));
+        assert_eq!(test.state(), suspended(SuspendReason::PolicyUnavailable));
+        assert!(!test.check(SAFE, 2100));
+        assert_eq!(test.resume(SAFE, 2200), Ok(()));
+        test.live.pause(test.at(2300)).unwrap();
+        assert!(!test.live.suspend_if_unchecked(test.at(9000)));
+    }
+
+    #[test]
+    fn a_recording_that_is_over_is_never_resumed() {
+        let test = Fixture::new();
+        test.check(AWAY, 100);
+        test.live.stop(test.at(200)).unwrap();
+        assert!(!test.check(SAFE, 300));
+        test.live.save();
+        assert!(!test.check(SAFE, 400));
+        assert!(!test.live.suspend_if_unchecked(test.at(9000)));
+        assert!(matches!(
+            test.resume(SAFE, 500),
+            Err(CannotResume::NotPaused(_))
+        ));
+        assert_eq!(test.state(), SessionState::Review);
     }
 }

@@ -66,10 +66,10 @@ Open a draft, choose a Fixture window and press Start recording. This build reco
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
-| RP-01 | Start opens the panel at the top right with "Recording", the chosen app and window title, elapsed time, active time, steps, Pause and Stop. Nothing pulses or blinks | not yet verified | | | | |
+| RP-01 | Start opens the panel at the top right with "Recording", the chosen app and window title, elapsed time, active time, steps, Pause and Stop, or "Suspended" until the chosen window is active. Nothing pulses or blinks | not yet verified | | | | |
 | RP-02 | The panel stays above other apps while they are active, on other desktops and over a full-screen app, and can be moved by its title bar | not yet verified | | | | |
 | RP-03 | Pressing Pause, Resume or Stop in the panel while another app is active works on the first click and does not bring Demonstral's main window forward | not yet verified | | | | |
-| RP-04 | Pause changes the state to "Paused" at once. Active time stops, elapsed time goes on, and both go on after Resume | not yet verified | | | | |
+| RP-04 | Pause changes the state to "Paused" at once. Active time stops, elapsed time goes on, and both go on after Resume, with the chosen window active | not yet verified | | | | |
 | RP-05 | After pausing, typing a made-up secret in the fixture and resuming, the session folder has one "paused" and one "resumed" record for that time and nothing of the secret | not yet verified | | | | |
 | RP-06 | Stop closes the panel, and the main window shows the session "In review" | not yet verified | | | | |
 | RP-07 | Closing the panel with its close button, closing the main window, and Command-Q each stop the recording. After reopening if needed, the session is "In review", not "Interrupted". Try it while recording and while paused | not yet verified | | | | |
@@ -77,6 +77,33 @@ Open a draft, choose a Fixture window and press Start recording. This build reco
 | RP-09 | After `chmod 500` on the session's folder during a recording, pressing Pause ends it: the panel says it stopped and why, and the session opens as "Interrupted". Undo with `chmod 700` | not yet verified | | | | |
 | RP-10 | The panel is readable in light and dark, and follows a change while it is open | not yet verified | | | | |
 | RP-11 | Pause, Resume and Stop work using only the keyboard in the main window, with visible focus, and VoiceOver reads the state, times and buttons there and in the panel | not yet verified | | | | |
+
+## Automatic suspension
+
+Record Fixture Controls with all three permissions on, unless the item says otherwise. The explanation is shown under the state in the panel and in the main window.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| AS-01 | Right after Start, with Demonstral still in front, the panel says "Suspended" and that another window is active. Clicking the Fixture Controls window changes it to "Recording" and says why, without pressing anything | not yet verified | | | | |
+| AS-02 | Switching to another app, another Fixture window, the desktop and Demonstral's own main window each suspend within about half a second and resume on return. Clicking the panel itself does not suspend | not yet verified | | | | |
+| AS-03 | Opening the Colour menu, the Click pad context menu, a menu bar menu, the sheet and the dialog each suspend, and closing them resumes | not yet verified | | | | |
+| AS-04 | Moving and resizing the chosen window does not suspend it | not yet verified | | | | |
+| AS-05 | With two windows of one app at exactly the same place and size, choosing one stays "Suspended" until one of them is moved | not yet verified | | | | |
+| AS-06 | With a native tabbed window, such as TextEdit, choosing another tab suspends and returning to the first resumes | not yet verified | | | | |
+| AS-07 | Turning off Accessibility, Input Monitoring and Screen Recording, one recording each, suspends and names the cause. Note how long each takes, and whether macOS asks to quit Demonstral. Resume is refused until the permission is back, and nothing resumes by itself then. Note whether the permission is only recognised after reopening | not yet verified | | | | |
+| AS-08 | Clicking Passcode, and reaching it with Tab, suspends for a password field, even though a passwords menu opens. "Leave text field" does not resume. Resume is refused while it has focus and works afterwards | not yet verified | | | | |
+| AS-09 | The same with a password field on a web page, in Safari and in Chrome | not yet verified | | | | |
+| AS-10 | With Terminal's Secure Keyboard Entry on, recording suspends because an app protects what is typed. Turning it off does not resume by itself | not yet verified | | | | |
+| AS-11 | Closing the chosen window suspends. Resume is refused, also while other windows of the app are open. Reopening Fixture Controls from the Windows menu makes Resume work again; note if it does not | not yet verified | | | | |
+| AS-12 | Quitting the app of the chosen window suspends in the same way as closing it | not yet verified | | | | |
+| AS-13 | Minimising the chosen window, hiding its app and going to another desktop each suspend, and returning resumes | not yet verified | | | | |
+| AS-14 | After Pause, leaving the chosen window and returning does not resume. The same after pressing Pause during a suspension for another window | not yet verified | | | | |
+| AS-15 | Pressing Resume in Demonstral's main window after a pause shows "Suspended" until the chosen window is active | not yet verified | | | | |
+| AS-16 | While the app of the chosen window is frozen (`kill -STOP` its process, then `-CONT`), recording is suspended | not yet verified | | | | |
+| AS-17 | After locking and unlocking the screen, and after sleep, note the state and whether Resume works | not yet verified | | | | |
+| AS-18 | Opening Spotlight, Notification Center and a macOS password prompt: note whether each suspends | not yet verified | | | | |
+| AS-19 | After all of these, `journal.jsonl` holds only times and reasons, with no app name, window title or typed text | not yet verified | | | | |
+| AS-20 | VoiceOver reads the explanation in the main window and the panel, in light and dark every explanation fits, and Pause or Resume and Stop stay visible | not yet verified | | | | |
 
 ## Fixture app
 
