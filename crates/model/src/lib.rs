@@ -21,6 +21,34 @@ pub struct Workflow {
     steps: Vec<Step>,
     /// Number of the most recently issued step ID, so that IDs are never reused.
     last_step: u32,
+    /// Increases with every change to anything above, including decisions.
+    #[serde(default)]
+    revision: u32,
+    /// The revision for which the user gave the final privacy confirmation. Any later change
+    /// makes it out of date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_revision: Option<u32>,
+}
+
+/// Something that must be done before a workflow may be exported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Requirement {
+    Goal,
+    /// Every step is reviewed or excluded.
+    Decisions,
+    /// At least one step is not excluded.
+    IncludedStep,
+    /// The final privacy confirmation, given for exactly what there is now.
+    Confirmation,
+}
+
+impl Requirement {
+    pub const ALL: [Self; 4] = [
+        Self::Goal,
+        Self::Decisions,
+        Self::IncludedStep,
+        Self::Confirmation,
+    ];
 }
 
 impl Workflow {
@@ -46,25 +74,65 @@ impl Workflow {
             .filter(|step| step.decision() == Decision::NeedsReview)
     }
 
+    /// The steps that are not excluded, in order.
+    pub fn included(&self) -> impl Iterator<Item = &Step> {
+        self.steps
+            .iter()
+            .filter(|step| step.decision() != Decision::Excluded)
+    }
+
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    /// Everything that stands in the way of an export.
+    pub fn remaining(&self) -> Vec<Requirement> {
+        let is_done = |requirement: &Requirement| match requirement {
+            Requirement::Goal => self.goal.is_some(),
+            Requirement::Decisions => self.undecided().next().is_none(),
+            Requirement::IncludedStep => self.included().next().is_some(),
+            Requirement::Confirmation => self.confirmed_revision == Some(self.revision),
+        };
+        let all = Requirement::ALL.into_iter();
+        all.filter(|requirement| !is_done(requirement)).collect()
+    }
+
+    /// Gives or withdraws the final privacy confirmation. It is final, so it can be given only
+    /// when nothing else remains. Returns whether anything changed.
+    pub fn confirm(&mut self, is_confirmed: bool) -> bool {
+        let is_possible = self.remaining() == [Requirement::Confirmation];
+        let confirmed = match is_confirmed {
+            true if is_possible => Some(self.revision),
+            true => return false,
+            false => None,
+        };
+        let has_changed = self.confirmed_revision != confirmed;
+        self.confirmed_revision = confirmed;
+        has_changed
+    }
+
     /// Sets the goal. A blank one counts as none. Returns whether that changed anything.
     pub fn set_goal(&mut self, goal: &str) -> bool {
         let goal = step::text(goal);
         let changed = self.goal != goal;
         self.goal = goal;
-        changed
+        self.count(changed)
     }
 
     /// Changes what the user wrote about a step. If that makes a difference, a reviewed step
     /// needs review again; an excluded one stays excluded. Returns whether it did.
     pub fn edit_step(&mut self, id: StepId, edit: impl FnOnce(&mut Authored)) -> bool {
-        self.step_mut(id).is_some_and(|step| step.edit(edit))
+        let changed = self.step_mut(id).is_some_and(|step| step.edit(edit));
+        self.count(changed)
     }
 
     /// Records the user's decision about a step. An incomplete step cannot be marked as
     /// reviewed; the error says what it lacks. Returns whether anything changed.
     pub fn decide(&mut self, id: StepId, decision: Decision) -> Result<bool, Vec<Missing>> {
-        self.step_mut(id)
-            .map_or(Ok(false), |step| step.decide(decision))
+        let changed = self
+            .step_mut(id)
+            .map_or(Ok(false), |step| step.decide(decision))?;
+        Ok(self.count(changed))
     }
 
     /// Follows a redaction: changes every text for which `rewrite` returns another. The steps
@@ -82,6 +150,14 @@ impl Workflow {
                 step.reopen();
             }
         }
+        // Even if nothing here says so, what would be exported is no longer the same.
+        self.count(true);
+    }
+
+    /// Starts a new revision if something changed. Returns whether it did.
+    fn count(&mut self, changed: bool) -> bool {
+        self.revision += u32::from(changed);
+        changed
     }
 
     fn step_mut(&mut self, id: StepId) -> Option<&mut Step> {
@@ -103,12 +179,14 @@ impl Workflow {
         let id = StepId(self.last_step);
         self.steps
             .push(Step::new(id, instruction.into(), source_events));
+        self.count(true);
         id
     }
 
     /// Removes a step and returns it. Its ID is never issued again.
     pub fn remove_step(&mut self, id: StepId) -> Option<Step> {
         let index = self.steps.iter().position(|step| step.id == id)?;
+        self.count(true);
         Some(self.steps.remove(index))
     }
 
@@ -164,5 +242,72 @@ mod tests {
 
         workflow.steps[0].id = StepId(9);
         assert!(!workflow.has_consistent_ids());
+    }
+
+    /// Ready to be confirmed, with one step reviewed and one excluded.
+    fn decided() -> (Workflow, StepId) {
+        let mut workflow = Workflow::new(Some("Book a slot".into()));
+        let first = workflow.add_step("One", vec![EventId(1)]);
+        let second = workflow.add_step("Two", vec![EventId(2)]);
+        workflow.decide(first, Decision::Reviewed).unwrap();
+        workflow.decide(second, Decision::Excluded).unwrap();
+        (workflow, first)
+    }
+
+    #[test]
+    fn everything_that_remains_is_named() {
+        use Requirement as R;
+        let mut workflow = Workflow::default();
+        assert_eq!(
+            workflow.remaining(),
+            [R::Goal, R::IncludedStep, R::Confirmation]
+        );
+        let step = workflow.add_step("One", vec![]);
+        assert_eq!(
+            workflow.remaining(),
+            [R::Goal, R::Decisions, R::Confirmation]
+        );
+        assert!(!workflow.confirm(true), "it comes last");
+        workflow.set_goal("Book a slot");
+        workflow.decide(step, Decision::Excluded).unwrap();
+        assert_eq!(workflow.remaining(), [R::IncludedStep, R::Confirmation]);
+        workflow.decide(step, Decision::Reviewed).unwrap();
+        assert!(workflow.confirm(true));
+        assert_eq!(workflow.remaining(), []);
+        assert!(workflow.confirm(false));
+        assert_eq!(workflow.remaining(), [R::Confirmation]);
+    }
+
+    #[test]
+    fn any_change_invalidates_the_confirmation_and_is_a_new_revision() {
+        let changes: [fn(&mut Workflow, StepId); 7] = [
+            |workflow, _| assert!(workflow.set_goal("Other")),
+            |workflow, id| assert!(workflow.edit_step(id, |step| step.title = Some("A".into()))),
+            |workflow, id| assert!(workflow.decide(id, Decision::NeedsReview).unwrap()),
+            |workflow, id| {
+                workflow.decide(id, Decision::NeedsReview).unwrap();
+                workflow.decide(id, Decision::Reviewed).unwrap();
+            },
+            // Such as a redacted name, which is not part of the workflow.
+            |workflow, _| workflow.redact(&[], |_| None),
+            |workflow, _| {
+                workflow.add_step("Three", vec![]);
+            },
+            |workflow, id| drop(workflow.remove_step(id)),
+        ];
+        for change in changes {
+            let (mut workflow, id) = decided();
+            assert!(workflow.confirm(true));
+            // Neither saving nor an edit without effect is a change.
+            let json = serde_json::to_string(&workflow).unwrap();
+            let mut workflow: Workflow = serde_json::from_str(&json).unwrap();
+            assert!(!workflow.set_goal(" Book a slot "));
+            assert_eq!(workflow.remaining(), []);
+
+            let revision = workflow.revision();
+            change(&mut workflow, id);
+            assert!(workflow.revision() > revision);
+            assert!(workflow.remaining().contains(&Requirement::Confirmation));
+        }
     }
 }

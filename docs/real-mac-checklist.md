@@ -185,6 +185,22 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and rev
 | RV-18 | After redacting the label Approve, in turn with and without a replacement, searching the session's folder for "Approve" finds nothing, the step shows "human-provided" or "Removed by you", and every step that had it needs review | not yet verified | | | | |
 | RV-19 | Force-quitting straight after confirming a redaction leaves a recording that opens with either the original image and text, or the redacted ones and no original in the folder | not yet verified | | | | |
 
+## Export
+
+Record a few clicks in Fixture Controls as under Screenshots, press Stop and press "Export…".
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| EX-01 | The screen lists what remains, and export becomes possible only with a goal, a decision for every step, at least one included step and the final privacy check | not yet verified | | | | |
+| EX-02 | Editing the goal or a step, or changing a decision, asks for the final privacy check again | not yet verified | | | | |
+| EX-03 | "Export to a new folder…" opens a macOS save dialog with a suggested name. Cancel exports nothing. Note whether macOS asks for access to a folder such as Documents | not yet verified | | | | |
+| EX-04 | The exported folder has the five parts, `workflow.md` shows its images in a Markdown viewer, and it is still readable after moving the folder and quitting Demonstral | not yet verified | | | | |
+| EX-05 | Choosing the name of an existing file or folder, and pressing Replace in the save dialog, says "Not exported" and leaves it unchanged. No hidden `.demonstral-export-` folder is left | not yet verified | | | | |
+| EX-06 | After redacting the label Approve and the button in every image, excluding a step and deleting another, the folder shows nothing of them. Searching it for the window title finds nothing | not yet verified | | | | |
+| EX-07 | The session is "Completed" after an export, and "In review" after an edit | not yet verified | | | | |
+| EX-08 | Exporting to an external disk, such as one formatted as exFAT, and to a network folder works or fails with a clear message | not yet verified | | | | |
+| EX-09 | The export screen works using only the keyboard with visible focus, and VoiceOver reads each requirement with its state | not yet verified | | | | |
+
 ## Fixture app
 
 Build and launch with `./scripts/fixture`. The controls are described in [`fixture/README.md`](../fixture/README.md).

@@ -2,6 +2,7 @@
 //! writes and decides about them on the right.
 
 mod evidence;
+mod export;
 mod redaction;
 mod saver;
 
@@ -11,11 +12,11 @@ use demonstral_engine::{Action, Event, Image, Screenshot, SessionState};
 use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Step, StepId};
 use demonstral_storage::{Error, Session, SessionStore};
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
-    KeyBinding, ObjectFit, Pixels, PromptButton, PromptLevel, RenderImage, Role, ScrollHandle,
-    ScrollStrategy, SharedString, Stateful, StyledText, Subscription, Task, Toggled,
-    UniformListScrollHandle, Window, actions, div, img, point, prelude::*, px, relative, text,
-    uniform_list,
+    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    HighlightStyle, KeyBinding, ObjectFit, Pixels, PromptButton, PromptLevel, RenderImage, Rgba,
+    Role, ScrollHandle, ScrollStrategy, SharedString, Stateful, StyledText, Subscription, Task,
+    Toggled, UniformListScrollHandle, Window, actions, div, img, point, prelude::*, px, relative,
+    text, uniform_list,
 };
 
 use crate::{
@@ -25,6 +26,7 @@ use crate::{
     ui, workspace,
 };
 use evidence::Mark;
+use export::Export;
 use redaction::{Draft, TextEdit};
 use saver::Saver;
 
@@ -239,6 +241,8 @@ pub struct Review {
     draft: Option<Draft>,
     /// Present while a captured text is being replaced or removed.
     text_edit: Option<TextEdit>,
+    /// The export screen, which takes the place of the panes while it is open.
+    export: Export,
     list_focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
     evidence_focus: FocusHandle,
@@ -281,6 +285,7 @@ impl Review {
             shows_large_images: false,
             draft: None,
             text_edit: None,
+            export: Export::new(cx),
             list_focus: tab_stop(),
             list_scroll: UniformListScrollHandle::new(),
             evidence_focus: tab_stop(),
@@ -391,6 +396,7 @@ impl Review {
     /// The workflow was edited.
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.saver.put(self.session.workflow.clone());
+        self.export.workflow_changed();
         // A failure stays on screen until a save works.
         if self.saving == Saving::Saved {
             self.saving = Saving::Waiting;
@@ -711,24 +717,27 @@ fn drop_picture(picture: Picture, cx: &mut App) {
 
 // What is on screen.
 impl Review {
-    fn undecided(&self, cx: &Context<Self>) -> Div {
+    fn undecided_summary(&self) -> String {
         let workflow = &self.session.workflow;
         let undecided: Vec<_> = workflow.undecided().map(|step| step.id).collect();
-        let summary = if undecided.is_empty() {
-            "Every step is reviewed or excluded.".into()
-        } else {
-            let listed = undecided.iter().take(MOST_LISTED);
-            let mut ids = listed.map(ToString::to_string).collect::<Vec<_>>();
-            if undecided.len() > MOST_LISTED {
-                ids.push(format!("and {} more", undecided.len() - MOST_LISTED));
-            }
-            format!(
-                "{} of {} still need a decision: {}",
-                undecided.len(),
-                workflow.steps().len(),
-                ids.join(", ")
-            )
-        };
+        if undecided.is_empty() {
+            return "Every step is reviewed or excluded.".into();
+        }
+        let listed = undecided.iter().take(MOST_LISTED);
+        let mut ids = listed.map(ToString::to_string).collect::<Vec<_>>();
+        if undecided.len() > MOST_LISTED {
+            ids.push(format!("and {} more", undecided.len() - MOST_LISTED));
+        }
+        format!(
+            "{} of {} still need a decision: {}",
+            undecided.len(),
+            workflow.steps().len(),
+            ids.join(", ")
+        )
+    }
+
+    fn undecided(&self, cx: &Context<Self>) -> Div {
+        let summary = self.undecided_summary();
         div()
             .flex()
             .flex_col()
@@ -1050,10 +1059,7 @@ impl Review {
         let screenshot = match image {
             Image::Captured(screenshot) | Image::DidNotSettle(screenshot) => screenshot,
             Image::Unavailable(reason) => {
-                return frame.child(placeholder(format!(
-                    "{name} image unavailable: {}.",
-                    evidence::no_image(*reason)
-                )));
+                return frame.child(placeholder(format!("{name} image unavailable: {reason}.")));
             }
         };
         let picture = match self.pictures.get(&screenshot.asset) {
@@ -1205,47 +1211,13 @@ impl Review {
 
     fn gate_toggle(&self, is_on: bool, cx: &Context<Self>) -> AnyElement {
         const LABEL: &str = "Stop here for human approval";
-        let colors = theme::colors(cx);
-        let ring = ui::focus_ring(cx);
+        let toggle = cx.listener(|this: &mut Self, _, _, cx| this.toggle_gate(cx));
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(
-                div()
-                    .id("gate")
-                    .role(Role::CheckBox)
-                    .aria_label(LABEL)
-                    .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
-                    .track_focus(&self.gate_focus)
-                    .debug_selector(|| "gate".into())
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .py(px(4.))
-                    .rounded(px(TOKENS.radius.control))
-                    .cursor_pointer()
-                    .focus_visible(move |style| style.shadow(ring).bg(colors.surface))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_gate(cx)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(20.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .border_1()
-                            .border_color(colors.muted)
-                            .rounded(px(TOKENS.radius.control))
-                            .when(is_on, |mark| {
-                                mark.bg(colors.foreground)
-                                    .text_color(colors.background)
-                                    .child("✓")
-                            }),
-                    )
-                    .child(div().font_weight(FontWeight::BOLD).child(LABEL)),
-            )
-            .child(div().text_color(colors.muted).child(text!(
+            .child(checkbox("gate", LABEL, is_on, &self.gate_focus, cx, toggle))
+            .child(div().text_color(theme::colors(cx).muted).child(text!(
                 "An approval gate. The workflow describes actions; it never gives an agent \
                  permission to carry them out."
             )))
@@ -1403,6 +1375,56 @@ fn decision_label(decision: Decision) -> &'static str {
     }
 }
 
+fn checkbox(
+    id: &'static str,
+    label: &'static str,
+    is_on: bool,
+    focus: &FocusHandle,
+    cx: &App,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let colors = theme::colors(cx);
+    let ring = ui::focus_ring(cx);
+    div()
+        .id(id)
+        .role(Role::CheckBox)
+        .aria_label(label)
+        .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
+        .track_focus(focus)
+        .debug_selector(move || id.into())
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .py(px(4.))
+        .rounded(px(TOKENS.radius.control))
+        .cursor_pointer()
+        .focus_visible(move |style| style.shadow(ring).bg(colors.surface))
+        .on_click(on_click)
+        .child(
+            div()
+                .flex_none()
+                .size(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(colors.muted)
+                .rounded(px(TOKENS.radius.control))
+                .when(is_on, |mark| {
+                    mark.bg(colors.foreground)
+                        .text_color(colors.background)
+                        .child("✓")
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_weight(FontWeight::BOLD)
+                .child(label),
+        )
+}
+
 /// A decision as an icon and text, on its status colour.
 fn chip(decision: Decision) -> Div {
     let status = theme::status_colors();
@@ -1411,6 +1433,11 @@ fn chip(decision: Decision) -> Div {
         Decision::Reviewed => ("✓", status.reviewed),
         Decision::Excluded => ("–", status.draft),
     };
+    tag(icon, decision_label(decision), color)
+}
+
+/// A state as an icon and text, on its colour.
+fn tag(icon: &'static str, label: &'static str, color: Rgba) -> Div {
     div()
         .flex_none()
         .flex()
@@ -1422,7 +1449,7 @@ fn chip(decision: Decision) -> Div {
         .text_size(px(TOKENS.type_size.caption))
         .font_weight(FontWeight::BOLD)
         .child(icon)
-        .child(text!(id = "decision", decision_label(decision)))
+        .child(text!(id = "state", label))
 }
 
 fn field(
@@ -1582,6 +1609,9 @@ impl Render for Review {
         let Some(step) = self.selected().map(|(_, step)| step.clone()) else {
             return self.empty(cx);
         };
+        if self.export.is_open() {
+            return self.export_screen(window, cx);
+        }
         let colors = theme::colors(cx);
         let viewport = window.viewport_size();
         let is_wide = is_wide(window);

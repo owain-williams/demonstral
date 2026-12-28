@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 demonstral-engine.workspace = true
+demonstral-exporter.workspace = true
 demonstral-model.workspace = true
 demonstral-platform.workspace = true
 demonstral-policy.workspace = true

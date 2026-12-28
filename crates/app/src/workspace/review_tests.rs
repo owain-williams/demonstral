@@ -973,3 +973,174 @@ fn a_redaction_that_fails_is_reported_and_can_be_tried_again(cx: &mut TestAppCon
     assert!(workspace.read_with(cx, |workspace, _| is_library(workspace)));
     assert_eq!(assets(&fixture), left);
 }
+
+/// What the export screen says is still to be done.
+fn to_do(cx: &mut VisualTestContext) -> Vec<&'static str> {
+    let all = [
+        "todo-goal",
+        "todo-decisions",
+        "todo-included",
+        "todo-confirmation",
+    ];
+    all.into_iter().filter(|name| is_shown(name, cx)).collect()
+}
+
+fn state(fixture: &Fixture) -> SessionState {
+    fixture.store.open(fixture.id).unwrap().summary.state
+}
+
+#[gpui::test]
+fn export_waits_for_every_part_of_the_review(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let (_, cx) = fixture.open(cx);
+    click("open-export", cx);
+    let all = ["todo-goal", "todo-decisions", "todo-confirmation"];
+    assert_eq!(to_do(cx), all);
+    assert!(is_shown("export-unavailable", cx) && !is_shown("export-to", cx));
+    assert!(is_shown("confirm-later", cx) && !is_shown("confirm", cx));
+
+    // The goal can be written here.
+    write("field-goal", "A slot is booked", cx);
+    assert_eq!(to_do(cx), all[1..]);
+    for _ in 0..3 {
+        click("go-to-undecided", cx);
+        assert!(!is_shown("export", cx));
+        click("exclude", cx);
+        click("open-export", cx);
+    }
+    assert_eq!(to_do(cx), ["todo-included", "todo-confirmation"]);
+    assert!(!is_shown("confirm", cx));
+    press("escape", cx);
+    click("step-0", cx);
+    click("include", cx);
+    click("mark-reviewed", cx);
+    click("open-export", cx);
+    assert_eq!(to_do(cx), ["todo-confirmation"]);
+    assert!(!is_shown("export-to", cx));
+    click("confirm", cx);
+    assert!(to_do(cx).is_empty() && is_shown("export-to", cx));
+    click("confirm", cx);
+    assert!(!is_shown("export-to", cx));
+    click("confirm", cx);
+
+    // Any change asks for it again, also a change of a decision.
+    write("field-goal", "Two slots are booked", cx);
+    assert_eq!(to_do(cx), ["todo-confirmation"]);
+    click("confirm", cx);
+    click("back-to-steps", cx);
+    click("undo-review", cx);
+    click("mark-reviewed", cx);
+    click("open-export", cx);
+    assert_eq!(to_do(cx), ["todo-confirmation"]);
+    click("confirm", cx);
+    // Unless there is none, it survives a restart.
+    wait_for_save(cx);
+    assert!(fixture.workflow().remaining().is_empty());
+}
+
+/// Reviews everything and opens the export screen, ready to export.
+fn ready_to_export(fixture: &Fixture, cx: &mut VisualTestContext) {
+    write("field-goal", "A slot is booked", cx);
+    for _ in 0..fixture.workflow().steps().len() {
+        click("mark-reviewed", cx);
+        if is_shown("next-undecided", cx) {
+            click("next-undecided", cx);
+        }
+    }
+    click("open-export", cx);
+    click("confirm", cx);
+}
+
+#[gpui::test]
+fn a_reviewed_recording_is_exported_and_completed(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let (_, cx) = fixture.open(cx);
+    ready_to_export(&fixture, cx);
+    let outside = tempfile::tempdir().unwrap();
+
+    click("export-to", cx);
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    assert!(is_shown("export-to", cx) && !is_shown("exported", cx));
+    assert!(!is_shown("not-exported", cx), "cancelling is no failure");
+
+    let taken = outside.path().join("taken");
+    fs::write(&taken, "mine").unwrap();
+    click("export-to", cx);
+    // Not twice at the same time.
+    assert!(is_shown("export-unavailable", cx));
+    cx.simulate_new_path_selection(|_| Some(taken.clone()));
+    cx.run_until_parked();
+    assert!(is_shown("not-exported", cx));
+    assert_eq!(fs::read(&taken).unwrap(), b"mine");
+    assert_eq!(state(&fixture), SessionState::Review);
+
+    // Without waiting for the last edit to be saved.
+    let bundle = outside.path().join("bundle");
+    write("field-goal", "Two slots are booked", cx);
+    click("confirm", cx);
+    click("export-to", cx);
+    cx.simulate_new_path_selection(|_| Some(bundle.clone()));
+    cx.run_until_parked();
+    assert!(is_shown("exported", cx) && is_shown("export-to", cx));
+    let guide = fs::read_to_string(bundle.join("workflow.md")).unwrap();
+    assert!(guide.starts_with("# Two slots are booked\n"));
+    assert_eq!(fs::read_dir(bundle.join("screenshots")).unwrap().count(), 3);
+    assert_eq!(state(&fixture), SessionState::Completed);
+    // Saving what was waiting before the export does not undo that.
+    wait_for_save(cx);
+    assert_eq!(state(&fixture), SessionState::Completed);
+
+    // It can be exported again, until something changes.
+    let again = outside.path().join("again");
+    click("export-to", cx);
+    cx.simulate_new_path_selection(|_| Some(again.clone()));
+    cx.run_until_parked();
+    assert!(again.join("manifest.json").exists());
+    write("field-goal", "Three slots are booked", cx);
+    wait_for_save(cx);
+    assert!(!is_shown("exported", cx) && !is_shown("export-to", cx));
+    assert_eq!(state(&fixture), SessionState::Review);
+}
+
+#[gpui::test]
+fn export_is_not_offered_without_steps_or_during_a_redaction(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(|_| {});
+    let mut other = cx.new_app();
+    let (_, window) = fixture.open(&mut other);
+    assert!(is_shown("empty", window) && !is_shown("open-export", window));
+
+    let fixture = sharing_clicks();
+    let (_, window) = fixture.open(cx);
+    click("redact-before", window);
+    click("add-area", window);
+    assert!(!is_shown("open-export", window));
+    click("cancel-redaction", window);
+    assert!(is_shown("open-export", window));
+}
+
+#[gpui::test]
+fn exporting_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let (workspace, cx) = fixture.open(cx);
+    ready_to_export(&fixture, cx);
+    press("escape", cx);
+    click("open-export", cx);
+    // Back to steps, the goal, the confirmation, and then the button.
+    for _ in 0..3 {
+        press("tab", cx);
+    }
+    press("space", cx);
+    assert_eq!(to_do(cx), ["todo-confirmation"]);
+    press("space", cx);
+    press("tab", cx);
+    press("enter", cx);
+    assert!(cx.did_prompt_for_new_path());
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    press("escape", cx);
+    assert!(is_shown("pane-steps", cx));
+    press("escape", cx);
+    let is_library = |workspace: &Workspace| matches!(workspace.screen, Screen::Library(_));
+    assert!(workspace.read_with(cx, |workspace, _| is_library(workspace)));
+}

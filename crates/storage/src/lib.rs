@@ -44,6 +44,7 @@ pub use blocked_apps::BlockedAppsStore;
 pub use error::{Error, Result};
 pub use journal::{Asset, Journal, MissingAsset};
 pub use live::{LiveRecording, Observation, Press, Refused, ResumeRefused, Sample, Status};
+pub use picture::CleanImage;
 pub use recording::Recording;
 pub use removal::Removal;
 
@@ -378,6 +379,27 @@ impl SessionStore {
         fs::read(self.dir(id).join(&image.path)).doing("read the image")
     }
 
+    /// Reads a captured image as a new file that holds its pixels and nothing else that the
+    /// stored file might.
+    pub fn read_clean_image(&self, id: SessionId, image: &Asset) -> Result<CleanImage> {
+        picture::redact(&self.read_image(id, image)?, &[])
+            .ok_or_else(|| Error::Damaged(format!("{} is not a readable image", image.id)))
+    }
+
+    /// Marks a session as completed after this version of its workflow was exported. It can be
+    /// completed already.
+    pub fn mark_exported(&self, id: SessionId, exported: &Workflow) -> Result<()> {
+        let dir = self.dir(id);
+        let (_lock, record) = lock_record(&dir)?;
+        if document::read_workflow(&dir)?.workflow != *exported {
+            return Err(Error::ChangedSinceExport);
+        }
+        if record.state == SessionState::Completed {
+            return Ok(());
+        }
+        record.after(SessionAction::Export)?.write(&dir)
+    }
+
     /// Changes the state of a session that is not being recorded. An action that is not
     /// allowed changes nothing. Recording itself goes through `start_recording`.
     pub fn transition(&self, id: SessionId, action: SessionAction) -> Result<()> {
@@ -541,7 +563,7 @@ fn write_redacted_images(dir: &Path, mut assets: Vec<Asset>, removal: &Removal) 
         let file = fs::read(dir.join(&old.path)).doing("read the image to redact")?;
         let redacted = picture::redact(&file, &image.areas)
             .ok_or_else(|| Error::Damaged(format!("{} is not a readable image", image.old)))?;
-        files::replace(&dir.join(ASSETS_DIR), &image.file_name(), &redacted).doing(DOING)?;
+        files::replace(&dir.join(ASSETS_DIR), &image.file_name(), &redacted.png).doing(DOING)?;
         assets.push(image.asset());
     }
     Ok(())

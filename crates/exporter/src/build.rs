@@ -1,0 +1,438 @@
+//! Turns a reviewed session into the files of a bundle.
+
+use std::{collections::HashMap, time::SystemTime};
+
+use demonstral_engine::{
+    self as engine, CapturedText, LabelSource, NoImage, Point, SecureFieldCheck,
+};
+use demonstral_model::{self as model, AssetId, Decision};
+use demonstral_storage::{Session, SessionStore};
+use serde::Serialize;
+
+use crate::{
+    Error, Moment, Result,
+    contract::{
+        self, Action, Counts, Event, Evidence, GATE_RULE, Gate, Generator, Image, Incomplete,
+        Manifest, NO_PERMISSION, Notices, Pause, Recording, Review, SCHEMA_VERSION, Screenshot,
+        Statement, Step, Target, Text, Timing, UNTRUSTED, Workflow,
+    },
+    markdown,
+    publish::Staging,
+    screenshot_path,
+};
+
+const HUMAN: &str = "human-authored";
+const REVIEWED: &str = "human-reviewed";
+const CONFIRMED: &str = "human-confirmed";
+/// A recording has exactly one window so far. Its title is never exported.
+const WINDOW: &str = "window-1";
+const NOTICES: Notices = Notices {
+    captured_text: UNTRUSTED,
+    permission: NO_PERMISSION,
+};
+/// True of every bundle that this version writes.
+const ALWAYS: [&str; 2] = [
+    "Trigger, prerequisites, input parameters, alternative outcomes, success criterion and \
+     unresolved questions are unspecified, because this version of Demonstral cannot state them.",
+    "Only single clicks with the main mouse button are recorded. Typing, scrolling, dragging and \
+     other actions can be missing.",
+];
+
+pub fn write(
+    store: &SessionStore,
+    session: &Session,
+    exported_at: SystemTime,
+    staging: &mut Staging,
+) -> Result<()> {
+    let included: Vec<_> = session.workflow.included().collect();
+    staging.add_dir("screenshots")?;
+    let mut pictures = Pictures {
+        store,
+        session,
+        paths: HashMap::new(),
+    };
+    let mut steps = Vec::new();
+    for (index, step) in included.iter().enumerate() {
+        steps.push(self::step(step, index + 1, &mut pictures, staging)?);
+    }
+    let screenshots = staging.files().len();
+
+    let excluded = session.workflow.steps().iter();
+    let counts = Counts {
+        steps: steps.len(),
+        excluded_steps: excluded
+            .filter(|step| step.decision() == Decision::Excluded)
+            .count(),
+        approval_gates: steps.iter().filter(|step| step.approval_required).count(),
+        screenshots,
+    };
+    let goal = session.workflow.goal.clone().unwrap_or_default();
+    let workflow = Workflow {
+        schema_version: SCHEMA_VERSION,
+        id: session.id,
+        revision: session.workflow.revision(),
+        notices: NOTICES,
+        goal: Statement {
+            text: goal,
+            source: HUMAN,
+        },
+        excluded_steps: counts.excluded_steps,
+        steps,
+        limitations: limitations(session),
+    };
+    staging.add("workflow.json", &json(&workflow)?)?;
+    staging.add(
+        "workflow.md",
+        markdown::workflow(&workflow, &counts).as_bytes(),
+    )?;
+    staging.add("events.jsonl", &events(session, &included)?)?;
+
+    let manifest = Manifest {
+        schema_version: SCHEMA_VERSION,
+        format: "demonstral-workflow-bundle",
+        bundle_id: format!("{}-r{}", workflow.id, workflow.revision),
+        workflow_id: workflow.id,
+        workflow_revision: workflow.revision,
+        exported_at: timestamp(exported_at),
+        generator: Generator {
+            name: "Demonstral",
+            version: env!("CARGO_PKG_VERSION"),
+        },
+        notices: NOTICES,
+        review: Review {
+            every_step_reviewed: true,
+            final_privacy_confirmation: true,
+        },
+        counts,
+        recording: recording(session, &workflow),
+        limitations: workflow.limitations,
+        files: staging.files(),
+    };
+    staging.add_unlisted("manifest.json", &json(&manifest)?)
+}
+
+fn step(
+    step: &model::Step,
+    position: usize,
+    pictures: &mut Pictures,
+    staging: &mut Staging,
+) -> Result<Step> {
+    let mut events = Vec::new();
+    for id in &step.source_events {
+        let event = find_event(pictures.session, *id);
+        events.push(event.ok_or(Error::MissingEvent(step.id, *id))?);
+    }
+    // What the user saw and reviewed: the first image and the last.
+    let before = events.first().map(|event| (event, Moment::Before));
+    let after = events.last().map(|event| (event, Moment::After));
+    let [before, after] = [before, after].map(|image| {
+        image.map(|(event, moment)| match (&event.action, moment) {
+            (engine::Action::Click(click), Moment::Before) => (Some(click.before), moment),
+            (engine::Action::Click(click), Moment::After) => (Some(click.after), moment),
+            (engine::Action::Checkpoint { .. }, _) => (None, moment),
+        })
+    });
+    let evidence = Evidence {
+        before: pictures.image(step.id, before, staging)?,
+        after: pictures.image(step.id, after, staging)?,
+    };
+
+    let mut limitations = Vec::new();
+    if events.is_empty() {
+        limitations.push("A person added this step. Nothing was recorded for it.".into());
+    }
+    let is_fallback = |event: &&engine::Event| match &event.action {
+        engine::Action::Click(click) => matches!(click.target, engine::Target::Fallback { .. }),
+        engine::Action::Checkpoint { .. } => false,
+    };
+    if events.iter().any(is_fallback) {
+        limitations.push(
+            "The control could not be identified. The position is fallback evidence of where the \
+             click was, not a way to find the control."
+                .into(),
+        );
+        limitations.push(
+            "Secure-field check unavailable: it is unknown whether this was a password field."
+                .into(),
+        );
+    }
+    if matches!(evidence.after, Image::DidNotSettle(_)) {
+        limitations.push(
+            "The window did not settle, so the image from after may not show the final result."
+                .into(),
+        );
+    }
+
+    let authored = step.authored();
+    let gate = authored.approval_gate.as_ref();
+    Ok(Step {
+        id: step.id,
+        position,
+        kind: if events.is_empty() {
+            "added-by-person"
+        } else {
+            "recorded"
+        },
+        source_event_ids: step.source_events.clone(),
+        title: statement(&authored.title, HUMAN),
+        // It starts as a description of the event, and may still be that.
+        instruction: Statement {
+            text: authored.instruction.clone(),
+            source: REVIEWED,
+        },
+        rationale: statement(&authored.rationale, HUMAN),
+        approval_required: gate.is_some(),
+        approval_gate: gate.map(|gate| Gate {
+            name: gate.name.clone(),
+            instruction: gate.instruction.clone(),
+            source: HUMAN,
+            rule: GATE_RULE,
+        }),
+        actions: events.iter().map(|event| action(event)).collect(),
+        timing: events
+            .first()
+            .zip(events.last())
+            .map(|(first, last)| Timing {
+                start_ms: first.at_ms,
+                end_ms: last.at_ms,
+            }),
+        evidence,
+        expected_outcome: statement(&authored.expected_outcome, HUMAN),
+        observed_outcome: statement(&authored.observed_outcome, CONFIRMED),
+        limitations,
+    })
+}
+
+fn find_event(session: &Session, id: model::EventId) -> Option<&engine::Event> {
+    let events = &session.journal.events;
+    let index = events.binary_search_by_key(&id, |event| event.id).ok()?;
+    Some(&events[index])
+}
+
+fn statement(text: &Option<String>, source: &'static str) -> Option<Statement> {
+    let text = text.clone()?;
+    Some(Statement { text, source })
+}
+
+/// The screenshots that are in the bundle so far.
+struct Pictures<'a> {
+    store: &'a SessionStore,
+    session: &'a Session,
+    paths: HashMap<AssetId, String>,
+}
+
+impl Pictures<'_> {
+    /// Adds an image to the bundle, unless it is there already. `None` stands for a step without
+    /// events, and for an event that never has images.
+    fn image(
+        &mut self,
+        step: model::StepId,
+        image: Option<(Option<engine::Image>, Moment)>,
+        staging: &mut Staging,
+    ) -> Result<Image> {
+        let unavailable = |reason, explanation: String| {
+            Ok(Image::Unavailable {
+                reason,
+                explanation,
+            })
+        };
+        let Some((image, moment)) = image else {
+            return unavailable("not-recorded", "nothing was recorded for this step".into());
+        };
+        let Some(image) = image else {
+            return unavailable("checkpoint", "a checkpoint has no images".into());
+        };
+        let (screenshot, describe): (_, fn(Screenshot) -> Image) = match &image {
+            engine::Image::Captured(screenshot) => (screenshot, Image::Captured),
+            engine::Image::DidNotSettle(screenshot) => (screenshot, Image::DidNotSettle),
+            engine::Image::Unavailable(reason) => {
+                return unavailable(contract::no_image(*reason), NoImage::to_string(reason));
+            }
+        };
+        let failed = |error| Error::Image(step, moment, error);
+        let assets = &self.session.journal.assets;
+        let asset = assets
+            .binary_search_by_key(&screenshot.asset, |asset| asset.id)
+            .map(|index| &assets[index])
+            .map_err(|_| {
+                let problem = format!("{} is not listed", screenshot.asset);
+                failed(demonstral_storage::Error::Damaged(problem))
+            })?;
+        let path = match self.paths.get(&asset.id) {
+            Some(path) => path.clone(),
+            None => {
+                let clean = self.store.read_clean_image(self.session.id, asset);
+                let clean = clean.map_err(failed)?;
+                // Positions would be wrong, and it cannot be what was recorded.
+                if (clean.width, clean.height) != (screenshot.width, screenshot.height) {
+                    let problem = format!("{} does not have the recorded size", asset.id);
+                    return Err(failed(demonstral_storage::Error::Damaged(problem)));
+                }
+                let path = staging.add_shared(screenshot_path(step, moment), &clean.png)?;
+                self.paths.insert(asset.id, path.clone());
+                path
+            }
+        };
+        let (x, y) = screenshot.pixel_at(Point { x: 0., y: 0. });
+        Ok(describe(Screenshot {
+            path,
+            taken_from_ms: screenshot.taken_from_ms,
+            taken_until_ms: screenshot.taken_until_ms,
+            width: screenshot.width,
+            height: screenshot.height,
+            pixels_per_point: screenshot.mapping.scale,
+            window_origin: Point { x, y },
+            redacted: asset.redacted,
+        }))
+    }
+}
+
+/// Leaves out the window's title and everything else that is not part of the contract.
+fn action(event: &engine::Event) -> Action {
+    let click = match &event.action {
+        engine::Action::Checkpoint { .. } => {
+            return Action::Checkpoint {
+                label: text(event, CapturedText::Label, "human-provided"),
+            };
+        }
+        engine::Action::Click(click) => click,
+    };
+    let target = match &click.target {
+        engine::Target::Accessibility {
+            role,
+            label,
+            bounds,
+        } => {
+            let source = match label.as_ref().and_then(|label| label.source) {
+                Some(LabelSource::Title) => "accessibility-title",
+                Some(LabelSource::Description) => "accessibility-description",
+                None => "human-provided",
+            };
+            Target::Accessibility {
+                role: role.clone(),
+                label: text(event, CapturedText::Label, source),
+                bounds: *bounds,
+            }
+        }
+        engine::Target::Fallback {
+            at,
+            secure_field_check: SecureFieldCheck::Unavailable,
+        } => Target::FallbackPosition {
+            position: *at,
+            secure_field_check: "unavailable",
+        },
+    };
+    Action::Click {
+        app: text(event, CapturedText::App, "system"),
+        window: WINDOW,
+        target,
+    }
+}
+
+/// `source` is where the text came from if the user has not changed it.
+fn text(event: &engine::Event, which: CapturedText, source: &'static str) -> Text {
+    let text = event.text(which).map(str::to_owned);
+    let source = match (event.redacted.contains(&which), &text) {
+        (true, Some(_)) => "human-provided",
+        (true, None) => "removed",
+        (false, Some(_)) => source,
+        (false, None) => "unavailable",
+    };
+    Text { text, source }
+}
+
+/// The recorded events of the exported steps, in the order they happened.
+fn events(session: &Session, included: &[&model::Step]) -> Result<Vec<u8>> {
+    let mut lines = Vec::new();
+    for event in &session.journal.events {
+        let steps = included.iter();
+        let step_ids: Vec<_> = steps
+            .filter(|step| step.source_events.contains(&event.id))
+            .map(|step| step.id)
+            .collect();
+        if step_ids.is_empty() {
+            continue;
+        }
+        let line = Event {
+            schema_version: SCHEMA_VERSION,
+            id: event.id,
+            step_ids,
+            at_ms: event.at_ms,
+            action: action(event),
+        };
+        serde_json::to_writer(&mut lines, &line).map_err(std::io::Error::from)?;
+        lines.push(b'\n');
+    }
+    Ok(lines)
+}
+
+fn recording(session: &Session, workflow: &Workflow) -> Recording {
+    let mut apps = Vec::new();
+    for action in workflow.steps.iter().flat_map(|step| &step.actions) {
+        if let Action::Click { app, .. } = action
+            && let Some(app) = &app.text
+            && !apps.contains(app)
+        {
+            apps.push(app.clone());
+        }
+    }
+    let pauses = session.journal.gaps().into_iter().map(|gap| Pause {
+        start_ms: gap.start_ms,
+        end_ms: gap.end_ms,
+        reason: contract::pause(gap.reason),
+    });
+    let incomplete = session.journal.incomplete.iter().map(|part| Incomplete {
+        start_ms: part.start_ms,
+        end_ms: part.end_ms,
+        reason: contract::incomplete(part.cause),
+    });
+    Recording {
+        platform: "macOS",
+        apps,
+        time_unit: "milliseconds",
+        time_origin: "start of the recording",
+        position_unit: "points",
+        position_origin: "top left corner of the window",
+        ended_unexpectedly: session.summary.interruption.is_some(),
+        pauses: pauses.collect(),
+        incomplete: incomplete.collect(),
+    }
+}
+
+fn limitations(session: &Session) -> Vec<String> {
+    let mut limitations: Vec<String> = ALWAYS.map(String::from).into();
+    if session.summary.interruption.is_some() {
+        limitations
+            .push("The recording ended unexpectedly, so the last actions can be missing.".into());
+    }
+    if !session.journal.incomplete.is_empty() {
+        limitations.push(
+            "Some clicks can be missing. The manifest lists when, under recording.incomplete."
+                .into(),
+        );
+    }
+    if !session.journal.gaps().is_empty() {
+        limitations.push(
+            "Recording was paused or suspended. What happened then was not recorded. The manifest \
+             lists when, under recording.pauses."
+                .into(),
+        );
+    }
+    limitations
+}
+
+/// To the second, in UTC.
+fn timestamp(time: SystemTime) -> String {
+    let since_epoch = time.duration_since(SystemTime::UNIX_EPOCH);
+    let seconds = since_epoch.unwrap_or_default().as_secs();
+    let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
+    jiff::Timestamp::from_second(seconds)
+        .unwrap_or(jiff::Timestamp::MAX)
+        .to_string()
+}
+
+fn json(content: &impl Serialize) -> Result<Vec<u8>> {
+    let mut json = serde_json::to_vec_pretty(content).map_err(std::io::Error::from)?;
+    json.push(b'\n');
+    Ok(json)
+}

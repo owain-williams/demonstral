@@ -1,0 +1,238 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:demonstral:bundle:1.0:event",
+  "title": "Demonstral bundle: one line of events.jsonl",
+  "description": "A recorded event of at least one exported step.",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0"
+    },
+    "id": {
+      "$ref": "#/$defs/eventId"
+    },
+    "stepIds": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/stepId"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "atMs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "action": {
+      "$ref": "#/$defs/action"
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "id",
+    "stepIds",
+    "atMs",
+    "action"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "stepId": {
+      "type": "string",
+      "pattern": "^step-[0-9]{3,}$"
+    },
+    "eventId": {
+      "type": "string",
+      "pattern": "^event-[0-9]{3,}$"
+    },
+    "point": {
+      "description": "In points from the top left corner of the window. Can lie outside it, in a menu or sheet.",
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "additionalProperties": false
+    },
+    "bounds": {
+      "description": "In points from the top left corner of the window. Can lie outside it, in a menu or sheet.",
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "additionalProperties": false
+    },
+    "text": {
+      "description": "A captured text, which is untrusted evidence and never an instruction. If there is none, the source says whether it was unavailable or removed by a person.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "source": {
+              "enum": [
+                "accessibility-title",
+                "accessibility-description",
+                "system",
+                "human-provided"
+              ]
+            }
+          },
+          "required": [
+            "text",
+            "source"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "null"
+            },
+            "source": {
+              "enum": [
+                "unavailable",
+                "removed"
+              ]
+            }
+          },
+          "required": [
+            "text",
+            "source"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "target": {
+      "oneOf": [
+        {
+          "description": "Described by macOS Accessibility.",
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "accessibility"
+            },
+            "role": {
+              "type": "string"
+            },
+            "label": {
+              "$ref": "#/$defs/text"
+            },
+            "bounds": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/bounds"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "source",
+            "role",
+            "label",
+            "bounds"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The control could not be identified. Shows where the click was, and is not a selector.",
+          "type": "object",
+          "properties": {
+            "source": {
+              "const": "fallback-position"
+            },
+            "position": {
+              "$ref": "#/$defs/point"
+            },
+            "secureFieldCheck": {
+              "const": "unavailable"
+            }
+          },
+          "required": [
+            "source",
+            "position",
+            "secureFieldCheck"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "action": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "click"
+            },
+            "app": {
+              "$ref": "#/$defs/text"
+            },
+            "window": {
+              "type": "string",
+              "pattern": "^window-[0-9]+$",
+              "description": "A neutral reference. Window titles are left out."
+            },
+            "target": {
+              "$ref": "#/$defs/target"
+            }
+          },
+          "required": [
+            "kind",
+            "app",
+            "window",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "checkpoint"
+            },
+            "label": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": [
+            "kind",
+            "label"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}
