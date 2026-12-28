@@ -10,6 +10,7 @@ mod guard;
 mod mouse;
 mod outline;
 mod permissions;
+mod reveal;
 mod screenshot;
 mod windows;
 
@@ -17,6 +18,7 @@ pub use guard::{Focused, Found, Guard, secure_input};
 pub use mouse::{Handler, Input, Missed, Observer};
 pub use outline::Outline;
 pub use permissions::{Permission, is_granted, request};
+pub use reveal::reveal_folder;
 pub use screenshot::{Camera, NoShot};
 pub use windows::{AppWindow, Frame, Window, app_windows, on_screen_windows};
 

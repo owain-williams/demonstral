@@ -41,6 +41,17 @@ pub struct Authored {
     pub observed_outcome: Option<String>,
     #[serde(default)]
     pub approval_gate: Option<ApprovalGate>,
+    /// What else can happen. Human-authored, and never observed.
+    #[serde(default)]
+    pub branch_notes: Vec<BranchNote>,
+}
+
+/// What to do or expect if something other than the recorded course happens.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchNote {
+    pub condition: String,
+    pub outcome: String,
 }
 
 /// A point at which an agent must stop until a person approves.
@@ -69,6 +80,8 @@ pub enum Missing {
     TextEntry,
     GateName,
     GateInstruction,
+    BranchCondition,
+    BranchOutcome,
 }
 
 impl fmt::Display for Missing {
@@ -78,6 +91,8 @@ impl fmt::Display for Missing {
             Self::TextEntry => "Say what to enter here, or exclude the step.",
             Self::GateName => "Name the approval gate.",
             Self::GateInstruction => "Say what the approval gate asks for.",
+            Self::BranchCondition => "Say when each branch note applies.",
+            Self::BranchOutcome => "Say what to do or expect in each branch note.",
         })
     }
 }
@@ -130,6 +145,7 @@ impl Step {
     /// Everything that stands in the way of marking it as reviewed.
     pub fn missing(&self) -> Vec<Missing> {
         let gate = self.authored.approval_gate.as_ref();
+        let notes = &self.authored.branch_notes;
         [
             (
                 self.authored.instruction.is_empty(),
@@ -146,6 +162,14 @@ impl Step {
             (
                 gate.is_some_and(|gate| gate.instruction.is_empty()),
                 Missing::GateInstruction,
+            ),
+            (
+                notes.iter().any(|note| note.condition.is_empty()),
+                Missing::BranchCondition,
+            ),
+            (
+                notes.iter().any(|note| note.outcome.is_empty()),
+                Missing::BranchOutcome,
             ),
         ]
         .into_iter()
@@ -181,7 +205,9 @@ impl Step {
                 &mut authored.expected_outcome,
                 &mut authored.observed_outcome,
             ];
-            let texts = optional.into_iter().flatten().chain(gate);
+            let notes = authored.branch_notes.iter_mut();
+            let notes = notes.flat_map(|note| [&mut note.condition, &mut note.outcome]);
+            let texts = optional.into_iter().flatten().chain(gate).chain(notes);
             for text in texts.chain([&mut authored.instruction]) {
                 if let Some(new) = rewrite(text) {
                     *text = new;
@@ -208,7 +234,8 @@ impl Step {
 }
 
 impl Authored {
-    /// Drops space around every text. A blank optional text counts as none.
+    /// Drops space around every text. A blank optional text counts as none, and so does a branch
+    /// note without any text.
     fn tidy(&mut self) {
         for optional in [
             &mut self.title,
@@ -223,6 +250,12 @@ impl Authored {
             gate.name = gate.name.trim().into();
             gate.instruction = gate.instruction.trim().into();
         }
+        for note in &mut self.branch_notes {
+            note.condition = note.condition.trim().into();
+            note.outcome = note.outcome.trim().into();
+        }
+        self.branch_notes
+            .retain(|note| !note.condition.is_empty() || !note.outcome.is_empty());
     }
 }
 
@@ -234,7 +267,7 @@ pub(crate) fn text(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Requirement, Workflow};
+    use crate::{Details, Requirement, Workflow};
 
     fn workflow() -> (Workflow, StepId) {
         let mut workflow = Workflow::default();
@@ -244,13 +277,19 @@ mod tests {
 
     #[test]
     fn any_real_edit_of_a_reviewed_step_needs_review_again() {
-        let edits: [fn(&mut Authored); 6] = [
+        let edits: [fn(&mut Authored); 7] = [
             |step| step.title = Some("Approve".into()),
             |step| step.instruction = "Press Approve".into(),
             |step| step.rationale = Some("It is due".into()),
             |step| step.expected_outcome = Some("It is approved".into()),
             |step| step.observed_outcome = Some("It was approved".into()),
             |step| step.approval_gate = Some(ApprovalGate::default()),
+            |step| {
+                step.branch_notes.push(BranchNote {
+                    condition: "It is late".into(),
+                    outcome: "Wait".into(),
+                });
+            },
         ];
         for edit in edits {
             let (mut workflow, id) = workflow();
@@ -260,6 +299,9 @@ mod tests {
             // Neither of these changes what was reviewed.
             assert!(!workflow.edit_step(id, |step| step.instruction.push(' ')));
             assert!(!workflow.edit_step(id, |step| step.title = Some("  ".into())));
+            assert!(!workflow.edit_step(id, |step| {
+                step.branch_notes.push(BranchNote::default());
+            }));
             assert_eq!(workflow.step(id).unwrap().decision(), Decision::Reviewed);
 
             assert!(workflow.edit_step(id, edit));
@@ -286,6 +328,19 @@ mod tests {
         let excluded = workflow.add_step("Type secret", vec![]);
         let other = workflow.add_step("Unrelated", vec![EventId(3)]);
         workflow.set_goal("Find secret");
+        workflow.edit_details(|details| {
+            let list = || vec![String::from("a secret b")];
+            *details = Details {
+                trigger: list().pop(),
+                prerequisites: list(),
+                assumptions: list(),
+                permissions: list(),
+                limitations: list(),
+                success_criterion: list().pop(),
+                verification: list(),
+                questions: list(),
+            };
+        });
         workflow.edit_step(first, |step| {
             let text = || Some(String::from("a secret b"));
             *step = Authored {
@@ -298,6 +353,10 @@ mod tests {
                     name: "secret".into(),
                     instruction: "secret".into(),
                 }),
+                branch_notes: vec![BranchNote {
+                    condition: "secret".into(),
+                    outcome: "secret".into(),
+                }],
             };
         });
         for id in [first, by_event, other] {
@@ -310,6 +369,7 @@ mod tests {
         });
         assert!(!serde_json::to_string(&workflow).unwrap().contains("secret"));
         assert_eq!(workflow.goal.as_deref(), Some("Find X"));
+        assert_eq!(workflow.details().questions, ["a X b"]);
         let gate = workflow
             .step(first)
             .unwrap()
@@ -329,13 +389,21 @@ mod tests {
         workflow.edit_step(id, |step| {
             step.instruction = " ".into();
             step.approval_gate = Some(ApprovalGate::default());
+            for (condition, outcome) in [("It is late", ""), ("", "Wait")] {
+                step.branch_notes.push(BranchNote {
+                    condition: condition.into(),
+                    outcome: outcome.into(),
+                });
+            }
         });
         assert_eq!(
             workflow.decide(id, Decision::Reviewed),
             Err(vec![
                 Missing::Instruction,
                 Missing::GateName,
-                Missing::GateInstruction
+                Missing::GateInstruction,
+                Missing::BranchCondition,
+                Missing::BranchOutcome
             ])
         );
         assert_eq!(workflow.step(id).unwrap().decision(), Decision::NeedsReview);

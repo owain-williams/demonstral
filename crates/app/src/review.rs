@@ -1,8 +1,10 @@
 //! The review workspace: steps on the left, their evidence in the centre, and what the user
 //! writes and decides about them on the right.
 
+mod details;
 mod evidence;
 mod export;
+mod preview;
 mod redaction;
 mod saver;
 
@@ -21,10 +23,12 @@ use gpui::{
 
 use crate::{
     library::recording_availability,
+    system::{Services, System},
     text_input::{Edited, TextInput},
     theme::{self, TOKENS},
     ui, workspace,
 };
+use details::Details;
 use evidence::Mark;
 use export::Export;
 use redaction::{Draft, TextEdit};
@@ -58,7 +62,7 @@ actions!(
 );
 
 pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
-    let (steps, evidence) = (Some("StepList"), Some("Evidence"));
+    let (steps, evidence) = (Some("StepList"), Some("Evidence || Preview"));
     [
         KeyBinding::new("up", PreviousStep, steps),
         KeyBinding::new("down", NextStep, steps),
@@ -183,6 +187,7 @@ struct Editor {
     step: StepId,
     /// In the order of `Field::ALL`.
     inputs: Vec<Entity<TextInput>>,
+    notes: details::List,
     _edits: Vec<Subscription>,
 }
 
@@ -226,6 +231,7 @@ type Part = (Option<FocusHandle>, AnyElement);
 
 pub struct Review {
     store: SessionStore,
+    system: Arc<dyn System>,
     session: Session,
     saver: Arc<Saver>,
     saving: Saving,
@@ -233,6 +239,7 @@ pub struct Review {
     _autosave: Task<()>,
     goal: Entity<TextInput>,
     _goal_edits: Subscription,
+    details: Details,
     editor: Option<Editor>,
     /// Those of the selected step only, because each can take up many megabytes.
     pictures: HashMap<AssetId, Picture>,
@@ -258,10 +265,13 @@ pub struct Review {
 }
 
 impl Review {
-    pub fn new(store: SessionStore, session: Session, cx: &mut Context<Self>) -> Self {
+    pub fn new(services: Services, session: Session, cx: &mut Context<Self>) -> Self {
+        let Services { store, system, .. } = services;
         let (goal, goal_edits) = Self::goal_input(&session, cx);
         let subscriptions = vec![
-            cx.on_app_quit(|this, _| {
+            cx.on_app_quit(|this, cx| {
+                // Saving would wait for it.
+                this.clear_preview(cx);
                 this.save_before_exit();
                 async {}
             }),
@@ -270,16 +280,20 @@ impl Review {
                 for (_, picture) in this.pictures.drain() {
                     drop_picture(picture, cx);
                 }
+                this.clear_preview(cx);
             }),
         ];
+        let details = Details::new(session.workflow.details(), false, cx);
         let tab_stop = || cx.focus_handle().tab_stop(true);
         let mut review = Self {
             saver: Arc::new(Saver::new(store.clone(), session.id)),
             store,
+            system,
             saving: Saving::Saved,
             _autosave: Task::ready(()),
             goal,
             _goal_edits: goal_edits,
+            details,
             editor: None,
             pictures: HashMap::new(),
             shows_large_images: false,
@@ -325,6 +339,8 @@ impl Review {
     /// Fills every text field again after a redaction changed what the user wrote.
     fn show_written_again(&mut self, cx: &mut Context<Self>) {
         (self.goal, self._goal_edits) = Self::goal_input(&self.session, cx);
+        let details = self.session.workflow.details();
+        self.details = Details::new(details, self.details.is_open, cx);
         if let Some(editor) = &self.editor {
             self.edit_fields_of(editor.step, cx);
         }
@@ -396,11 +412,11 @@ impl Review {
     /// The workflow was edited.
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.saver.put(self.session.workflow.clone());
-        self.export.workflow_changed();
         // A failure stays on screen until a save works.
         if self.saving == Saving::Saved {
             self.saving = Saving::Waiting;
         }
+        self.workflow_changed(cx);
         self._autosave = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
             if let Ok(save) = this.update(cx, |this, cx| this.save(cx)) {
@@ -467,9 +483,11 @@ impl Review {
                 })
             })
             .collect();
+        let notes = details::note_list(step, cx);
         self.editor = Some(Editor {
             step: id,
             inputs,
+            notes,
             _edits: edits,
         });
     }
@@ -652,7 +670,8 @@ impl Review {
                     let (store, session) = (self.store.clone(), self.session.id);
                     let asset = assets[index].clone();
                     let load = cx.background_spawn(async move {
-                        evidence::decode(store.read_image(session, &asset), &screenshot)
+                        let size = (screenshot.width, screenshot.height);
+                        evidence::decode(store.read_image(session, &asset), size)
                     });
                     self.loading(id, load, cx)
                 }
@@ -690,17 +709,21 @@ impl Review {
     }
 
     fn scroll_evidence(&self, by: Pixels, cx: &mut Context<Self>) {
-        let scroll = &self.evidence_scroll;
-        let lowest = -scroll.max_offset().y;
-        let mut offset = scroll.offset();
-        offset.y = (offset.y + by).clamp(lowest.min(px(0.)), px(0.));
-        scroll.set_offset(offset);
-        cx.notify();
+        scroll_by(&self.evidence_scroll, by, cx);
     }
 
     fn page(&self) -> Pixels {
         self.evidence_scroll.bounds().size.height * 0.8
     }
+}
+
+/// Moves the content down, or up if this is negative, but not beyond its ends.
+fn scroll_by(scroll: &ScrollHandle, by: Pixels, cx: &mut Context<Review>) {
+    let lowest = -scroll.max_offset().y;
+    let mut offset = scroll.offset();
+    offset.y = (offset.y + by).clamp(lowest.min(px(0.)), px(0.));
+    scroll.set_offset(offset);
+    cx.notify();
 }
 
 /// Whether the three panes fit side by side.
@@ -1197,6 +1220,7 @@ impl Review {
             ]
             .map(show),
         );
+        parts.extend(self.note_parts(cx));
         let has_gate = step.authored().approval_gate.is_some();
         parts.push((
             Some(self.gate_focus.clone()),
@@ -1465,17 +1489,29 @@ fn tag(icon: &'static str, label: &'static str, color: Rgba) -> Div {
         .child(text!(id = "state", label))
 }
 
+/// Says where a text comes from.
+fn origin_tag(origin: &'static str, cx: &App) -> Div {
+    div()
+        .px(px(8.))
+        .border_1()
+        .border_color(theme::colors(cx).muted)
+        .rounded(px(TOKENS.radius.control))
+        .text_size(px(TOKENS.type_size.caption))
+        .child(text!(id = "origin", origin))
+}
+
 fn field(
-    label: &'static str,
+    label: impl Into<SharedString>,
     hint: Option<&'static str>,
     origin: Option<&'static str>,
-    selector: &'static str,
+    selector: impl Into<String>,
     input: &Entity<TextInput>,
     cx: &App,
 ) -> Part {
     let colors = theme::colors(cx);
+    let (label, selector) = (label.into(), selector.into());
     let element = div()
-        .id(label)
+        .id(label.clone())
         .flex()
         .flex_col()
         .gap(px(4.))
@@ -1490,15 +1526,7 @@ fn field(
                         .font_weight(FontWeight::BOLD)
                         .child(text!(id = "label", label)),
                 )
-                .children(origin.map(|origin| {
-                    div()
-                        .px(px(8.))
-                        .border_1()
-                        .border_color(colors.muted)
-                        .rounded(px(TOKENS.radius.control))
-                        .text_size(px(TOKENS.type_size.caption))
-                        .child(text!(id = "origin", origin))
-                })),
+                .children(origin.map(|origin| origin_tag(origin, cx))),
         )
         .children(hint.map(|hint| {
             div()
@@ -1506,11 +1534,7 @@ fn field(
                 .text_color(colors.muted)
                 .child(text!(id = "hint", hint))
         }))
-        .child(
-            div()
-                .debug_selector(move || selector.into())
-                .child(input.clone()),
-        );
+        .child(div().debug_selector(move || selector).child(input.clone()));
     let focus = input.read(cx).focus_handle(cx);
     (Some(focus), element.into_any_element())
 }
@@ -1668,15 +1692,15 @@ impl Render for Review {
             let rows = self.session.workflow.steps().len().min(3);
             // With the border of the list.
             let height = ROW_HEIGHT * rows as f32 + px(4.);
-            let mut parts = vec![
-                (None, warning.into_any_element()),
-                self.goal(cx),
+            let mut parts = vec![(None, warning.into_any_element()), self.goal(cx)];
+            parts.extend(self.details_parts(cx));
+            parts.extend([
                 (None, undecided.into_any_element()),
                 (
                     Some(self.list_focus.clone()),
                     self.list(cx).h(height).into_any_element(),
                 ),
-            ];
+            ]);
             parts.extend(self.evidence(&step, viewport.width - px(96.), cx));
             parts.extend(self.fields(&step, cx));
             parts.push(self.decision(&step, cx));
@@ -1747,6 +1771,7 @@ impl Render for Review {
             );
 
         let mut parts = vec![self.goal(cx)];
+        parts.extend(self.details_parts(cx));
         parts.extend(self.fields(&step, cx));
         let scroll = self.details_scroll.clone();
         self.follow_focus(&parts, &scroll, window);

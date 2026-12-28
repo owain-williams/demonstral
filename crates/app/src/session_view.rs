@@ -80,7 +80,7 @@ impl SessionView {
     fn opened_session(services: Services, session: Session, cx: &mut Context<Self>) -> Content {
         let state = session.summary.state;
         if !matches!(state, SessionState::Draft | SessionState::Ready) {
-            let review = cx.new(|cx| Review::new(services.store, session, cx));
+            let review = cx.new(|cx| Review::new(services, session, cx));
             // The header shows whether edits are saved.
             cx.observe(&review, |_, _, cx| cx.notify()).detach();
             return Content::Review(review);

@@ -1,6 +1,6 @@
 //! What the screens use from outside GPUI, so that tests can stand in for macOS.
 
-use std::{any::Any, sync::Arc, time::Instant};
+use std::{any::Any, path::Path, sync::Arc, time::Instant};
 
 use demonstral_engine::Shot;
 use demonstral_platform::{
@@ -73,7 +73,7 @@ impl Observing for Observer {
     }
 }
 
-/// What setting up and making a recording needs from macOS. Only what `watch` returns observes
+/// What the screens need from macOS. Only what `watch` returns observes
 /// input or reads a window's pixels.
 pub trait System: Send + Sync {
     fn is_granted(&self, permission: Permission) -> bool;
@@ -87,6 +87,8 @@ pub trait System: Send + Sync {
     /// screenshots of it. Only for
     /// a recording that the user has started.
     fn watch(&self, window: &AppWindow, handler: Handler) -> Watch;
+    /// Shows a folder in Finder. Returns whether that was possible.
+    fn reveal_folder(&self, path: &Path) -> bool;
 }
 
 pub struct Mac;
@@ -136,12 +138,16 @@ impl System for Mac {
             observer: Box::new(observer),
         }
     }
+
+    fn reveal_folder(&self, path: &Path) -> bool {
+        demonstral_platform::reveal_folder(path)
+    }
 }
 
 #[cfg(test)]
 pub mod fake {
     use std::{
-        path::Path,
+        path::PathBuf,
         sync::{Mutex, MutexGuard},
         time::Instant,
     };
@@ -181,6 +187,8 @@ pub mod fake {
         pub no_shot: Option<NoShot>,
         /// Screenshots taken so far.
         pub shots: usize,
+        /// Folders shown in Finder.
+        pub revealed: Vec<PathBuf>,
         /// Runs once, during the next screenshot.
         pub during_shot: Option<Box<dyn FnOnce() + Send>>,
     }
@@ -202,6 +210,7 @@ pub mod fake {
                 is_moving: false,
                 no_shot: None,
                 shots: 0,
+                revealed: Vec::new(),
                 during_shot: None,
             }
         }
@@ -358,6 +367,11 @@ pub mod fake {
                 },
                 observer: Box::new(Observed(observed, self.0.clone())),
             }
+        }
+
+        fn reveal_folder(&self, path: &Path) -> bool {
+            self.state().revealed.push(path.into());
+            true
         }
     }
 

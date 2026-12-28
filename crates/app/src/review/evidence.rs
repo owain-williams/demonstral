@@ -249,7 +249,7 @@ pub fn mark(target: &Target, screenshot: &Screenshot) -> Option<Mark> {
 /// Can take a while.
 pub fn decode(
     file: Result<Vec<u8>, Error>,
-    screenshot: &Screenshot,
+    size: (u32, u32),
 ) -> Result<Arc<RenderImage>, &'static str> {
     let file = file.map_err(|error| match error {
         Error::Io(_, error) if error.kind() == io::ErrorKind::NotFound => {
@@ -261,7 +261,7 @@ pub fn decode(
         .map_err(|_| "its file is damaged")?
         .into_rgba8();
     // Otherwise the target would be marked in the wrong place.
-    if pixels.dimensions() != (screenshot.width, screenshot.height) {
+    if pixels.dimensions() != size {
         return Err("its file does not have the size that was recorded");
     }
     // GPUI wants BGRA.
@@ -517,13 +517,13 @@ mod tests {
             .write_to(&mut file, ImageFormat::Png)
             .unwrap();
         let file = file.into_inner();
-        let shown = decode(Ok(file.clone()), &screenshot(4, 2)).unwrap();
+        let shown = decode(Ok(file.clone()), (4, 2)).unwrap();
         assert_eq!(shown.as_bytes(0).unwrap()[..4], [30, 20, 10, 255]);
 
-        let problem = |file, screenshot| decode(file, &screenshot).err().unwrap();
-        assert!(problem(Ok(file.clone()), screenshot(2, 4)).contains("size"));
-        assert!(problem(Ok(file[..20].to_vec()), screenshot(4, 2)).contains("damaged"));
+        let problem = |file, size| decode(file, size).err().unwrap();
+        assert!(problem(Ok(file.clone()), (2, 4)).contains("size"));
+        assert!(problem(Ok(file[..20].to_vec()), (4, 2)).contains("damaged"));
         let missing = Error::Io("read", io::ErrorKind::NotFound.into());
-        assert!(problem(Err(missing), screenshot(4, 2)).contains("missing"));
+        assert!(problem(Err(missing), (4, 2)).contains("missing"));
     }
 }

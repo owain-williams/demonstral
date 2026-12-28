@@ -25,9 +25,9 @@ use crate::{
 const SESSION_VERSION: u32 = 6;
 /// Version 2 added review decisions, outcomes, rationales and approval gates to steps, and
 /// version 3 the events that are being deleted, version 4 the texts and images that are being
-/// redacted, version 5 the revision and the final privacy confirmation, and version 6 steps where
-/// text was entered.
-const WORKFLOW_VERSION: u32 = 6;
+/// redacted, version 5 the revision and the final privacy confirmation, version 6 the details of
+/// the workflow and branch notes, and version 7 steps where text was entered.
+const WORKFLOW_VERSION: u32 = 7;
 
 const SESSION_FILE: &str = "session.json";
 const WORKFLOW_FILE: &str = "workflow.json";
@@ -96,9 +96,9 @@ pub struct WorkflowDocument {
 
 pub fn read_workflow(dir: &Path) -> Result<WorkflowDocument> {
     let document: WorkflowDocument = read(dir, WORKFLOW_FILE, WORKFLOW_VERSION)?;
-    if !document.workflow.has_consistent_ids() {
+    if let Some(id) = document.workflow.conflicting_id() {
         return Err(Error::Damaged(format!(
-            "{WORKFLOW_FILE} has conflicting step IDs"
+            "{WORKFLOW_FILE} has conflicting step IDs ({id})"
         )));
     }
     Ok(document)

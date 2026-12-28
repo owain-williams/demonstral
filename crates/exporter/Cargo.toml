@@ -14,6 +14,8 @@ demonstral-engine.workspace = true
 demonstral-model.workspace = true
 demonstral-storage.workspace = true
 jiff.workspace = true
+jsonschema.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -21,5 +23,4 @@ tempfile.workspace = true
 
 [dev-dependencies]
 demonstral-policy.workspace = true
-jsonschema.workspace = true
 png.workspace = true
