@@ -132,7 +132,7 @@ impl fmt::Display for ParameterProblem {
             Self::Unknown(place, name) => {
                 write!(
                     f,
-                    "{place} refers to {{{{{name}}}}}, which is not an input."
+                    "{place} refers to {{{{{name}}}}}, which is not an input. If it is only text, write \\{{{{{name}}}}}."
                 )
             }
         }
@@ -224,6 +224,7 @@ pub(crate) fn reference(name: &str) -> String {
 }
 
 /// Every `{{name}}` in a text: where it is, and the name, whether or not there is such a parameter.
+/// After a backslash it is only text, as `literal` writes it.
 pub fn references(text: &str) -> Vec<(Range<usize>, String)> {
     let mut found = Vec::new();
     let mut from = 0;
@@ -232,11 +233,26 @@ pub fn references(text: &str) -> Vec<(Range<usize>, String)> {
         // The innermost, if there are more braces than two.
         if let Some(start) = text[from..end].rfind("{{") {
             let start = from + start;
-            found.push((start..end + 2, tidy_name(&text[start + 2..end])));
+            if !text[..start].ends_with('\\') {
+                found.push((start..end + 2, tidy_name(&text[start + 2..end])));
+            }
         }
         from = end + 2;
     }
     found
+}
+
+/// A text in which nothing refers to a parameter, for one that was captured. Redaction finds the
+/// original in it despite the backslashes.
+pub fn literal(text: &str) -> String {
+    let mut literal = String::new();
+    let mut from = 0;
+    for (at, _) in references(text) {
+        literal.push_str(&text[from..at.start]);
+        literal.push('\\');
+        from = at.start;
+    }
+    literal + &text[from..]
 }
 
 pub(crate) fn refers_to(text: &str, name: &str) -> bool {
@@ -380,9 +396,9 @@ mod tests {
         assert_eq!(
             problems(&workflow),
             [
-                "The goal refers to {{x}}, which is not an input.",
-                "A workflow detail refers to {{y}}, which is not an input.",
-                "step-002 refers to {{z}}, which is not an input.",
+                "The goal refers to {{x}}, which is not an input. If it is only text, write \\{{x}}.",
+                "A workflow detail refers to {{y}}, which is not an input. If it is only text, write \\{{y}}.",
+                "step-002 refers to {{z}}, which is not an input. If it is only text, write \\{{z}}.",
             ]
         );
     }
@@ -410,7 +426,7 @@ mod tests {
                 workflow.edit_parameter(0, |parameter| parameter.name = name.into())
             });
         }
-        let unknown = "step-001 refers to {{date}}, which is not an input.";
+        let unknown = "step-001 refers to {{date}}, which is not an input. If it is only text, write \\{{date}}.";
         assert_eq!(problems(&workflow), [unknown]);
         assert_eq!(workflow.outdated_reference(0), Some("date"));
         history.change(&mut workflow, Kind::Edit, None, |workflow| {
@@ -433,6 +449,51 @@ mod tests {
     }
 
     #[test]
+    fn braces_after_a_backslash_are_only_text() {
+        for (text, expected) in [
+            ("Click “{{a}}”, {{ b }}", r"Click “\{{a}}”, \{{ b }}"),
+            ("{{{a}}} {{x {{b}} }}", r"{\{{a}}} {{x \{{b}} }}"),
+            (r"\{{a}}", r"\{{a}}"),
+            ("{a} }} {{", "{a} }} {{"),
+        ] {
+            assert_eq!(literal(text), expected);
+            assert_eq!(references(expected), []);
+        }
+        assert_eq!(rename(r"\{{a}} {{a}}", "a", "b").unwrap(), r"\{{a}} {{b}}");
+    }
+
+    #[test]
+    fn an_invalid_name_that_is_in_use_can_be_corrected_everywhere() {
+        // As the user wrote it, and as a redaction leaves it.
+        let (mut written, ids) = workflow();
+        for name in ["a.b", "date"] {
+            written.edit_parameter(0, |parameter| parameter.name = name.into());
+        }
+        written.edit_parameter(0, |parameter| parameter.name = "a.b".into());
+        assert!(!written.update_references(0), "it is still invalid");
+        written.edit_step(ids[0], |step| step.instruction = "Enter {{a.b}}".into());
+        written.edit_step(ids[2], |step| step.instruction.clear());
+        let (mut redacted, _) = workflow();
+        redacted.redact(&[], |text| {
+            text.contains("date")
+                .then(|| text.replace("date", "[removed] date"))
+        });
+        for (mut workflow, old) in [(written, "a.b"), (redacted, "[removed] date")] {
+            assert_eq!(
+                instruction(&workflow, ids[0]),
+                format!("Enter {{{{{old}}}}}")
+            );
+            for name in ["d.", "day"] {
+                workflow.edit_parameter(0, |parameter| parameter.name = name.into());
+                assert_eq!(workflow.outdated_reference(0), Some(old));
+            }
+            assert!(workflow.update_references(0));
+            assert_eq!(instruction(&workflow, ids[0]), "Enter {{day}}");
+            assert_eq!(problems(&workflow), [""; 0]);
+        }
+    }
+
+    #[test]
     fn references_to_another_input_are_never_taken_over() {
         let (mut workflow, ids) = workflow();
         workflow.edit_details(|details| details.parameters.push(named("d")));
@@ -450,7 +511,9 @@ mod tests {
         workflow.edit_details(|details| details.parameters.clear());
         assert_eq!(
             problems(&workflow),
-            ["step-001 refers to {{date}}, which is not an input."]
+            [
+                "step-001 refers to {{date}}, which is not an input. If it is only text, write \\{{date}}."
+            ]
         );
     }
 

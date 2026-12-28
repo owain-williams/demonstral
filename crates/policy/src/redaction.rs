@@ -125,7 +125,8 @@ fn replace(text: &str, original: &str, by: &str) -> String {
 }
 
 /// Where a text occurs first, as start and end. All white space counts as the same, because text
-/// fields turn line breaks into spaces.
+/// fields turn line breaks into spaces. The backslash that instructions have before `{{` in a
+/// captured text is passed over, because it is not part of the original.
 fn find(text: &str, wanted: &str) -> Option<(usize, usize)> {
     find_anywhere(text, wanted, wanted.chars().count() <= SHORT)
 }
@@ -135,7 +136,11 @@ fn find_anywhere(text: &str, wanted: &str, must_be_word: bool) -> Option<(usize,
     text.char_indices().find_map(|(start, _)| {
         let mut found = text[start..].char_indices();
         for wanted in wanted.chars() {
-            if !is_same(found.next()?.1, wanted) {
+            let (at, mut letter) = found.next()?;
+            if letter == '\\' && wanted != '\\' && text[start + at..].starts_with("\\{{") {
+                letter = found.next()?.1;
+            }
+            if !is_same(letter, wanted) {
                 return None;
             }
         }
@@ -195,6 +200,19 @@ mod tests {
         );
         assert_eq!(redact("Jane Doe", "", "John Doe"), None);
         assert_eq!(redact("1234", "", "ID12345").unwrap(), "ID[removed]5");
+    }
+
+    #[test]
+    fn a_text_is_found_despite_escaped_braces() {
+        for (original, text) in [
+            ("{{key 1}}", r"Click “\{{key 1}}” (button)"),
+            ("Jane {{key}} Doe", r"Click “Jane \{{key}} Doe” (button)"),
+            ("{{{key}}}", r"Click “{\{{key}}}” (button)"),
+            (r"a\{{key}}", r"Click “a\{{key}}” (button)"),
+        ] {
+            let redacted = redact(original, "", text);
+            assert_eq!(redacted.as_deref(), Some("Click “[removed]” (button)"));
+        }
     }
 
     #[test]

@@ -817,6 +817,59 @@ fn inputs_of_every_type_are_exported_for_an_agent() {
 }
 
 #[test]
+fn braces_in_a_captured_label_are_never_an_input() {
+    let none = Image::Unavailable(NoImage::NotInTime);
+    let fixture = Fixture::new(|recording| {
+        click(
+            recording,
+            1000,
+            button(Some("Open {{baseUrl}}")),
+            none,
+            none,
+        );
+    });
+    fixture.finish_review();
+    assert_sound(&fixture.export("without").unwrap());
+
+    // Not even if there is an input with that name, which then gets another.
+    fixture.edit(|workflow| {
+        workflow.edit_details(|details| {
+            details.parameters.push(Parameter {
+                name: "baseUrl".into(),
+                description: "The address".into(),
+                ..Parameter::default()
+            });
+        });
+        workflow.set_goal("Open {{baseUrl}}");
+        workflow.edit_parameter(0, |parameter| parameter.name = "address".into());
+        assert!(workflow.update_references(0));
+        assert_eq!(workflow.goal.as_deref(), Some("Open {{address}}"));
+        assert!(workflow.confirm(true));
+    });
+    let bundle = fixture.export("with").unwrap();
+    assert_sound(&bundle);
+    let step = &json(&bundle, "workflow.json")["steps"][0];
+    let instruction = r"Click “Open \{{baseUrl}}” (button)";
+    assert_eq!(step["instruction"]["text"], instruction);
+    assert_eq!(
+        step["actions"][0]["target"]["label"]["text"],
+        "Open {{baseUrl}}"
+    );
+    assert!(!markdown(&bundle).contains("`{{baseUrl}}`"));
+
+    // Redacting the label removes it from the instruction too.
+    let mut session = fixture.store.open(fixture.id).unwrap();
+    let event = session.journal.events[0].id;
+    let removal = session.redact_text(event, CapturedText::Label, "").unwrap();
+    let store = &fixture.store;
+    store
+        .remove(fixture.id, &session.workflow, removal)
+        .unwrap();
+    let workflow = fs::read_to_string(fixture.folder().join("workflow.json")).unwrap();
+    assert!(!workflow.contains("baseUrl"), "{workflow}");
+}
+
+#[test]
 fn inputs_that_are_not_in_order_block_the_export() {
     let fixture = five_steps();
     let named = |name: &str| Parameter {

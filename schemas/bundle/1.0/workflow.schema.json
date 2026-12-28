@@ -79,7 +79,7 @@
       ]
     },
     "parameters": {
-      "description": "The named inputs: values that change each time. Steps refer to them as {{name}}. No two names are the same, also not if case is ignored. Null if unspecified.",
+      "description": "The named inputs: values that change each time. Steps refer to them as {{name}}. After a backslash, as in \\{{name}}, and in captured text, double braces are only text. No two names are the same, also not if case is ignored. Null if unspecified.",
       "anyOf": [
         {
           "type": "array",

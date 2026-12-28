@@ -322,7 +322,8 @@ impl Lines<'_> {
         };
         self.add(
             "Replace each name in double braces with the value of that input. If a required value \
-             was not given, ask for it.",
+             was not given, ask for it. Double braces after a backslash or in captured text are \
+             only text.",
         );
         self.add("");
         for (index, parameter) in parameters.iter().enumerate() {

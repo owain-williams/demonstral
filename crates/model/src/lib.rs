@@ -16,7 +16,7 @@ pub use details::Details;
 pub use history::{History, Kind};
 pub use id::{AssetId, EventId, InvalidId, StepId};
 pub use parameter::{
-    Flaw, Parameter, ParameterProblem, ParameterType, Place, is_valid_name, references,
+    Flaw, Parameter, ParameterProblem, ParameterType, Place, is_valid_name, literal, references,
 };
 pub use step::{ApprovalGate, Authored, BranchNote, Decision, Missing, Step};
 
@@ -179,7 +179,12 @@ impl Workflow {
         let Some(old) = parameters.get(index).cloned() else {
             return false;
         };
-        let is_own_name = self.name_flaw(index).is_none() && self.is_referred_to(&old.name);
+        // Also an invalid one, which has to be changed: a redaction can have left it.
+        let is_ambiguous = matches!(
+            self.name_flaw(index),
+            Some(Flaw::NoName | Flaw::DuplicateName)
+        );
+        let is_own_name = !is_ambiguous && self.is_referred_to(&old.name);
         let former = old.former_name.clone();
         let former = former.filter(|name| self.is_referred_to(name));
         let former = former.or_else(|| is_own_name.then(|| old.name.clone()));
