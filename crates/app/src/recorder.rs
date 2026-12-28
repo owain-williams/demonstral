@@ -4,11 +4,11 @@
 //!
 //! A guard checks the surroundings in the background for as long as the recording lasts, and
 //! suspends or resumes it. While the recording is paused, its results are only used to decide
-//! whether Resume is allowed.
+//! whether Resume is allowed. Screenshots are taken in the background too, see `sampling`.
 
 use std::{sync::Arc, time::Duration};
 
-use demonstral_engine::{InvalidTransition, PauseReason, SessionState, SuspendReason};
+use demonstral_engine::{InvalidTransition, PauseReason, Scope, SessionState, SuspendReason};
 use demonstral_platform::AppWindow;
 use demonstral_storage::{LiveRecording, ResumeRefused, SessionId, Status};
 use gpui::{
@@ -20,6 +20,7 @@ use gpui::{
 use crate::{
     capture::Capture,
     library::recording_availability,
+    sampling::sample,
     system::{Check, Observing, System, Watch},
     theme::{self, CurrentAppearance, TOKENS},
     ui,
@@ -52,6 +53,7 @@ pub struct Recorder {
     /// Observes clicks. `None` once the recording has ended.
     observer: Option<Box<dyn Observing>>,
     _guard: Task<()>,
+    _sampling: Task<()>,
     _tick: Task<()>,
     _quit: Subscription,
 }
@@ -70,11 +72,16 @@ impl Recorder {
         let mut capture = Capture::new(
             live.clone(),
             window.app.name.clone(),
+            Scope::Window(window.id),
             cx.background_executor().clone(),
         );
-        let Watch { check, observer } =
-            system.watch(window, Box::new(move |input| capture.receive(input)));
+        let Watch {
+            check,
+            camera,
+            observer,
+        } = system.watch(window, Box::new(move |input| capture.receive(input)));
         let guard = guard(live.clone(), check, cx);
+        let sampling = sample(live.clone(), camera, cx);
         let tick = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
@@ -109,6 +116,7 @@ impl Recorder {
             refused: None,
             observer: Some(observer),
             _guard: guard,
+            _sampling: sampling,
             _tick: tick,
             _quit: quit,
         }

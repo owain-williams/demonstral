@@ -13,7 +13,7 @@ Which macOS APIs Demonstral will use for capture, what was tried on a real Mac, 
 
 ## How to run the probe
 
-The probe is a Cargo example in `crates/platform/examples/probe`. It shares window and accessibility lookups with the app; the screenshot code is only in the probe, so it does not reach `Demonstral.app`.
+The probe is a Cargo example in `crates/platform/examples/probe`. It shares window and accessibility lookups and the screenshot code with the app.
 
 ```sh
 ./scripts/fixture
@@ -76,7 +76,9 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 | 15 | Following parents links a menu, context menu or sheet to its window, and does not link an unowned dialog | Not yet verified |
 | 16 | Without Accessibility, new windows are reported as "ownership undetermined" and not captured | Real Mac † |
 | 17 | Revoking each permission while running is noticed, and does not disturb system input. The Screen Recording check may keep returning its old answer until restart, which is why the probe also stops on error -3801 at its next screenshot, on `APIDisabled` and on a disabled tap | Not yet verified |
-| 18 | Scale and position are right on Retina displays and on displays with negative origins | Not yet verified |
+| 18 | At scale 2, a 540x612 point window gives a 1080x1224 pixel image with the origin from the window list. Taking one took 109 to 123 ms | Real Mac, main display only, now at 3840x2160 shown as 1920x1080 |
+| 19 | Two screenshots of an unchanged window half a second apart are identical, and two of Fixture Motion are not | Real Mac, using a small program that is not in the repository |
+| 20 | Scale and position are right on displays with negative origins | Not yet verified |
 
 ## The guard during a recording
 
@@ -86,7 +88,7 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 - **A slow app:** Demonstral waits at most 0.25 seconds for each accessibility reply. If no check finishes for a second, recording suspends and needs an explicit Resume.
 - **Menus, sheets and popups:** all count as unknown ownership. The guard looks for an open menu of any app, or any window at least 40 points wide and high that overlaps the selected one from in front. The owner does not matter, because a system dialog can appear without its app becoming active. Only Demonstral's own windows, the Dock and the menu bar are ignored. A browser's suggestion list or find bar, a notification, or a tool that floats above other windows may therefore suspend too. Tying them to their window comes later.
 - **Secure fields without accessibility data:** an app that cannot report which control has focus cannot be recorded: the check counts as failed, so recording suspends and Resume is refused. If the app reports a control but not that it is secure, only system secure input can reveal a password field.
-- **Screen Recording:** only the permission check is used, which may lag behind (17). Error -3801 can be used once screenshots exist.
+- **Screen Recording:** the permission check may lag behind (17), so error -3801 from a screenshot suspends too.
 - **A closed window** that macOS keeps in its window list is recognised by its accessibility element having become invalid. The element is looked up from the first check on, even while another app is active. If the window closes before it could be identified, the guard looks for its frame among the windows the app still reports; a window on another desktop may be missing there and be called closed until it is back on screen.
 - **Panels of other apps** that take the keyboard without becoming the active app, such as Spotlight, are noticed only if they overlap the selected window, are at the menu level or turn on secure input.
 
@@ -102,6 +104,17 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 - **What is read:** role, subrole, title, description, position and size of the control, and role and subrole of the elements above it, up to the window. Any secure one among them counts.
 - **Areas are not controls:** a window, a web page, or an unlabelled group or scroll area means that the control itself is unknown, so the fallback applies.
 - **A disabled tap** counts as a lost permission, so recording suspends. The observer keeps trying to make a new one, and Resume works once it has.
+
+## Screenshots during a recording
+
+`Camera` in `crates/platform/src/screenshot.rs` takes them, `crates/app/src/sampling.rs` decides when, and `crates/engine/src/frames.rs` decides which are evidence. The camera ran on a real Mac through the probe (18, 19). **A whole recording with screenshots has not**, because that needs Accessibility and Input Monitoring; see SS-01 to SS-10 in the checklist.
+
+- **Position:** the window's frame is read before and after each screenshot. If it changed, or its size is not what ScreenCaptureKit reports, there is no image.
+- **Time:** the time at which macOS took the image within the call is not known, so both ends are stored. Each rule uses the end that could break it.
+- **Presses:** a press counts from the time in the event, if that is plausible, not from when it was delivered. The header says only "roughly, nanoseconds since startup".
+- **Presses not looked up yet:** no click is given its image from after while one is waiting, and only 250 ms after the image was taken.
+- **Safety:** the guard's checks are repeated after each screenshot, before it is kept.
+- **Late replies:** after 1 second the screenshot counts as failed, and is dropped if it still comes.
 
 ## Sandboxing
 
@@ -138,11 +151,11 @@ No fallback captures more than the user selected, or switches to another API.
 | macOS disables the tap, or the event queue overflows | Mark the interval incomplete; suspend if the tap stays off |
 | Mouse events need a permission other than Input Monitoring (3) | Require the permission that is needed; do not record without mouse events |
 | A screenshot fails or times out | Mark that image unavailable, with the reason |
-| `includeChildWindows` is missing, on macOS 14.0 and 14.1 (8) | Mark images unavailable. The probe already refuses to capture |
+| `includeChildWindows` is missing, on macOS 14.0 and 14.1 (8) | Mark images unavailable |
 | Hit-testing finds no labelled control (13) | Store window-relative coordinates as fallback evidence and flag "secure-field check unavailable" |
 | Accessibility as a whole is unavailable, so secure fields cannot be checked (14) | Suspend; take no screenshot |
 | Secure field focused, or system secure input on (10, 12) | Suspend; discard the interaction and capture no popup |
 | Ownership of a new window is unknown, or two windows share a frame (15) | Suspend; capture nothing from it |
 | A context menu cannot be tied to its window (15) | Treat it as unknown ownership: suspend |
 | A revocation check is slow or returns an old answer (17) | Suspend on the first API error, and require an explicit Resume |
-| Scale or display position is wrong (18) | Mark the highlight or image unavailable on that display |
+| Scale or display position is wrong (18, 20) | Mark the highlight or image unavailable on that display |

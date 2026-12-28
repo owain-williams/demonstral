@@ -1,9 +1,10 @@
 //! What the screens use from outside GPUI, so that tests can stand in for macOS.
 
-use std::{any::Any, sync::Arc};
+use std::{any::Any, sync::Arc, time::Instant};
 
+use demonstral_engine::Shot;
 use demonstral_platform::{
-    AppWindow, Frame, Guard, Handler, Missed, Observer, Outline, Permission,
+    AppWindow, Frame, Guard, Handler, Missed, NoShot, Observer, Outline, Permission,
 };
 use demonstral_policy::Surroundings;
 use demonstral_storage::{BlockedAppsStore, SessionStore};
@@ -21,8 +22,19 @@ pub type Check = Box<dyn FnMut() -> Surroundings + Send>;
 /// What records one window.
 pub struct Watch {
     pub check: Check,
+    pub camera: Camera,
     /// Clicks are observed until this is dropped.
     pub observer: Box<dyn Observing>,
+}
+
+/// Takes screenshots of one window. Everything here can be called from any thread.
+pub struct Camera {
+    /// Takes one now. Can take a moment.
+    pub take: Box<dyn FnMut() -> Result<Shot, NoShot> + Send>,
+    /// To be made after each one, before it is used.
+    pub check: Check,
+    /// When the oldest press was that is still to be passed on. Never waits.
+    pub waiting: Box<dyn Fn() -> Option<Instant> + Send>,
 }
 
 pub trait Observing {
@@ -36,8 +48,8 @@ impl Observing for Observer {
     }
 }
 
-/// What setting up and making a recording needs from macOS. Only `watch` observes input, and
-/// nothing reads a window's pixels.
+/// What setting up and making a recording needs from macOS. Only what `watch` returns observes
+/// input or reads a window's pixels.
 pub trait System: Send + Sync {
     fn is_granted(&self, permission: Permission) -> bool;
     /// May show a macOS prompt.
@@ -46,7 +58,8 @@ pub trait System: Send + Sync {
     fn windows(&self) -> Vec<AppWindow>;
     /// Outlines an area of the screen until the result is dropped. Main thread only.
     fn outline(&self, frame: Frame, color: [f64; 3]) -> Option<Box<dyn Any>>;
-    /// Starts to observe clicks in this window, and prepares to guard its recording. Only for
+    /// Starts to observe clicks in this window, and prepares to guard its recording and to take
+    /// screenshots of it. Only for
     /// a recording that the user has started.
     fn watch(&self, window: &AppWindow, handler: Handler) -> Watch;
 }
@@ -71,17 +84,26 @@ impl System for Mac {
     }
 
     fn watch(&self, window: &AppWindow, handler: Handler) -> Watch {
-        let mut guard = Guard::new(window.id, window.pid);
         let observer = Observer::start(window.id, window.pid, handler);
-        let is_working = observer.status();
-        Watch {
-            check: Box::new(move || {
+        let check = || -> Check {
+            let mut guard = Guard::new(window.id, window.pid);
+            let is_working = observer.status();
+            Box::new(move || {
                 let mut surroundings = guard.surroundings();
                 // macOS turns off the observer when a permission is withdrawn, which can show
                 // before the permission check does.
                 surroundings.has_permissions &= is_working();
                 surroundings
-            }),
+            })
+        };
+        let camera = demonstral_platform::Camera::new(window.id, window.pid);
+        Watch {
+            check: check(),
+            camera: Camera {
+                take: Box::new(move || camera.take()),
+                check: check(),
+                waiting: Box::new(observer.waiting()),
+            },
             observer: Box::new(observer),
         }
     }
@@ -95,8 +117,8 @@ pub mod fake {
         time::Instant,
     };
 
+    use demonstral_engine::{Mapping, Scope, ScreenPoint};
     use demonstral_platform::{Found, Input};
-
     use demonstral_policy::App;
 
     use super::*;
@@ -116,6 +138,16 @@ pub mod fake {
         handler: Arc<Mutex<Option<Handler>>>,
         /// Clicks that have not been dealt with.
         pub unfinished: Vec<Missed>,
+        /// What the window shows, as one colour.
+        pub shows: u8,
+        /// Changes what it shows after every screenshot.
+        pub is_moving: bool,
+        /// Why there is no screenshot.
+        pub no_shot: Option<NoShot>,
+        /// Screenshots taken so far.
+        pub shots: usize,
+        /// Runs once, during the next screenshot.
+        pub during_shot: Option<Box<dyn FnOnce() + Send>>,
     }
 
     impl Default for State {
@@ -128,6 +160,11 @@ pub mod fake {
                 surroundings: Surroundings::SAFE,
                 handler: Arc::default(),
                 unfinished: Vec::new(),
+                shows: 1,
+                is_moving: false,
+                no_shot: None,
+                shots: 0,
+                during_shot: None,
             }
         }
     }
@@ -162,9 +199,34 @@ pub mod fake {
             });
             self.input(Input::Up {
                 pressed_at: at,
+                at,
                 is_click: true,
             });
             was_seen
+        }
+
+        fn take(&self) -> Result<Shot, NoShot> {
+            let during = self.state().during_shot.take();
+            if let Some(during) = during {
+                during();
+            }
+            let mut state = self.state();
+            state.shots += 1;
+            if let Some(problem) = state.no_shot.clone() {
+                return Err(problem);
+            }
+            let shows = state.shows;
+            state.shows = shows.wrapping_add(state.is_moving.into());
+            Ok(Shot {
+                scope: Scope::Window(1),
+                width: 4,
+                height: 2,
+                mapping: Mapping {
+                    origin: ScreenPoint { x: 1., y: 50. },
+                    scale: 2.,
+                },
+                pixels: [shows, 0, 0, 255].repeat(8),
+            })
         }
 
         /// The outlines on screen now.
@@ -214,9 +276,21 @@ pub mod fake {
             }
             let observed = self.state().handler.clone();
             *observed.lock().unwrap() = Some(handler);
-            let state = self.0.clone();
+            let check = || -> Check {
+                let state = self.0.clone();
+                Box::new(move || state.lock().unwrap().surroundings)
+            };
+            let (mac, state) = (Self(self.0.clone()), self.0.clone());
             Watch {
-                check: Box::new(move || state.lock().unwrap().surroundings),
+                check: check(),
+                camera: Camera {
+                    take: Box::new(move || mac.take()),
+                    check: check(),
+                    waiting: Box::new(move || {
+                        let unfinished = &state.lock().unwrap().unfinished;
+                        unfinished.first().map(|missed| missed.from)
+                    }),
+                },
                 observer: Box::new(Observed(observed, self.0.clone())),
             }
         }

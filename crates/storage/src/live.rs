@@ -8,9 +8,11 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Gate, Incomplete, IncompleteCause, Interruption, Interval, InvalidTransition,
-    NotRecording, PauseReason, SessionAction, SessionState, SuspendReason,
+    Action, Chosen, Click, FinishedClick, Frame, Frames, Gate, Image, Incomplete, IncompleteCause,
+    Interruption, Interval, InvalidTransition, NoImage, NotRecording, PauseReason, Scope,
+    SessionAction, SessionState, Shot, SuspendReason, Target, WindowContext,
 };
+use demonstral_model::AssetId;
 use demonstral_policy::Surroundings;
 
 use crate::{Error, Recording};
@@ -22,7 +24,7 @@ const QUEUE: usize = 64;
 /// unknown whether recording is safe.
 const CHECK_LASTS: u64 = 1000;
 
-/// An interaction and its evidence, on the way to being saved.
+/// An interaction without images, on the way to being saved.
 #[derive(Debug)]
 pub struct Observation {
     /// Taken from `LiveRecording::interval` before looking at anything.
@@ -30,8 +32,20 @@ pub struct Observation {
     /// Time since the recording started.
     pub at_ms: u64,
     pub action: Action,
-    /// PNG files.
-    pub images: Vec<Vec<u8>>,
+}
+
+/// A press of the button while recording. Whether it was a click is not known yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Press {
+    during: Interval,
+    at_ms: u64,
+}
+
+/// Permission to take one screenshot.
+#[derive(Debug)]
+pub struct Sample {
+    during: Interval,
+    from_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +73,10 @@ pub struct Status {
 /// Nothing can be observed until `check` has found the surroundings safe. Call `check`
 /// several times a second for as long as the recording lasts, also while it is paused, and
 /// `expire` from somewhere that keeps running if the checks do not.
+///
+/// Screenshots are kept in memory until a click needs them. Pausing, suspending or stopping
+/// drops them in the same call. A click is saved once its image from afterwards is known, for
+/// which `settle` has to be called several times a second.
 pub struct LiveRecording {
     started: Instant,
     live: Mutex<Live>,
@@ -74,6 +92,7 @@ struct Live {
     /// The start of each stretch in which interactions could be observed, and its end if it
     /// has ended.
     stretches: Vec<(u64, Option<u64>)>,
+    frames: Frames,
     queue: VecDeque<Entry>,
     steps: usize,
     problem: Option<String>,
@@ -82,7 +101,8 @@ struct Live {
 enum Entry {
     /// Made by the user or by a check, so there are few of these.
     Change(SessionAction, u64),
-    Observation(Observation),
+    Action(u64, Action),
+    Click(Box<FinishedClick>),
     /// With the index of the stretch it is in.
     Incomplete(usize, Incomplete),
 }
@@ -98,6 +118,7 @@ impl LiveRecording {
                 risk: Some(SuspendReason::PolicyUnavailable),
                 checked_at: 0,
                 stretches: Vec::new(),
+                frames: Frames::default(),
                 queue: VecDeque::new(),
                 steps: 0,
                 problem: None,
@@ -125,16 +146,76 @@ impl LiveRecording {
         live.gate.interval().filter(|_| live.risk.is_none())
     }
 
-    /// The current stretch of recording, and the time in milliseconds, for something that
-    /// happened at `at`. `None` if that was before this stretch, even if it is only noticed
-    /// now, or if nothing may be observed.
-    pub fn interval_at(&self, at: Instant) -> Option<(Interval, u64)> {
+    /// The button was pressed in, or perhaps outside, the window recorded as `scope`. Keeps the
+    /// image from before that. `None` if `at` was before the current stretch of recording, even
+    /// if it is only noticed now, or if nothing may be observed.
+    pub fn press(&self, at: Instant, scope: Scope) -> Option<Press> {
         let at_ms = self.ms(at);
-        let live = self.live();
-        let interval = live.gate.interval().filter(|_| live.risk.is_none())?;
+        let mut live = self.live();
+        let during = live.gate.interval().filter(|_| live.risk.is_none())?;
         let began = live.open_stretch()?;
         // In the same millisecond, the order is unknown.
-        (at_ms > began).then_some((interval, at_ms))
+        if at_ms <= began {
+            return None;
+        }
+        live.frames.press(at_ms, scope);
+        Some(Press { during, at_ms })
+    }
+
+    /// The last press was not in the recorded window, or did not become a click.
+    pub fn forget_press(&self) {
+        self.live().frames.forget_press();
+    }
+
+    /// The window was used at `at`, so what it shows from then on is no longer the result of the
+    /// click before. Returns whether there is something to save.
+    pub fn next_interaction(&self, at: Instant) -> bool {
+        let at_ms = self.ms(at);
+        let mut live = self.live();
+        let finished = live.frames.next_interaction(at_ms);
+        live.queue_click(finished)
+    }
+
+    /// Asks to take a screenshot, which starts now. `None` if nothing may be captured, or if
+    /// too many images are waiting to be saved.
+    pub fn start_sample(&self, now: Instant) -> Option<Sample> {
+        let from_ms = self.ms(now);
+        let mut live = self.live();
+        let during = live
+            .gate
+            .interval()
+            .filter(|_| live.risk_at(from_ms).is_none())?;
+        live.frames
+            .make_room()
+            .then_some(Sample { during, from_ms })
+    }
+
+    /// Hands over the screenshot, finished at `now`, or why there is none. It is dropped if
+    /// recording broke off since it was started.
+    pub fn finish_sample(&self, sample: Sample, shot: Result<Shot, NoImage>, now: Instant) {
+        let taken_until_ms = self.ms(now);
+        let mut live = self.live();
+        if live.gate.admit(sample.during).is_err() {
+            return;
+        }
+        match shot {
+            Ok(shot) => live.frames.add(Frame {
+                shot,
+                taken_from_ms: sample.from_ms,
+                taken_until_ms,
+            }),
+            Err(reason) => live.frames.failed(reason),
+        }
+    }
+
+    /// Completes the click that waits for its image from afterwards, if that is known by now.
+    /// Call this only if every press so far has been passed on. Returns whether there is
+    /// something to save.
+    pub fn settle(&self, now: Instant) -> bool {
+        let now_ms = self.ms(now);
+        let mut live = self.live();
+        let finished = live.frames.settle(now_ms);
+        live.queue_click(finished)
     }
 
     /// Suspends or resumes as the surroundings require. Returns whether that changed
@@ -199,25 +280,41 @@ impl LiveRecording {
     /// falls within a stretch of recording counts, also if that stretch has ended. Returns whether there is something to save.
     pub fn mark_incomplete(&self, from: Instant, until: Instant, cause: IncompleteCause) -> bool {
         let (from, until) = (self.ms(from), self.ms(until));
-        self.live().mark_incomplete(from, until, cause)
+        let mut live = self.live();
+        let finished = live.frames.missed(from);
+        let is_finished = live.queue_click(finished);
+        live.mark_incomplete(from, until, cause) || is_finished
     }
 
     /// Accepts an observation for saving, or drops it for good. If there is no room, that
     /// moment is marked as incomplete, which then has to be saved.
     pub fn offer(&self, observation: Observation) -> Result<(), Refused> {
         let mut live = self.live();
-        live.gate
-            .admit(observation.during)
-            .map_err(|NotRecording| Refused::NotRecording)?;
-        if live.queue.len() >= QUEUE {
-            live.mark_incomplete(
-                observation.at_ms,
-                observation.at_ms,
-                IncompleteCause::QueueFull,
-            );
-            return Err(Refused::QueueFull);
+        live.admit(observation.during, observation.at_ms)?;
+        live.queue
+            .push_back(Entry::Action(observation.at_ms, observation.action));
+        Ok(())
+    }
+
+    /// Accepts a click, or drops it like `offer` does. It is saved once its image from
+    /// afterwards is known.
+    pub fn offer_click(
+        &self,
+        press: Press,
+        released: Instant,
+        window: WindowContext,
+        target: Target,
+    ) -> Result<(), Refused> {
+        let released_ms = self.ms(released);
+        let mut live = self.live();
+        if let Err(refused) = live.admit(press.during, press.at_ms) {
+            live.frames.forget_press();
+            return Err(refused);
         }
-        live.queue.push_back(Entry::Observation(observation));
+        let finished = live.frames.click(press.at_ms, released_ms, window, target);
+        for click in finished {
+            live.queue_click(Some(click));
+        }
         Ok(())
     }
 
@@ -230,7 +327,7 @@ impl LiveRecording {
             let Some(entry) = self.live().queue.pop_front() else {
                 return;
             };
-            let is_step = matches!(entry, Entry::Observation(_));
+            let is_step = matches!(entry, Entry::Action(..) | Entry::Click(_));
             let saved = write(&mut writer, entry);
             let mut live = self.live();
             match saved {
@@ -248,6 +345,7 @@ impl LiveRecording {
                     let interrupted = live.gate.apply(interrupt, 0);
                     debug_assert!(interrupted.is_ok());
                     live.queue.clear();
+                    live.frames.end(NoImage::Stopped);
                     live.problem = Some(error.to_string());
                 }
             }
@@ -271,11 +369,39 @@ impl Live {
             if let Some((_, ended)) = self.stretches.last_mut() {
                 ended.get_or_insert(at_ms);
             }
+            let finished = self.frames.end(match action {
+                SessionAction::Stop => NoImage::Stopped,
+                _ => NoImage::Paused,
+            });
+            self.queue_click(finished);
         } else if self.risk.is_none() {
             self.stretches.push((at_ms, None));
         }
         self.queue.push_back(Entry::Change(action, at_ms));
         Ok(())
+    }
+
+    /// Whether something observed in `during` can still be accepted. Finishes the click before
+    /// it, so that everything is saved in order.
+    fn admit(&mut self, during: Interval, at_ms: u64) -> Result<(), Refused> {
+        self.gate
+            .admit(during)
+            .map_err(|NotRecording| Refused::NotRecording)?;
+        let finished = self.frames.next_interaction(at_ms);
+        self.queue_click(finished);
+        if self.queue.len() >= QUEUE {
+            self.mark_incomplete(at_ms, at_ms, IncompleteCause::QueueFull);
+            return Err(Refused::QueueFull);
+        }
+        Ok(())
+    }
+
+    /// There is always room, because the click was admitted.
+    fn queue_click(&mut self, finished: Option<FinishedClick>) -> bool {
+        let is_finished = finished.is_some();
+        self.queue
+            .extend(finished.map(|click| Entry::Click(Box::new(click))));
+        is_finished
     }
 
     /// When the stretch that is still going on began.
@@ -356,15 +482,37 @@ fn write(writer: &mut Option<Recording>, entry: Entry) -> Result<(), Error> {
     match entry {
         Entry::Change(action, at_ms) => recording.transition(action, at_ms),
         Entry::Incomplete(_, incomplete) => recording.mark_incomplete(incomplete),
-        Entry::Observation(observation) => {
-            let images = observation.images.iter();
-            let evidence = images
-                .map(|png| recording.save_image(png))
-                .collect::<Result<_, Error>>()?;
-            recording.append(observation.at_ms, observation.action, evidence)?;
-            Ok(())
+        Entry::Action(at_ms, action) => recording.append(at_ms, action, Vec::new()).map(drop),
+        Entry::Click(click) => {
+            let before = save_image(recording, click.before)?;
+            let after = save_image(recording, click.after)?;
+            let mut evidence: Vec<AssetId> = [before, after]
+                .iter()
+                .filter_map(|image| Some(image.screenshot()?.asset))
+                .collect();
+            evidence.dedup();
+            let action = Action::Click(Box::new(Click {
+                window: click.window,
+                target: click.target,
+                before,
+                after,
+            }));
+            recording.append(click.at_ms, action, evidence).map(drop)
         }
     }
+}
+
+/// Drops the pixels once they are saved.
+fn save_image(recording: &mut Recording, chosen: Chosen) -> Result<Image, Error> {
+    Ok(match chosen {
+        Chosen::Captured(frame) => {
+            Image::Captured(frame.screenshot(recording.save_shot(&frame.shot)?))
+        }
+        Chosen::DidNotSettle(frame) => {
+            Image::DidNotSettle(frame.screenshot(recording.save_shot(&frame.shot)?))
+        }
+        Chosen::Unavailable(reason) => Image::Unavailable(reason),
+    })
 }
 
 /// Why recording did not resume.
@@ -404,13 +552,16 @@ mod tests {
         time::Duration,
     };
 
-    use demonstral_engine::{Change, Gap, Lifecycle};
+    use demonstral_engine::{
+        Change, Gap, Lifecycle, Mapping, Point, ScreenPoint, Screenshot, SecureFieldCheck,
+    };
     use demonstral_policy::{Focus, WindowOwnership};
 
     use super::*;
     use crate::{Session, SessionId, SessionStore, tests::ready_session};
 
     const SECRET: &str = "synthetic-secret-4929";
+    const WINDOW: Scope = Scope::Window(1);
     const SAFE: Surroundings = Surroundings::SAFE;
     const AWAY: Surroundings = Surroundings {
         active: WindowOwnership::Unselected,
@@ -450,7 +601,7 @@ mod tests {
             self.root.path().join(self.id.to_string())
         }
 
-        /// Offers an event with an image, both containing `text`.
+        /// Offers an event containing `text`.
         fn offer(&self, during: Interval, at_ms: u64, text: &str) -> Result<(), Refused> {
             self.live.offer(Observation {
                 during,
@@ -458,7 +609,6 @@ mod tests {
                 action: Action::Checkpoint {
                     label: Some(text.into()),
                 },
-                images: vec![text.into()],
             })
         }
 
@@ -525,7 +675,6 @@ mod tests {
             }]
         );
         assert_eq!(session.journal.events.len(), 2);
-        assert_eq!(session.journal.assets.len(), 2);
         assert!(contains(&test.dir(), "before"), "the search works");
         assert!(!contains(&test.dir(), SECRET));
     }
@@ -640,7 +789,7 @@ mod tests {
         let recording = store.start_recording(ready_session(&store)).unwrap();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let accepts = |live: &LiveRecording, ms| live.interval_at(at(ms)).is_some();
+        let accepts = |live: &LiveRecording, ms| live.press(at(ms), WINDOW).is_some();
 
         let live = LiveRecording::new(recording, start);
         assert!(!accepts(&live, 5));
@@ -660,7 +809,7 @@ mod tests {
         assert!(!accepts(&live, 250));
         live.check(SAFE, at(400));
         assert!(!accepts(&live, 350));
-        assert_eq!(live.interval_at(at(450)).unwrap().1, 450);
+        assert_eq!(live.press(at(450), WINDOW).unwrap().at_ms, 450);
     }
 
     #[test]
@@ -881,5 +1030,217 @@ mod tests {
             test.live.resume(late).unwrap();
             assert!(test.live.interval().is_some());
         }
+    }
+
+    /// A shot of the window that shows one colour.
+    fn shot(shows: u8) -> Shot {
+        Shot {
+            scope: WINDOW,
+            width: 4,
+            height: 2,
+            mapping: Mapping {
+                origin: ScreenPoint { x: -200.0, y: 40.0 },
+                scale: 2.0,
+            },
+            pixels: [shows, 0, 0, 255].repeat(8),
+        }
+    }
+
+    impl Fixture {
+        /// Takes a screenshot between these times.
+        fn sample(&self, from: u64, until: u64, shows: u8) {
+            self.live.check(SAFE, self.at(from));
+            let sample = self.live.start_sample(self.at(from)).unwrap();
+            self.live
+                .finish_sample(sample, Ok(shot(shows)), self.at(until));
+        }
+
+        fn click(&self, at: u64) -> Result<(), Refused> {
+            let press = self.live.press(self.at(at), WINDOW).unwrap();
+            self.release(press, at + 50)
+        }
+
+        fn release(&self, press: Press, at: u64) -> Result<(), Refused> {
+            let window = WindowContext {
+                app: "Fixture".into(),
+                title: None,
+            };
+            let target = Target::Fallback {
+                at: Point { x: 1.0, y: 1.0 },
+                secure_field_check: SecureFieldCheck::Unavailable,
+            };
+            self.live.offer_click(press, self.at(at), window, target)
+        }
+
+        /// The colours of all saved images, by asset.
+        fn saved(&self) -> Vec<u8> {
+            let mut files: Vec<_> = fs::read_dir(self.dir().join("assets"))
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .collect();
+            files.sort();
+            let first_pixel = |path| {
+                let file = std::io::BufReader::new(fs::File::open(path).unwrap());
+                let mut reader = png::Decoder::new(file).read_info().unwrap();
+                let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+                reader.next_frame(&mut pixels).unwrap();
+                pixels[0]
+            };
+            files.into_iter().map(first_pixel).collect()
+        }
+
+        /// Stops at `at`, and returns the images of every click.
+        fn images(&self, at: u64) -> Vec<(Image, Image)> {
+            self.live.stop(self.at(at)).unwrap();
+            self.live.save();
+            let events = self.open().journal.events.into_iter();
+            events
+                .map(|event| match event.action {
+                    Action::Click(click) => (click.before, click.after),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_click_is_saved_with_its_images_and_nothing_else_is() {
+        let test = Fixture::new();
+        for (at, shows) in [(100, 1), (600, 2), (1100, 3)] {
+            test.sample(at, at + 50, shows);
+        }
+        test.click(1200).unwrap();
+        test.sample(1600, 1650, 4);
+        assert!(!test.live.settle(test.at(1700)));
+        test.sample(2100, 2150, 4);
+        test.live.save();
+        assert_eq!(test.live.status(test.at(2200)).steps, 0);
+        assert!(test.saved().is_empty());
+        assert!(test.live.settle(test.at(2500)));
+        test.live.save();
+        assert_eq!(test.live.status(test.at(2500)).steps, 1);
+        // Twenty seconds in which nothing is done.
+        for at in (2600..22_600).step_by(500) {
+            test.sample(at, at + 50, (at / 100) as u8);
+            assert!(!test.live.settle(test.at(at + 60)));
+        }
+        let images = test.images(22_700);
+        assert_eq!(test.saved(), [3, 4]);
+        let expected = |asset, from, until| {
+            Image::Captured(Screenshot {
+                asset: AssetId(asset),
+                scope: WINDOW,
+                taken_from_ms: from,
+                taken_until_ms: until,
+                width: 4,
+                height: 2,
+                mapping: shot(0).mapping,
+            })
+        };
+        let after = expected(2, 2100, 2150);
+        assert_eq!(images, [(expected(1, 1100, 1150), after)]);
+        let session = test.open();
+        assert_eq!(session.journal.events[0].evidence, [AssetId(1), AssetId(2)]);
+        assert!(session.missing_assets.is_empty());
+    }
+
+    #[test]
+    fn clicks_that_change_nothing_share_one_image() {
+        let test = Fixture::new();
+        let mut at = 100;
+        for _ in 0..3 {
+            for from in [at, at + 500, at + 1000] {
+                test.sample(from, from + 50, 7);
+            }
+            test.click(at + 1100).unwrap();
+            test.live.save();
+            at += 1200;
+        }
+        let images = test.images(at);
+        assert_eq!(images.len(), 3);
+        assert_eq!(test.saved(), [7]);
+        for (before, after) in images {
+            assert_eq!(before.screenshot().unwrap().asset, AssetId(1));
+            if let Some(after) = after.screenshot() {
+                assert_eq!(after.asset, AssetId(1));
+            }
+        }
+    }
+
+    type BreakOff<'a> = &'a dyn Fn(&LiveRecording, Instant);
+
+    /// 200 stands for a secret that is on screen while recording is paused, suspended or
+    /// stopped.
+    #[test]
+    fn breaking_off_drops_every_frame_and_everything_under_way() {
+        let secure = Surroundings {
+            focus: Focus::Secure,
+            ..SAFE
+        };
+        let breaks: [(BreakOff, NoImage); 3] = [
+            (&|live, now| live.pause(now).unwrap(), NoImage::Paused),
+            (
+                &|live, now| assert!(live.check(secure, now)),
+                NoImage::Paused,
+            ),
+            (&|live, now| live.stop(now).unwrap(), NoImage::Stopped),
+        ];
+        for (break_off, reason) in breaks {
+            let test = Fixture::new();
+            test.sample(100, 150, 1);
+            test.click(500).unwrap();
+            test.sample(600, 650, 2);
+            test.live.check(SAFE, test.at(1100));
+            let under_way = test.live.start_sample(test.at(1100)).unwrap();
+            break_off(&test.live, test.at(1150));
+            assert!(test.live.start_sample(test.at(1200)).is_none());
+            test.live
+                .finish_sample(under_way, Ok(shot(200)), test.at(1200));
+
+            if reason == NoImage::Paused {
+                // Also if it arrives only after recording went on.
+                test.live.check(SAFE, test.at(2000));
+                test.live.resume(test.at(2000)).unwrap();
+                let press = test.live.press(test.at(2050), WINDOW).unwrap();
+                test.live.pause(test.at(2060)).unwrap();
+                test.live.resume(test.at(2070)).unwrap();
+                assert_eq!(test.release(press, 2080), Err(Refused::NotRecording));
+                test.click(2100).unwrap();
+                test.live.stop(test.at(2200)).unwrap();
+            }
+            test.live.save();
+            let events = test.open().journal.events;
+            let Action::Click(first) = &events[0].action else {
+                panic!("{events:?}");
+            };
+            assert!(matches!(first.before, Image::Captured(_)));
+            assert_eq!(first.after, Image::Unavailable(reason));
+            if let Some(second) = events.get(1) {
+                // Nothing from before the break counts any more.
+                let Action::Click(second) = &second.action else {
+                    panic!("{events:?}");
+                };
+                assert_eq!(second.before, Image::Unavailable(NoImage::NotInTime));
+                assert_eq!(second.after, Image::Unavailable(NoImage::Stopped));
+            }
+            assert_eq!(test.saved(), [1]);
+        }
+    }
+
+    #[test]
+    fn a_click_without_room_to_save_it_is_marked_and_keeps_its_place() {
+        let test = Fixture::new();
+        let during = test.live.interval().unwrap();
+        test.click(10).unwrap();
+        for at in 0..QUEUE as u64 - 1 {
+            test.offer(during, 100 + at, "queued").unwrap();
+        }
+        assert_eq!(test.click(500), Err(Refused::QueueFull));
+        test.live.stop(test.at(600)).unwrap();
+        test.live.save();
+        let journal = test.open().journal;
+        assert_eq!(journal.events.len(), QUEUE);
+        assert!(matches!(journal.events[0].action, Action::Click(_)));
+        assert_eq!(journal.incomplete[0].start_ms, 500);
     }
 }

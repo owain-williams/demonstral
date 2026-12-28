@@ -3,6 +3,8 @@
 use demonstral_model::{AssetId, EventId};
 use serde::{Deserialize, Serialize};
 
+use crate::Image;
+
 /// One observed interaction. Never edited; authored steps refer to it by ID.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,7 +23,7 @@ pub enum Action {
     /// The user marked this moment by hand.
     Checkpoint { label: Option<String> },
     /// One press and release of the main mouse button, without dragging.
-    Click(Click),
+    Click(Box<Click>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,20 +109,6 @@ pub enum SecureFieldCheck {
     Unavailable,
 }
 
-/// A screenshot that belongs to an interaction, or why there is none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Image {
-    Unavailable(NoImage),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum NoImage {
-    /// The version of Demonstral that recorded this could not take screenshots.
-    NotSupported,
-}
-
 /// A stretch of recording in which something may have been missed. It says nothing about
 /// what that was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,10 +181,11 @@ impl EventSequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NoImage;
 
     fn click(target: Target) -> Action {
         let none = Image::Unavailable(NoImage::NotSupported);
-        Action::Click(Click {
+        Action::Click(Box::new(Click {
             window: WindowContext {
                 app: "Fixture".into(),
                 title: None,
@@ -204,7 +193,7 @@ mod tests {
             target,
             before: none,
             after: none,
-        })
+        }))
     }
 
     #[test]

@@ -1,32 +1,34 @@
 //! Platform adapter: the only crate allowed to contain macOS capture code.
 //!
-//! Clicks are observed only by an [`Observer`], which the app creates when the user starts
-//! recording. Everything else here observes no input: the setup screen reads permission
-//! status and the window list and draws an outline, and the guard reports whether the
-//! selected window is safely in use. Nothing reads a window's pixels yet.
+//! Clicks are observed only by an [`Observer`], and pixels are read only by a [`Camera`]. The
+//! app creates both when the user starts recording. Everything else here does neither: the
+//! setup screen reads permission status and the window list and draws an outline, and the
+//! guard reports whether the selected window is safely in use.
 
 pub mod accessibility;
 mod guard;
 mod mouse;
 mod outline;
 mod permissions;
+mod screenshot;
 mod windows;
 
 pub use guard::{Found, Guard, secure_input};
 pub use mouse::{Handler, Input, Missed, Observer};
 pub use outline::Outline;
 pub use permissions::{Permission, is_granted, request};
+pub use screenshot::{Camera, NoShot};
 pub use windows::{AppWindow, Frame, Window, app_windows, on_screen_windows};
 
 /// Whether this build can capture what the user does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureSupport {
-    /// Clicks, without screenshots or any other interaction.
-    ClicksOnly,
+    /// Clicks with screenshots, and no other interaction.
+    Clicks,
 }
 
 pub fn capture_support() -> CaptureSupport {
-    CaptureSupport::ClicksOnly
+    CaptureSupport::Clicks
 }
 
 #[cfg(test)]

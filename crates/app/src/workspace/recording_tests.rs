@@ -3,10 +3,12 @@
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 
 use demonstral_engine::{
-    Action, Bounds, Click, Gap, Image, IncompleteCause, Interruption, Label, LabelSource, NoImage,
-    PauseReason, SessionAction, SessionState, SuspendReason, Target, WindowContext,
+    Action, Bounds, Click, Gap, Image, IncompleteCause, Interruption, Label, LabelSource, Mapping,
+    NoImage, PauseReason, Scope, ScreenPoint, Screenshot, SessionAction, SessionState,
+    SuspendReason, Target, WindowContext,
 };
-use demonstral_platform::{Found, Input, Missed, Permission};
+use demonstral_model::AssetId;
+use demonstral_platform::{Found, Input, Missed, NoShot, Permission};
 use demonstral_policy::{Focus, Surroundings, WindowOwnership};
 use demonstral_storage::{Session, SessionId, SessionStore, Status};
 use gpui::{
@@ -575,7 +577,7 @@ impl Test {
         let events = self.session().journal.events.into_iter();
         events
             .map(|event| match event.action {
-                Action::Click(click) => (event.at_ms, click),
+                Action::Click(click) => (event.at_ms, *click),
                 other => panic!("{other:?}"),
             })
             .collect()
@@ -590,6 +592,8 @@ fn a_click_becomes_one_saved_step(cx: &mut TestAppContext) {
     assert!(test.mac.is_observing());
     test.wait(1200);
     assert!(test.press(approve()));
+    test.wait(800);
+    assert_eq!(test.status().steps, 0, "it still waits for its image");
     test.wait(800);
     assert_eq!(test.status().steps, 1);
     test.click("stop");
@@ -606,17 +610,32 @@ fn a_click_becomes_one_saved_step(cx: &mut TestAppContext) {
     let Found::Click { title, target } = approve() else {
         unreachable!()
     };
-    let none = Image::Unavailable(NoImage::NotSupported);
+    let image = |taken_ms| {
+        Image::Captured(Screenshot {
+            asset: AssetId(1),
+            scope: Scope::Window(1),
+            taken_from_ms: taken_ms,
+            taken_until_ms: taken_ms,
+            width: 4,
+            height: 2,
+            mapping: Mapping {
+                origin: ScreenPoint { x: 1., y: 50. },
+                scale: 2.,
+            },
+        })
+    };
     let expected = Click {
         window: WindowContext {
             app: "Notes".into(),
             title,
         },
         target,
-        before: none,
-        after: none,
+        before: image(1000),
+        after: image(2000),
     };
-    assert_eq!(event.action, Action::Click(expected));
+    assert_eq!(event.action, Action::Click(Box::new(expected)));
+    // The window did not change, so one file is enough.
+    assert_eq!(session.journal.assets.len(), 1);
     let [step] = session.workflow.steps() else {
         panic!("{:?}", session.workflow);
     };
@@ -671,6 +690,7 @@ fn a_target_found_after_a_pause_is_discarded(cx: &mut TestAppContext) {
     test.wait(100);
     test.mac.input(Input::Up {
         pressed_at,
+        at: test.now(),
         is_click: true,
     });
     test.wait(500);
@@ -708,6 +728,7 @@ fn what_was_missed_is_marked_and_nothing_takes_its_place(cx: &mut TestAppContext
     let mut look = approve;
     let release = |pressed_at, is_click| Input::Up {
         pressed_at,
+        at: pressed_at,
         is_click,
     };
     let dragged = test.now();
@@ -757,6 +778,7 @@ fn a_click_whose_release_was_queued_survives_an_overflow_after_it(cx: &mut TestA
     }));
     test.mac.input(Input::Up {
         pressed_at,
+        at: test.now(),
         is_click: true,
     });
     test.click("stop");
@@ -812,4 +834,173 @@ fn clicks_still_waiting_at_the_end_are_marked(cx: &mut TestAppContext) {
         assert_eq!(test.marked(), [(1000, 1200, IncompleteCause::NotInTime)]);
         assert_eq!(test.session().summary.state, SessionState::Review);
     }
+}
+
+impl Test {
+    fn shots(&self) -> usize {
+        self.mac.state().shots
+    }
+
+    fn assets(&self) -> usize {
+        fs::read_dir(self.dir().join("assets")).unwrap().count()
+    }
+}
+
+#[gpui::test]
+fn screenshots_are_taken_twice_a_second_and_only_while_recording(cx: &mut TestAppContext) {
+    let mut test = Test::ready(cx);
+    test.wait(2000);
+    assert_eq!(test.shots(), 0, "not during setup");
+    test.click("start");
+    // Different every time, so that none could be left out for being the same.
+    test.mac.state().is_moving = true;
+    let before = test.shots();
+    test.wait(20_000);
+    let taken = test.shots() - before;
+    assert!((36..=41).contains(&taken), "{taken}");
+    assert_eq!(test.assets(), 0, "nothing was done");
+
+    test.click("pause");
+    let paused = test.shots();
+    test.wait(3000);
+    test.click("resume");
+    test.surround(Surroundings {
+        active: WindowOwnership::Unselected,
+        ..Surroundings::SAFE
+    });
+    let suspended = test.shots();
+    assert!(suspended <= paused + 1);
+    test.wait(3000);
+    assert_eq!(test.shots(), suspended);
+    test.click("stop");
+    test.wait(3000);
+    assert_eq!(test.shots(), suspended);
+    assert_eq!(test.assets(), 0);
+}
+
+#[gpui::test]
+fn a_window_that_keeps_changing_is_labelled(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.mac.state().is_moving = true;
+    test.wait(1200);
+    test.press(approve());
+    test.wait(2500);
+    // The next click comes before anything could be seen of this one.
+    test.press(approve());
+    test.wait(200);
+    test.press(approve());
+    test.click("stop");
+    let clicks = test.clicks();
+    let after: Vec<_> = clicks.iter().map(|(_, click)| click.after).collect();
+    let Image::DidNotSettle(screenshot) = after[0] else {
+        panic!("{after:?}");
+    };
+    assert!((1201..=3200).contains(&screenshot.taken_from_ms));
+    assert_eq!(after[1], Image::Unavailable(NoImage::NextInteraction));
+    assert_eq!(after[2], Image::Unavailable(NoImage::Stopped));
+    for (at_ms, click) in clicks {
+        let Image::Captured(before) = click.before else {
+            panic!("{click:?}");
+        };
+        assert!(before.taken_until_ms < at_ms && at_ms - before.taken_from_ms <= 1000);
+    }
+}
+
+#[gpui::test]
+fn a_click_waiting_to_be_reported_holds_back_the_one_before_it(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(1200);
+    test.press(approve());
+    test.wait(100);
+    // Made before any screenshot of the result, but reported only much later.
+    let waiting = test.now();
+    test.mac.state().unfinished = vec![Missed {
+        from: waiting,
+        until: waiting,
+        cause: IncompleteCause::NotInTime,
+    }];
+    test.wait(4000);
+    assert_eq!(test.status().steps, 0);
+    test.mac.state().unfinished.clear();
+    test.mac.click(waiting, approve());
+    test.wait(500);
+    test.click("stop");
+    let clicks = test.clicks();
+    assert_eq!(clicks.len(), 2);
+    assert_eq!(
+        clicks[0].1.after,
+        Image::Unavailable(NoImage::NextInteraction)
+    );
+}
+
+#[gpui::test]
+fn what_is_shown_during_a_break_never_reaches_the_disk(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(1200);
+    test.press(approve());
+    // The pause comes while a screenshot is being taken, which then shows a secret.
+    let recorder = test.recorder();
+    let live = recorder.read_with(&test.main, |recorder, _| recorder.shared_live());
+    let executor = test.main.executor().clone();
+    test.mac.state().shows = 200;
+    test.mac.state().during_shot = Some(Box::new(move || live.pause(executor.now()).unwrap()));
+    test.wait(1000);
+    assert_eq!(
+        test.status().state,
+        SessionState::Paused(PauseReason::Manual)
+    );
+    test.mac.state().shows = 1;
+    test.click("resume");
+    test.wait(100);
+    test.press(approve());
+    test.wait(2500);
+    test.click("stop");
+    let clicks = test.clicks();
+    assert_eq!(clicks.len(), 2);
+    assert_eq!(clicks[0].1.after, Image::Unavailable(NoImage::Paused));
+    // Everything saved shows the same as before the secret, so it is a single file.
+    assert_eq!(test.assets(), 1);
+}
+
+#[gpui::test]
+fn a_screenshot_is_dropped_if_the_window_turns_out_to_be_unsafe(cx: &mut TestAppContext) {
+    let secure = Surroundings {
+        focus: Focus::Secure,
+        ..Surroundings::SAFE
+    };
+    for (no_shot, reason) in [
+        (None, SuspendReason::SecureField),
+        // The permission check says otherwise, but macOS knows better.
+        (Some(NoShot::Refused), SuspendReason::PermissionLost),
+    ] {
+        let mut cx = cx.new_app();
+        let mut test = Test::started(&mut cx);
+        // Only the check after the screenshot can notice.
+        let recorder = test.recorder();
+        recorder.update(&mut test.main.clone(), |recorder, _| recorder.stop_guard());
+        test.wait(200);
+        if no_shot.is_none() {
+            test.mac.state().surroundings = secure;
+        }
+        test.mac.state().no_shot = no_shot;
+        test.wait(600);
+        let suspended = SessionState::Paused(PauseReason::Suspended(reason));
+        assert_eq!(test.status().state, suspended);
+        test.click("stop");
+        assert_eq!(test.assets(), 0);
+    }
+}
+
+#[gpui::test]
+fn a_click_without_screenshots_says_why(cx: &mut TestAppContext) {
+    let mut test = Test::ready(cx);
+    test.mac.state().no_shot = Some(NoShot::SystemTooOld);
+    test.click("start");
+    test.wait(1200);
+    test.press(approve());
+    test.wait(3000);
+    test.click("stop");
+    let (_, click) = &test.clicks()[0];
+    let none = Image::Unavailable(NoImage::SystemTooOld);
+    assert_eq!((click.before, click.after), (none, none));
 }

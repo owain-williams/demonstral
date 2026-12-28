@@ -262,17 +262,42 @@ fn observed(event: &Event) -> Vec<String> {
             lines.push("Secure-field check unavailable".into());
         }
     }
-    let (Image::Unavailable(before), Image::Unavailable(after)) = (click.before, click.after);
-    lines.extend(
-        [("Before", before), ("After", after)]
-            .map(|(name, reason)| format!("{name} image unavailable: {}", no_image(reason))),
-    );
+    lines.push(describe_image("Before", &click.before));
+    lines.push(describe_image("After", &click.after));
     lines
+}
+
+/// The image itself is not shown yet.
+fn describe_image(name: &str, image: &Image) -> String {
+    let (screenshot, note) = match image {
+        Image::Unavailable(reason) => {
+            return format!("{name} image unavailable: {}", no_image(*reason));
+        }
+        Image::Captured(screenshot) => (screenshot, ""),
+        Image::DidNotSettle(screenshot) => (
+            screenshot,
+            ". Did not settle: this may not be the final result",
+        ),
+    };
+    format!(
+        "{name} image saved as {}: {} × {} pixels, taken at {}{note}",
+        screenshot.asset,
+        screenshot.width,
+        screenshot.height,
+        ui::format_duration(screenshot.taken_until_ms),
+    )
 }
 
 fn no_image(reason: NoImage) -> &'static str {
     match reason {
         NoImage::NotSupported => "this version of Demonstral could not take screenshots",
+        NoImage::SystemTooOld => "screenshots of a single window need macOS 14.2 or later",
+        NoImage::Failed => "macOS did not provide a screenshot",
+        NoImage::Busy => "too many images were still being saved",
+        NoImage::NotInTime => "none was taken close enough to the click",
+        NoImage::NextInteraction => "the window was used again first",
+        NoImage::Paused => "recording paused or was suspended first",
+        NoImage::Stopped => "recording stopped first",
     }
 }
 
