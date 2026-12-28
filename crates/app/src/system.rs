@@ -98,7 +98,7 @@ impl System for Mac {
                 moment
             })
         };
-        let camera = demonstral_platform::Camera::new(selection.clone());
+        let mut camera = demonstral_platform::Camera::new(selection.clone());
         Watch {
             check: check(),
             camera: Camera {
@@ -274,6 +274,7 @@ pub mod fake {
                     origin: ScreenPoint { x: 1., y: 50. },
                     scale: 2.,
                 },
+                window: ScreenPoint { x: 1., y: 50. },
                 pixels: [shows, 0, 0, 255].repeat(8),
             })
         }

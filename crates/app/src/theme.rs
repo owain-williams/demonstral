@@ -23,6 +23,18 @@ pub struct Tokens {
 struct Colors {
     light: Palette,
     dark: Palette,
+    status: StatusColors,
+}
+
+/// The same in light and dark. Used as a fill behind Paper text, never alone.
+#[derive(Deserialize)]
+pub struct StatusColors {
+    #[serde(deserialize_with = "hex_color")]
+    pub reviewed: Rgba,
+    #[serde(deserialize_with = "hex_color")]
+    pub warning: Rgba,
+    #[serde(deserialize_with = "hex_color")]
+    pub draft: Rgba,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -45,6 +57,8 @@ pub struct Palette {
     /// Links, selection and keyboard focus.
     #[serde(deserialize_with = "hex_color")]
     pub link: Rgba,
+    #[serde(deserialize_with = "hex_color")]
+    pub selected_background: Rgba,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +76,7 @@ pub struct Font {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TypeSizes {
+    pub caption: f32,
     pub body: f32,
     pub body_large: f32,
     pub subhead: f32,
@@ -83,6 +98,15 @@ impl Global for CurrentAppearance {}
 /// The palette for the current appearance.
 pub fn colors(cx: &App) -> &'static Palette {
     palette(cx.global::<CurrentAppearance>().0)
+}
+
+pub fn status_colors() -> &'static StatusColors {
+    &TOKENS.color.status
+}
+
+/// Text on a status colour, in light and dark.
+pub fn on_status() -> Rgba {
+    TOKENS.color.light.background
 }
 
 pub fn is_dark(appearance: WindowAppearance) -> bool {

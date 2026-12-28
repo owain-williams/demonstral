@@ -14,7 +14,7 @@ use crate::{
     library::{Library, LibraryEvent},
     new_demonstration::{NewDemonstration, NewDemonstrationEvent},
     recorder::{Panel, Recorder, RecorderEvent, RecordingScreen},
-    session_view::{SessionView, SessionViewEvent},
+    session_view::{Next, SessionView, SessionViewEvent},
     system::Services,
     theme::{self, CurrentAppearance, TOKENS},
     ui,
@@ -71,7 +71,11 @@ impl Workspace {
         .detach();
         // The recorder panel must not keep the app running without this window. Quitting
         // stops and saves a recording.
-        window.on_window_should_close(cx, |_, cx| {
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            // The window and its screen are gone before GPUI tells anyone that the app quits.
+            this.read_with(cx, |this, cx| this.save_before_exit(cx))
+                .ok();
             cx.quit();
             true
         });
@@ -85,6 +89,14 @@ impl Workspace {
             panel: None,
             problem: None,
             _screen_events: events,
+        }
+    }
+
+    fn save_before_exit(&self, cx: &App) {
+        if let Screen::Session(session) = &self.screen
+            && let Some(review) = session.read(cx).review()
+        {
+            review.read(cx).save_before_exit();
         }
     }
 
@@ -121,9 +133,19 @@ impl Workspace {
     }
 
     fn show_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.screen, Screen::New(_) | Screen::Recording(_)) {
-            return;
+        match &self.screen {
+            Screen::New(_) | Screen::Recording(_) => return,
+            Screen::Session(session) => {
+                let session = session.clone();
+                session.update(cx, |session, cx| session.close(Next::New, window, cx));
+                return;
+            }
+            Screen::Library(_) => {}
         }
+        self.open_new(window, cx);
+    }
+
+    fn open_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let form = cx.new(|cx| NewDemonstration::new(self.services.store.clone(), cx));
         let events = cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
             NewDemonstrationEvent::Created(id) => this.show_session(*id, window, cx),
@@ -140,7 +162,8 @@ impl Workspace {
             &session,
             window,
             move |this, _, event, window, cx| match event {
-                SessionViewEvent::Closed => this.show_library(window, cx),
+                SessionViewEvent::Closed(Next::Library) => this.show_library(window, cx),
+                SessionViewEvent::Closed(Next::New) => this.open_new(window, cx),
                 SessionViewEvent::Started {
                     name,
                     windows,
@@ -211,8 +234,13 @@ impl Workspace {
     }
 
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.screen, Screen::Library(_) | Screen::Recording(_)) {
-            self.show_library(window, cx);
+        match &self.screen {
+            Screen::Library(_) | Screen::Recording(_) => {}
+            Screen::New(_) => self.show_library(window, cx),
+            Screen::Session(session) => {
+                let session = session.clone();
+                session.update(cx, |session, cx| session.close(Next::Library, window, cx));
+            }
         }
     }
 }
@@ -250,6 +278,29 @@ impl Render for Workspace {
                     .h(px(40.)),
             );
 
+        let problem = self.problem.clone().map(|problem| {
+            let notice = ui::notice("problem", "Recording stopped", problem, cx);
+            div().flex_none().pb(px(24.)).child(notice)
+        });
+        // Its panes scroll one by one, so that text and images stay in view together.
+        let fills = matches!(&self.screen, Screen::Session(view) if view.read(cx).is_review());
+        let content = div().id("content").flex_1().min_h_0();
+        let content = if fills {
+            content
+                .flex()
+                .flex_col()
+                .px(px(24.))
+                .py(px(16.))
+                .children(problem)
+                .child(div().flex_1().min_h_0().child(screen))
+        } else {
+            content
+                .overflow_y_scroll()
+                .p(px(32.))
+                .children(problem)
+                .child(screen)
+        };
+
         div()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &New, window, cx| this.show_new(window, cx)))
@@ -264,24 +315,7 @@ impl Render for Workspace {
             .font_family(TOKENS.font.body.family.clone())
             .text_size(px(TOKENS.type_size.body))
             .child(header)
-            .child(
-                div()
-                    .id("content")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(32.))
-                    .py(px(32.))
-                    .children(self.problem.clone().map(|problem| {
-                        div().pb(px(24.)).child(ui::notice(
-                            "problem",
-                            "Recording stopped",
-                            problem,
-                            cx,
-                        ))
-                    }))
-                    .child(screen),
-            )
+            .child(content)
     }
 }
 
@@ -290,3 +324,6 @@ mod tests;
 
 #[cfg(all(test, target_os = "macos"))]
 mod recording_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod review_tests;

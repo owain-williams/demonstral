@@ -3,7 +3,7 @@
 //! ```text
 //! Sessions/<session ID>/
 //! ├── session.json    name, dates and state
-//! ├── workflow.json   what the user authored: goal and steps
+//! ├── workflow.json   what the user authored: goal, steps and review decisions
 //! ├── journal.jsonl   what was observed, in order; only ever appended to
 //! └── assets/         captured images, named by asset ID
 //! ```
@@ -233,6 +233,11 @@ impl SessionStore {
             missing_assets: journal.missing_assets(&dir),
             journal,
         })
+    }
+
+    /// Reads a captured image, as listed in the session's journal.
+    pub fn read_image(&self, id: SessionId, image: &Asset) -> Result<Vec<u8>> {
+        fs::read(self.dir(id).join(&image.path)).doing("read the image")
     }
 
     /// Changes the state of a session that is not being recorded. An action that is not

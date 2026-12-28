@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, thread, time::Duration};
 
 use demonstral_engine::{Action, PauseReason, SuspendReason};
-use demonstral_model::{AssetId, EventId};
+use demonstral_model::{ApprovalGate, AssetId, Decision, EventId};
 
 use super::*;
 
@@ -388,7 +388,7 @@ fn unreadable_sessions_are_explained_and_left_unchanged() {
     };
     let newer = r#""schemaVersion": 99"#;
     let session = r#""schemaVersion": 5"#;
-    let workflow = r#""schemaVersion": 1"#;
+    let workflow = r#""schemaVersion": 2"#;
     let cases = [
         (damage("session.json", "{", ""), "session.json", true),
         (
@@ -492,11 +492,72 @@ fn every_recorded_event_becomes_one_step() {
         let steps: Vec<_> = workflow
             .steps()
             .iter()
-            .map(|step| (step.id.0, &*step.instruction, step.source_events.clone()))
+            .map(|step| {
+                (
+                    step.id.0,
+                    &*step.authored().instruction,
+                    step.source_events.clone(),
+                )
+            })
             .collect();
         assert_eq!(steps, [(1, "a", vec![first]), (2, "b", vec![second])]);
         // Opening again, or after an edit, adds nothing.
         store.save_workflow(id, &workflow).unwrap();
         assert_eq!(store.open(id).unwrap().workflow, workflow);
     }
+}
+
+#[test]
+fn authored_text_and_decisions_survive_a_restart_and_leave_the_events_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = ready_session(&store);
+    let mut recording = store.start_recording(id).unwrap();
+    recording.append(1, checkpoint("a"), vec![]).unwrap();
+    recording.append(2, checkpoint("b"), vec![]).unwrap();
+    recording.finish(9).unwrap();
+    let journal = fs::read(store.dir(id).join(JOURNAL_FILE)).unwrap();
+
+    let mut workflow = store.open(id).unwrap().workflow;
+    let [first, second] = [0, 1].map(|index| workflow.steps()[index].id);
+    workflow.set_goal("Book a slot");
+    workflow.edit_step(first, |step| {
+        step.title = Some("Title".into());
+        step.rationale = Some("Rationale".into());
+        step.expected_outcome = Some("Expected".into());
+        step.observed_outcome = Some("Observed".into());
+        step.approval_gate = Some(ApprovalGate {
+            name: "Price".into(),
+            instruction: "Ask the account holder".into(),
+        });
+    });
+    workflow.decide(first, Decision::Reviewed).unwrap();
+    workflow.decide(second, Decision::Excluded).unwrap();
+    store.save_workflow(id, &workflow).unwrap();
+
+    let restarted = SessionStore::new(root.path());
+    assert_eq!(restarted.open(id).unwrap().workflow, workflow);
+    assert_eq!(fs::read(store.dir(id).join(JOURNAL_FILE)).unwrap(), journal);
+}
+
+#[test]
+fn steps_saved_by_the_first_version_open_and_need_review() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = ready_session(&store);
+    let mut recording = store.start_recording(id).unwrap();
+    recording.append(1, checkpoint("a"), vec![]).unwrap();
+    recording.finish(9).unwrap();
+    fs::write(
+        store.dir(id).join("workflow.json"),
+        r#"{"schemaVersion": 1, "goal": "Goal", "steps": [
+            {"id": "step-001", "instruction": "Mine", "sourceEvents": ["event-001"]}
+        ], "lastStep": 1}"#,
+    )
+    .unwrap();
+    let workflow = store.open(id).unwrap().workflow;
+    assert_eq!(workflow.steps()[0].authored().instruction, "Mine");
+    assert_eq!(workflow.undecided().count(), 1);
+    store.save_workflow(id, &workflow).unwrap();
+    assert_eq!(store.open(id).unwrap().workflow, workflow);
 }

@@ -22,7 +22,8 @@ use crate::{
 /// incomplete stretches, version 4 screenshots of clicks, and version 5 changes of window and
 /// scope.
 const SESSION_VERSION: u32 = 5;
-const WORKFLOW_VERSION: u32 = 1;
+/// Version 2 added review decisions, outcomes, rationales and approval gates to steps.
+const WORKFLOW_VERSION: u32 = 2;
 
 const SESSION_FILE: &str = "session.json";
 const WORKFLOW_FILE: &str = "workflow.json";

@@ -5,10 +5,12 @@
 #![forbid(unsafe_code)]
 
 mod id;
+mod step;
 
 use serde::{Deserialize, Serialize};
 
 pub use id::{AssetId, EventId, InvalidId, StepId};
+pub use step::{ApprovalGate, Authored, Decision, Missing, Step};
 
 /// What the user has authored about a demonstration. Kept apart from the recorded
 /// events, so that editing a step never changes what was observed.
@@ -21,15 +23,6 @@ pub struct Workflow {
     last_step: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Step {
-    pub id: StepId,
-    pub instruction: String,
-    /// The recorded events this step describes. Empty for a step the user added.
-    pub source_events: Vec<EventId>,
-}
-
 impl Workflow {
     pub fn new(goal: Option<String>) -> Self {
         Self {
@@ -40,6 +33,42 @@ impl Workflow {
 
     pub fn steps(&self) -> &[Step] {
         &self.steps
+    }
+
+    pub fn step(&self, id: StepId) -> Option<&Step> {
+        self.steps.iter().find(|step| step.id == id)
+    }
+
+    /// The steps the user still has to mark as reviewed or excluded, in order.
+    pub fn undecided(&self) -> impl Iterator<Item = &Step> {
+        self.steps
+            .iter()
+            .filter(|step| step.decision() == Decision::NeedsReview)
+    }
+
+    /// Sets the goal. A blank one counts as none. Returns whether that changed anything.
+    pub fn set_goal(&mut self, goal: &str) -> bool {
+        let goal = step::text(goal);
+        let changed = self.goal != goal;
+        self.goal = goal;
+        changed
+    }
+
+    /// Changes what the user wrote about a step. If that makes a difference, a reviewed step
+    /// needs review again; an excluded one stays excluded. Returns whether it did.
+    pub fn edit_step(&mut self, id: StepId, edit: impl FnOnce(&mut Authored)) -> bool {
+        self.step_mut(id).is_some_and(|step| step.edit(edit))
+    }
+
+    /// Records the user's decision about a step. An incomplete step cannot be marked as
+    /// reviewed; the error says what it lacks. Returns whether anything changed.
+    pub fn decide(&mut self, id: StepId, decision: Decision) -> Result<bool, Vec<Missing>> {
+        self.step_mut(id)
+            .map_or(Ok(false), |step| step.decide(decision))
+    }
+
+    fn step_mut(&mut self, id: StepId) -> Option<&mut Step> {
+        self.steps.iter_mut().find(|step| step.id == id)
     }
 
     /// Whether a step was ever added, even if it is gone now.
@@ -55,11 +84,8 @@ impl Workflow {
     ) -> StepId {
         self.last_step += 1;
         let id = StepId(self.last_step);
-        self.steps.push(Step {
-            id,
-            instruction: instruction.into(),
-            source_events,
-        });
+        self.steps
+            .push(Step::new(id, instruction.into(), source_events));
         id
     }
 

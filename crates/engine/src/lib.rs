@@ -18,6 +18,6 @@ pub use event::{
 };
 pub use frames::{Chosen, FinishedClick, Frames, MOST_FRAMES, REPORTED};
 pub use gate::{Gate, Interval, NotRecording};
-pub use image::{Frame, Image, Mapping, NoImage, Scope, ScreenPoint, Screenshot, Shot};
+pub use image::{Frame, Image, Mapping, NoImage, PixelArea, Scope, ScreenPoint, Screenshot, Shot};
 pub use lifecycle::{Change, Gap, Lifecycle, gaps};
 pub use state::{Interruption, InvalidTransition, PauseReason, SessionAction, SessionState};

@@ -385,6 +385,7 @@ mod tests {
                 origin: ScreenPoint { x: 0.0, y: 0.0 },
                 scale: 1.0,
             },
+            window: ScreenPoint { x: 0.0, y: 0.0 },
             pixels: [shows, 20, 30, 128].repeat(6),
         };
         let first = recording.save_shot(&shot(3, 2, 10)).unwrap();

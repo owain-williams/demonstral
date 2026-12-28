@@ -646,6 +646,7 @@ fn a_click_becomes_one_saved_step(cx: &mut TestAppContext) {
                 origin: ScreenPoint { x: 1., y: 50. },
                 scale: 2.,
             },
+            window: Some(ScreenPoint { x: 1., y: 50. }),
         })
     };
     let expected = Click {
@@ -660,7 +661,7 @@ fn a_click_becomes_one_saved_step(cx: &mut TestAppContext) {
     let [step] = session.workflow.steps() else {
         panic!("{:?}", session.workflow);
     };
-    assert_eq!(step.instruction, "Click “Approve” (button)");
+    assert_eq!(step.authored().instruction, "Click “Approve” (button)");
     assert_eq!(step.source_events, [event.id]);
     assert!(test.main.debug_bounds("step-0").is_some(), "it is listed");
 }
@@ -1147,7 +1148,8 @@ fn moving_between_chosen_windows_goes_on_recording(cx: &mut TestAppContext) {
     let (notes, safari) = (Some(Scope::Window(1)), Some(Scope::Window(2)));
     assert_eq!(scopes, [(notes, notes), (safari, safari), (None, notes)]);
     let steps = session.workflow.steps();
-    assert_eq!(steps[1].instruction, "Switch to a window of Safari");
+    let instruction = &steps[1].authored().instruction;
+    assert_eq!(instruction, "Switch to a window of Safari");
     assert!(test.main.debug_bounds("step-4").is_some());
 }
 
