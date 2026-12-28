@@ -8,7 +8,7 @@ use std::{
 use demonstral_engine::{
     self as engine, CapturedText, LabelSource, NoImage, Point, SecureFieldCheck,
 };
-use demonstral_model::{self as model, AssetId, Decision};
+use demonstral_model::{self as model, AssetId, Decision, ParameterType};
 use demonstral_storage::{Session, SessionId, SessionStore};
 use serde::Serialize;
 
@@ -16,7 +16,7 @@ use crate::{
     Error, Moment, PreviewImage, Result,
     contract::{
         self, Action, BranchNote, Counts, Event, Evidence, FileEntry, GATE_RULE, Gate, Generator,
-        Image, Incomplete, Manifest, NO_PERMISSION, Notices, Pause, Recording, Review,
+        Image, Incomplete, Manifest, NO_PERMISSION, Notices, Parameter, Pause, Recording, Review,
         SCHEMA_VERSION, Screenshot, Statement, Step, Target, Text, Timing, UNTRUSTED, Workflow,
     },
     files::Files,
@@ -34,8 +34,7 @@ const NOTICES: Notices = Notices {
     permission: NO_PERMISSION,
 };
 /// True of every bundle that this version writes.
-const ALWAYS: [&str; 2] = [
-    "Input parameters are unspecified, because this version of Demonstral cannot state them.",
+const ALWAYS: [&str; 1] = [
     "Only single clicks with the main mouse button, changes of keyboard focus and places where \
      text can be entered are recorded. What was typed is never recorded. Scrolling, dragging and \
      other actions can be missing.",
@@ -100,6 +99,7 @@ pub fn write(
         prerequisites: statements(&details.prerequisites),
         assumptions: statements(&details.assumptions),
         required_permissions: statements(&details.permissions),
+        parameters: parameters(&details.parameters),
         excluded_steps: counts.excluded_steps,
         steps,
         success_criterion: statement(&details.success_criterion, HUMAN),
@@ -281,6 +281,24 @@ fn statements(texts: &[String]) -> Option<Vec<Statement>> {
         source: HUMAN,
     });
     (!texts.is_empty()).then(|| statements.collect())
+}
+
+fn parameters(parameters: &[model::Parameter]) -> Option<Vec<Parameter>> {
+    let human = |text: &String| Statement {
+        text: text.clone(),
+        source: HUMAN,
+    };
+    let exported = parameters.iter().map(|parameter| Parameter {
+        name: parameter.name.clone(),
+        reference: parameter.reference(),
+        kind: contract::parameter_type(parameter.kind),
+        required: parameter.is_required,
+        description: human(&parameter.description),
+        options: (parameter.kind == ParameterType::Choice).then(|| parameter.options.clone()),
+        // Not even a draft shows one that is not confirmed.
+        example: parameter.is_example_safe.then(|| human(&parameter.example)),
+    });
+    (!parameters.is_empty()).then(|| exported.collect())
 }
 
 /// A reason as it is called in the bundle, and in words.

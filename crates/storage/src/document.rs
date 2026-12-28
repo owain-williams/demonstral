@@ -26,8 +26,9 @@ const SESSION_VERSION: u32 = 6;
 /// Version 2 added review decisions, outcomes, rationales and approval gates to steps, and
 /// version 3 the events that are being deleted, version 4 the texts and images that are being
 /// redacted, version 5 the revision and the final privacy confirmation, version 6 the details of
-/// the workflow and branch notes, and version 7 steps where text was entered.
-const WORKFLOW_VERSION: u32 = 7;
+/// the workflow and branch notes, version 7 steps where text was entered, and version 8 named
+/// inputs.
+const WORKFLOW_VERSION: u32 = 8;
 
 const SESSION_FILE: &str = "session.json";
 const WORKFLOW_FILE: &str = "workflow.json";

@@ -183,9 +183,15 @@ impl Review {
             });
         self.show_goal_again(cx);
         // Otherwise the fields stay, with any entry that is still blank.
-        if *self.session.workflow.details() != details {
-            self.show_details_again(cx);
+        let mut current = self.session.workflow.details().clone();
+        if current.parameters != details.parameters {
+            self.show_inputs_again(cx);
             // What changes should be seen.
+            self.inputs.is_open = true;
+        }
+        current.parameters.clone_from(&details.parameters);
+        if current != details {
+            self.show_details_again(cx);
             self.details.is_open = true;
         }
         if let Some(show) = show {

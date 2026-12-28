@@ -3,10 +3,11 @@
 use std::fmt::Write;
 
 use demonstral_engine::role_name;
+use demonstral_model::{is_valid_name, references};
 
 use crate::contract::{
-    Action, Counts, GATE_RULE, Image, NO_PERMISSION, Screenshot, Statement, Step, Target, Text,
-    UNTRUSTED, Workflow,
+    Action, Counts, GATE_RULE, Image, NO_PERMISSION, Parameter, Screenshot, Statement, Step,
+    Target, Text, UNTRUSTED, Workflow,
 };
 
 /// Stands for what the author did not write.
@@ -23,7 +24,7 @@ impl Section {
     fn new(name: impl Into<String>, lines: Lines) -> Self {
         Self {
             name: name.into(),
-            markdown: lines.0,
+            markdown: lines.text,
         }
     }
 }
@@ -36,11 +37,17 @@ pub fn image_path(line: &str) -> Option<&str> {
 }
 
 pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
-    let mut lines = Lines::default();
+    let names = workflow.parameters.iter().flatten();
+    let names: Vec<_> = names.map(|parameter| &*parameter.name).collect();
+    let new_lines = || Lines {
+        text: String::new(),
+        names: &names,
+    };
+    let mut lines = new_lines();
     // Only a preview can be without a goal.
     let goal = match &*workflow.goal.text {
         "" => UNSPECIFIED.into(),
-        goal => escape(goal),
+        goal => lines.written(goal),
     };
     lines.add(format!("# {goal}"));
     lines.add("");
@@ -72,15 +79,19 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
     lines.all("App and version assumption", &workflow.assumptions);
     lines.all("Required permission", &workflow.required_permissions);
     lines.add("");
+    lines.add("## Inputs");
+    lines.add("");
+    lines.parameters(&workflow.parameters);
+    lines.add("");
     lines.add("## Steps");
     let mut sections = vec![Section::new("overview", lines)];
     for step in &workflow.steps {
-        let mut lines = Lines::default();
+        let mut lines = new_lines();
         self::step(step, &mut lines);
         sections.push(Section::new(step.id.to_string(), lines));
     }
 
-    let mut lines = Lines::default();
+    let mut lines = new_lines();
     lines.add("");
     lines.add("## Stop conditions");
     lines.add("");
@@ -89,8 +100,8 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
             lines.add(format!(
                 "- **Before {}, stop for human approval:** {}. {}",
                 step.id,
-                escape(&gate.name),
-                escape(&gate.instruction)
+                lines.written(&gate.name),
+                lines.written(&gate.instruction)
             ));
         }
     }
@@ -127,19 +138,19 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
 fn step(step: &Step, lines: &mut Lines) {
     lines.add("");
     match &step.title {
-        Some(title) => lines.add(format!("### {}: {}", step.id, escape(&title.text))),
+        Some(title) => lines.add(format!("### {}: {}", step.id, lines.written(&title.text))),
         None => lines.add(format!("### {}", step.id)),
     }
     lines.add("");
     if let Some(gate) = &step.approval_gate {
         lines.add(format!(
             "> **STOP: human approval required (human-authored gate).** {}",
-            escape(&gate.name)
+            lines.written(&gate.name)
         ));
         lines.add(">");
         lines.add(format!(
             "> **What to approve:** {}",
-            escape(&gate.instruction)
+            lines.written(&gate.instruction)
         ));
         lines.add(">");
         lines.add(format!("> {GATE_RULE}"));
@@ -148,23 +159,23 @@ fn step(step: &Step, lines: &mut Lines) {
     lines.add(format!(
         "- **Instruction ({}):** {}",
         step.instruction.source,
-        escape(&step.instruction.text)
+        lines.written(&step.instruction.text)
     ));
     lines.one("Reason", &step.rationale);
     lines.add(format!(
         "- **Expected outcome (human-authored, not evidence that it happened):** {}",
-        or(&step.expected_outcome, UNSPECIFIED)
+        lines.or(&step.expected_outcome, UNSPECIFIED)
     ));
     lines.add(format!(
         "- **Observed outcome (human-confirmed):** {}",
-        or(&step.observed_outcome, "Not confirmed.")
+        lines.or(&step.observed_outcome, "Not confirmed.")
     ));
     for (index, note) in step.branch_notes.iter().enumerate() {
         lines.add(format!(
             "- **Branch note {} (human-authored, not observed):** **If:** {} **Then:** {}",
             index + 1,
-            escape(&note.condition),
-            escape(&note.outcome)
+            lines.written(&note.condition),
+            lines.written(&note.outcome)
         ));
     }
     for (action, event) in step.actions.iter().zip(&step.source_event_ids) {
@@ -211,13 +222,6 @@ fn picture(step: &Step, name: &str, screenshot: &Screenshot, note: &str) -> Stri
         "{name}, taken at {} ms.{note}{redacted}\n\n![{name} {}]({})",
         screenshot.taken_until_ms, step.id, screenshot.path
     )
-}
-
-fn or(statement: &Option<Statement>, missing: &str) -> String {
-    match statement {
-        Some(statement) => escape(&statement.text),
-        None => missing.into(),
-    }
 }
 
 /// What was observed, with everything that was captured in quotation marks.
@@ -282,17 +286,84 @@ fn quote(text: &Text) -> String {
     }
 }
 
-#[derive(Default)]
-struct Lines(String);
+struct Lines<'a> {
+    text: String,
+    /// Of the inputs.
+    names: &'a [&'a str],
+}
 
-impl Lines {
+impl Lines<'_> {
+    /// Something a person wrote, like `escape`, but with references to inputs as code, so that they
+    /// are the same here as in `workflow.json`.
+    fn written(&self, text: &str) -> String {
+        let text = text.trim();
+        let mut written = String::new();
+        let mut from = 0;
+        for (at, name) in references(text) {
+            if self.names.contains(&&*name) && is_valid_name(&name) {
+                written.push_str(&escape_part(&text[from..at.start]));
+                written.push_str(&reference(&name));
+                from = at.end;
+            }
+        }
+        written + &escape_part(&text[from..])
+    }
+
+    fn or(&self, statement: &Option<Statement>, missing: &str) -> String {
+        match statement {
+            Some(statement) => self.written(&statement.text),
+            None => missing.into(),
+        }
+    }
+
+    fn parameters(&mut self, parameters: &Option<Vec<Parameter>>) {
+        let Some(parameters) = parameters else {
+            return self.one("Input", &None);
+        };
+        self.add(
+            "Replace each name in double braces with the value of that input. If a required value \
+             was not given, ask for it.",
+        );
+        self.add("");
+        for (index, parameter) in parameters.iter().enumerate() {
+            let name = if is_valid_name(&parameter.name) {
+                reference(&parameter.name)
+            } else {
+                escape(&parameter.reference)
+            };
+            self.add(format!(
+                "- **Input {} (human-authored):** {name}, {}, {}. {}",
+                index + 1,
+                match parameter.kind {
+                    "yes-no" => "yes or no",
+                    kind => kind,
+                },
+                if parameter.required {
+                    "required"
+                } else {
+                    "optional"
+                },
+                escape(&parameter.description.text)
+            ));
+            for (index, option) in parameter.options.iter().flatten().enumerate() {
+                self.add(format!("  - Option {}: {}", index + 1, escape(option)));
+            }
+            if let Some(example) = &parameter.example {
+                self.add(format!(
+                    "  - Example, confirmed as safe to share: {}",
+                    escape(&example.text)
+                ));
+            }
+        }
+    }
+
     fn add(&mut self, line: impl AsRef<str>) {
-        writeln!(self.0, "{}", line.as_ref()).expect("writing to a string cannot fail");
+        writeln!(self.text, "{}", line.as_ref()).expect("writing to a string cannot fail");
     }
 
     /// Something the author may have written.
     fn one(&mut self, name: &str, statement: &Option<Statement>) {
-        let text = or(statement, UNSPECIFIED);
+        let text = self.or(statement, UNSPECIFIED);
         self.add(format!("- **{name} (human-authored):** {text}"));
     }
 
@@ -302,18 +373,27 @@ impl Lines {
             return self.one(name, &None);
         };
         for (index, statement) in statements.iter().enumerate() {
-            let (number, text) = (index + 1, escape(&statement.text));
+            let (number, text) = (index + 1, self.written(&statement.text));
             self.add(format!("- **{name} {number} (human-authored):** {text}"));
         }
     }
 }
 
+fn reference(name: &str) -> String {
+    format!("`{{{{{name}}}}}`")
+}
+
 /// Makes text from outside appear as it is, on one line, wherever something else precedes it on
 /// that line. No part of it can become formatting, HTML, a link or an image.
 pub fn escape(text: &str) -> String {
+    escape_part(text.trim())
+}
+
+/// The same for part of a line, where space at the ends matters.
+fn escape_part(text: &str) -> String {
     let mut escaped = String::new();
     let mut last = None;
-    let mut letters = text.trim().chars().peekable();
+    let mut letters = text.chars().peekable();
     while let Some(letter) = letters.next() {
         let letter = if is_invisible(letter) { ' ' } else { letter };
         // Several spaces are shown as one anyway.

@@ -5,7 +5,7 @@
 //! A value that is unknown is there as `null` or says why it is missing.
 
 use demonstral_engine::{Bounds, IncompleteCause, NoImage, PauseReason, Point, SuspendReason};
-use demonstral_model::{EventId, StepId};
+use demonstral_model::{EventId, ParameterType, StepId};
 use demonstral_storage::SessionId;
 use serde::Serialize;
 
@@ -124,6 +124,7 @@ pub struct Workflow {
     pub prerequisites: Option<Vec<Statement>>,
     pub assumptions: Option<Vec<Statement>>,
     pub required_permissions: Option<Vec<Statement>>,
+    pub parameters: Option<Vec<Parameter>>,
     pub excluded_steps: usize,
     pub steps: Vec<Step>,
     pub success_criterion: Option<Statement>,
@@ -133,6 +134,22 @@ pub struct Workflow {
     pub known_limitations: Option<Vec<Statement>>,
     /// Those of the recording, as found by Demonstral.
     pub limitations: Vec<String>,
+}
+
+/// A named input.
+#[derive(Serialize)]
+pub struct Parameter {
+    pub name: String,
+    /// The name in double braces, as the steps have it.
+    pub reference: String,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub required: bool,
+    pub description: Statement,
+    /// `None` unless it is a choice.
+    pub options: Option<Vec<String>>,
+    /// Only one that the author confirmed as safe to share.
+    pub example: Option<Statement>,
 }
 
 /// Something a person wrote or checked, and which of the two.
@@ -289,6 +306,17 @@ pub enum Target {
         position: Point,
         secure_field_check: &'static str,
     },
+}
+
+pub fn parameter_type(kind: ParameterType) -> &'static str {
+    match kind {
+        ParameterType::Text => "text",
+        ParameterType::Number => "number",
+        ParameterType::Date => "date",
+        ParameterType::Time => "time",
+        ParameterType::Choice => "choice",
+        ParameterType::YesNo => "yes-no",
+    }
 }
 
 pub fn no_image(reason: NoImage) -> &'static str {

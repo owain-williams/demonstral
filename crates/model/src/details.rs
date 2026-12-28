@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::step::{rewrite_text, text};
+use crate::{
+    Parameter,
+    step::{rewrite_text, text},
+};
 
 /// Written by a person, and never filled in from what was recorded. Nothing here is required:
 /// what is empty is unspecified.
@@ -21,6 +24,9 @@ pub struct Details {
     /// What a person checks at the end.
     pub verification: Vec<String>,
     pub questions: Vec<String>,
+    /// The named inputs, in the order the author gave them. Edit one with
+    /// `Workflow::edit_parameter`, which notices what a new name leaves behind.
+    pub parameters: Vec<Parameter>,
 }
 
 impl Details {
@@ -32,10 +38,38 @@ impl Details {
         for list in self.lists() {
             *list = list.iter().filter_map(|item| text(item)).collect();
         }
+        for parameter in &mut self.parameters {
+            parameter.tidy();
+        }
     }
 
     /// Changes every text for which `rewrite` returns another.
     pub(crate) fn rewrite(&mut self, rewrite: &impl Fn(&str) -> Option<String>) {
+        self.rewrite_statements(rewrite);
+        for parameter in &mut self.parameters {
+            parameter.rewrite(rewrite);
+        }
+    }
+
+    /// Every text but those of the parameters.
+    pub(crate) fn statements(&self) -> impl Iterator<Item = &String> {
+        let lists = [
+            &self.prerequisites,
+            &self.assumptions,
+            &self.permissions,
+            &self.limitations,
+            &self.verification,
+            &self.questions,
+        ];
+        let single = [&self.trigger, &self.success_criterion];
+        single
+            .into_iter()
+            .flatten()
+            .chain(lists.into_iter().flatten())
+    }
+
+    /// Does the same as `rewrite`, but leaves the parameters as they are.
+    pub(crate) fn rewrite_statements(&mut self, rewrite: &impl Fn(&str) -> Option<String>) {
         for text in self.lists().into_iter().flatten() {
             if let Some(new) = rewrite(text) {
                 *text = new;
@@ -74,6 +108,11 @@ impl Details {
             if let Some(text) = text {
                 rewrite_text(text, rewrite, is_part, later.as_ref());
             }
+        }
+        let is_alike = self.parameters.len() == later.parameters.len();
+        for (index, parameter) in self.parameters.iter_mut().enumerate() {
+            let later = later.parameters.get(index).filter(|_| is_alike);
+            parameter.rewrite_earlier(rewrite, is_part, later);
         }
         self.tidy();
     }

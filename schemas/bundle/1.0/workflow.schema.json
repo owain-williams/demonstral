@@ -78,6 +78,21 @@
         }
       ]
     },
+    "parameters": {
+      "description": "The named inputs: values that change each time. Steps refer to them as {{name}}. No two names are the same, also not if case is ignored. Null if unspecified.",
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/parameter"
+          },
+          "minItems": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "excludedSteps": {
       "type": "integer",
       "minimum": 0
@@ -164,6 +179,7 @@
     "prerequisites",
     "assumptions",
     "requiredPermissions",
+    "parameters",
     "excludedSteps",
     "steps",
     "successCriterion",
@@ -659,6 +675,97 @@
         "observed"
       ],
       "additionalProperties": false
+    },
+    "parameter": {
+      "description": "Written by a person. Never holds the value of a secret.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^{}]+$"
+        },
+        "reference": {
+          "description": "How the steps refer to it.",
+          "type": "string",
+          "pattern": "^\\{\\{[^{}]+\\}\\}$"
+        },
+        "type": {
+          "enum": [
+            "text",
+            "number",
+            "date",
+            "time",
+            "choice",
+            "yes-no"
+          ]
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "description": {
+          "$ref": "#/$defs/humanAuthored"
+        },
+        "options": {
+          "description": "What there is to choose from. Null unless the type is choice.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "example": {
+          "description": "A value that a person confirmed as safe to share. Null if there is none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/humanAuthored"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "reference",
+        "type",
+        "required",
+        "description",
+        "options",
+        "example"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "type": {
+            "const": "choice"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "options": {
+            "type": "array"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "options": {
+            "type": "null"
+          }
+        }
+      }
     },
     "step": {
       "type": "object",

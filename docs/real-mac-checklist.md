@@ -209,6 +209,9 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and rev
 | RV-22 | Steps can be combined, split, moved and added with the buttons under "Order and grouping", and moved with Option-Up and Option-Down in the list. Each keeps showing its recorded position, and an added one says "Human-authored". The same holds after reopening the app, and `journal.jsonl` has not changed | not yet verified | | | | |
 | RV-23 | Command-Z, Edit > Undo and the Undo button reverse typing, also in the workflow details and branch notes, combining, splitting, moving, adding and excluding, one after the other. In a text field, the focus stays there and typing goes on | not yet verified | | | | |
 | RV-24 | After redacting a text and deleting a step, undoing as far as possible brings back neither. Searching the session's folder for the text finds nothing | not yet verified | | | | |
+| RV-25 | "Show inputs" lets you add, change and remove an input of each of the six types with the mouse and with the keyboard only, with visible focus. VoiceOver reads the name, the chosen type and both checkboxes. All are still there after reopening the app | not yet verified | | | | |
+| RV-26 | Below a text entry, "Use {{name}}" writes "Enter {{name}}." as the instruction, and the step can then be marked reviewed | not yet verified | | | | |
+| RV-27 | After changing the name of an input that is in use, the screen says what still has the old name. "Change to {{name}}" updates it, and the reviewed steps it changes say "Needs review" | not yet verified | | | | |
 
 ## Export
 
@@ -235,6 +238,8 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and pre
 | EX-17 | "Cancel export" during the export of a long recording, over an earlier one, leaves the earlier one unchanged | not yet verified | | | | |
 | EX-18 | After deleting an image from the session's `assets`, opening "Export…" names the step and export is not possible | not yet verified | | | | |
 | EX-19 | After moving, combining and adding steps, `workflow.md` has them in the order of the guide, names the recorded events of each, and marks the added one as human-authored | not yet verified | | | | |
+| EX-20 | Two inputs with the same name, an unknown `{{name}}` in a step and an unconfirmed example each block the export, and the export screen names the input or the step | not yet verified | | | | |
+| EX-21 | Changing an input asks for the final privacy check again. `workflow.md` and `workflow.json` have every input with its type, whether it is required, description, options and confirmed example | not yet verified | | | | |
 
 ## Fixture app
 

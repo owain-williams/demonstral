@@ -381,6 +381,7 @@ impl Review {
             self.goal(cx),
         ];
         parts.extend(self.details_parts(cx));
+        parts.extend(self.input_parts(cx));
         parts.push((None, self.export_contents(cx).into_any_element()));
         parts.extend(self.preview_parts(window, cx));
         parts.extend([self.confirmation(cx), self.export_button(cx)]);
@@ -461,6 +462,7 @@ impl Review {
                     "todo-text-entries",
                     self.text_entry_summary(),
                 ),
+                Requirement::Parameters => ("inputs", "todo-inputs", self.input_summary()),
                 Requirement::IncludedStep if is_done => (
                     "included",
                     "todo-included",
@@ -555,6 +557,7 @@ impl Review {
             }
         };
         let unresolved = workflow.unresolved_items();
+        let inputs = workflow.details().parameters.len();
         let apps = match self.exported_apps() {
             apps if apps.is_empty() => "none".into(),
             apps => apps.join(", "),
@@ -579,6 +582,7 @@ impl Review {
                 format!("Unresolved items: {unresolved}. These are the unresolved questions."),
             ),
             ("gates", format!("Approval gates: {gates}")),
+            ("inputs", format!("Inputs: {inputs}")),
             ("apps", format!("App names: {apps}")),
             (
                 "times",
@@ -621,8 +625,8 @@ impl Review {
     }
 
     fn confirmation(&self, cx: &Context<Self>) -> Part {
-        const LABEL: &str = "I checked the goal, the workflow details, the app names, and the \
-                             text and images of every included step. They may be shared.";
+        const LABEL: &str = "I checked the goal, the workflow details, the inputs, the app names, \
+                             and the text and images of every included step. They may be shared.";
         let remaining = self.session.workflow.remaining();
         let is_confirmed = !remaining.contains(&Requirement::Confirmation);
         let can_change = remaining.iter().all(|r| *r == Requirement::Confirmation);

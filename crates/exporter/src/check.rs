@@ -7,7 +7,7 @@ use std::{
     sync::LazyLock,
 };
 
-use demonstral_model::{EventId, StepId};
+use demonstral_model::{EventId, StepId, references};
 use jsonschema::Validator;
 use serde_json::Value;
 
@@ -103,6 +103,7 @@ impl Contents {
     pub fn check(&self) -> Result {
         self.check_schemas()?;
         self.check_steps_and_events()?;
+        self.check_parameters()?;
         self.check_images()?;
         self.check_manifest()
     }
@@ -190,6 +191,68 @@ impl Contents {
                     return Err(Problem::new(event, what));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// No two inputs have the same name, and every `{{name}}` that a person wrote is one.
+    fn check_parameters(&self) -> Result {
+        let mut names = BTreeSet::new();
+        let mut all = BTreeSet::new();
+        let parameters = self.workflow["parameters"].as_array();
+        for (index, parameter) in parameters.into_iter().flatten().enumerate() {
+            let (item, name) = (
+                format!("Input number {}", index + 1),
+                text(&parameter["name"]),
+            );
+            if !all.insert(name.to_lowercase()) {
+                return Err(Problem::new(item, "has the same name as another"));
+            }
+            if text(&parameter["reference"]) != format!("{{{{{name}}}}}") {
+                return Err(Problem::new(item, "has a reference that is not its name"));
+            }
+            names.insert(name);
+        }
+        let check = |item: &str, of: &Value, keys: &[&str]| {
+            for key in keys {
+                let is_unknown = |text: &str| {
+                    let mut found = references(text).into_iter();
+                    found.any(|(_, name)| !names.contains(&*name))
+                };
+                if any_text(&of[key], &is_unknown) {
+                    let what = format!("refers to an unknown input, in {key}");
+                    return Err(Problem::new(item, what));
+                }
+            }
+            Ok(())
+        };
+        check(
+            "The workflow",
+            &self.workflow,
+            &[
+                "goal",
+                "trigger",
+                "prerequisites",
+                "assumptions",
+                "requiredPermissions",
+                "successCriterion",
+                "manualVerification",
+                "unresolvedQuestions",
+                "knownLimitations",
+            ],
+        )?;
+        for step in self.steps() {
+            // Not in what was captured, which only looks like it.
+            let keys = [
+                "title",
+                "instruction",
+                "rationale",
+                "approvalGate",
+                "expectedOutcome",
+                "observedOutcome",
+                "branchNotes",
+            ];
+            check(text(&step["id"]), step, &keys)?;
         }
         Ok(())
     }
@@ -308,6 +371,16 @@ fn is_safe(path: &str) -> bool {
         && Path::new(path)
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// Whether this is true of any text in a value.
+fn any_text(value: &Value, is: &impl Fn(&str) -> bool) -> bool {
+    match value {
+        Value::String(text) => is(text),
+        Value::Array(values) => values.iter().any(|value| any_text(value, is)),
+        Value::Object(values) => values.values().any(|value| any_text(value, is)),
+        _ => false,
+    }
 }
 
 fn text(value: &Value) -> &str {

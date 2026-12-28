@@ -8,7 +8,7 @@ use gpui::{
     prelude::*, px, text,
 };
 
-use super::{Part, Review, field, origin_tag, redaction::small};
+use super::{Part, Review, field, inputs::InputPlace, origin_tag, redaction::small};
 use crate::{
     text_input::{Edited, TextInput},
     theme::{self, TOKENS},
@@ -124,19 +124,19 @@ pub(super) struct Details {
 
 /// The fields of one list. What is blank is on screen only.
 pub(super) struct List {
-    rows: Vec<Row>,
-    add_focus: FocusHandle,
+    pub rows: Vec<Row>,
+    pub add_focus: FocusHandle,
 }
 
 /// The fields of one entry.
-struct Row {
-    inputs: Vec<Entity<TextInput>>,
-    remove_focus: FocusHandle,
+pub(super) struct Row {
+    pub inputs: Vec<Entity<TextInput>>,
+    pub remove_focus: FocusHandle,
     _edits: Vec<Subscription>,
 }
 
 impl List {
-    fn new(rows: Vec<Row>, cx: &Context<Review>) -> Self {
+    pub fn new(rows: Vec<Row>, cx: &Context<Review>) -> Self {
         Self {
             rows,
             add_focus: cx.focus_handle().tab_stop(true),
@@ -144,21 +144,21 @@ impl List {
     }
 
     /// The texts of each entry.
-    fn texts(&self, cx: &Context<Review>) -> Vec<Vec<String>> {
+    pub fn texts(&self, cx: &Context<Review>) -> Vec<Vec<String>> {
         let read = |input: &Entity<TextInput>| input.read(cx).text().to_string();
         let rows = self.rows.iter();
         rows.map(|row| row.inputs.iter().map(read).collect())
             .collect()
     }
 
-    fn add(&mut self, row: Row, window: &mut Window, cx: &mut Context<Review>) {
+    pub fn add(&mut self, row: Row, window: &mut Window, cx: &mut Context<Review>) {
         window.focus(&row.inputs[0].focus_handle(cx), cx);
         self.rows.push(row);
         cx.notify();
     }
 
     /// `names` gives the names of the fields from the number of an entry.
-    fn remove(
+    pub fn remove(
         &mut self,
         index: usize,
         names: impl Fn(usize) -> Vec<String>,
@@ -178,7 +178,7 @@ impl List {
 
 impl Row {
     /// One field for each name and text. `on_edit` gets the index of the field.
-    fn new<'a>(
+    pub fn new<'a>(
         fields: impl IntoIterator<Item = (String, &'a str)>,
         on_edit: impl Fn(&mut Review, usize, &mut Context<Review>) + Clone + 'static,
         cx: &mut Context<Review>,
@@ -269,11 +269,12 @@ pub(super) fn note_list(step: &model::Step, cx: &mut Context<Review>) -> List {
 pub(super) enum Place {
     Detail { detail: Detail, row: usize },
     Note { row: usize, input: usize },
+    Input(InputPlace),
 }
 
 impl List {
     /// The entry and the field in it that has the focus.
-    fn focused(&self, window: &Window, cx: &Context<Review>) -> Option<(usize, usize)> {
+    pub fn focused(&self, window: &Window, cx: &Context<Review>) -> Option<(usize, usize)> {
         self.rows.iter().enumerate().find_map(|(row, entry)| {
             let mut inputs = entry.inputs.iter();
             let input = inputs.position(|input| input.focus_handle(cx).is_focused(window))?;
@@ -282,7 +283,7 @@ impl List {
     }
 
     /// A field, or the button to add one if it is gone.
-    fn focus_of(&self, row: usize, input: usize, cx: &Context<Review>) -> FocusHandle {
+    pub fn focus_of(&self, row: usize, input: usize, cx: &Context<Review>) -> FocusHandle {
         match self.rows.get(row) {
             Some(row) => row.inputs[input].focus_handle(cx),
             None => self.add_focus.clone(),
@@ -304,6 +305,7 @@ impl Review {
                 Some(Place::Detail { detail, row })
             })
             .or_else(note)
+            .or_else(|| self.focused_input(window, cx))
     }
 
     pub(super) fn focus_of_place(&self, place: Place, cx: &Context<Self>) -> Option<FocusHandle> {
@@ -316,6 +318,7 @@ impl Review {
                 let editor = self.editor.as_ref()?;
                 Some(editor.notes.focus_of(row, input, cx))
             }
+            Place::Input(place) => Some(self.focus_of_input(place, cx)),
         }
     }
 
@@ -357,6 +360,9 @@ impl Review {
     /// Nothing that will be exported should be easy to overlook.
     pub fn open_written_details(&mut self) {
         self.details.is_open |= self.written_details() > 0;
+        let workflow = &self.session.workflow;
+        self.inputs.is_open |=
+            !workflow.details().parameters.is_empty() || !workflow.parameter_problems().is_empty();
     }
 
     /// The fields for the workflow as a whole besides the goal, or only the button to show them.
@@ -489,7 +495,7 @@ impl Review {
     }
 }
 
-fn list_heading(
+pub(super) fn list_heading(
     label: &'static str,
     hint: &'static str,
     origin: &'static str,
@@ -525,7 +531,7 @@ fn list_heading(
         )
 }
 
-type OnClick = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
+pub(super) type OnClick = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
 
 fn remove_part(
     row: &Row,
@@ -550,7 +556,7 @@ fn add_part(
     list_button(id, label, &list.add_focus, Box::new(add), cx)
 }
 
-fn list_button(
+pub(super) fn list_button(
     id: impl Into<gpui::ElementId>,
     label: String,
     focus: &FocusHandle,
