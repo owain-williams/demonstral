@@ -148,7 +148,7 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and rev
 | RV-04 | RV-03 gives the same result with the window on a display left of or above the main one | not yet verified | | | | |
 | RV-05 | After clicking the "Mystery" box, the marker is on the clicked point and is labelled "Click point", and the step says "Secure-field check unavailable" | not yet verified | | | | |
 | RV-06 | A step without an image says why, and one from Fixture Motion says "Did not settle" | not yet verified | | | | |
-| RV-07 | The goal, all text of a step and an approval gate are still there after quitting straight after typing, and after reopening the app. `journal.jsonl` has not changed | not yet verified | | | | |
+| RV-07 | The goal, all text of a step and an approval gate are still there after quitting straight after typing, after closing the window with its red button straight after typing, and after reopening the app. `journal.jsonl` has not changed | not yet verified | | | | |
 | RV-08 | Steps can be marked reviewed, excluded and included again. Editing a reviewed step returns it to "Needs review", and the list of undecided steps follows | not yet verified | | | | |
 | RV-09 | Text fields wrap, and accept accented characters, dictation and an input method such as Japanese in the middle of wrapped text | not yet verified | | | | |
 | RV-10 | After `chmod 500` on the session's folder, an edit says that it is not saved, and leaving asks first. "Try again" works after `chmod 700` | not yet verified | | | | |

@@ -106,6 +106,14 @@ impl SessionView {
         matches!(self.content, Content::Review(_))
     }
 
+    /// The review part of the screen, if there is a recording.
+    pub fn review(&self) -> Option<&Entity<Review>> {
+        match &self.content {
+            Content::Review(review) => Some(review),
+            _ => None,
+        }
+    }
+
     /// Leaves once every edit is saved. If that fails, the user decides.
     pub fn close(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
         const LEAVE: usize = 1;
@@ -476,14 +484,6 @@ impl SessionView {
     pub fn setup(&self) -> Option<&Entity<Setup>> {
         match &self.content {
             Content::Setup(_, setup) => Some(setup),
-            _ => None,
-        }
-    }
-
-    /// The review part of the screen, if there is a recording.
-    pub fn review(&self) -> Option<&Entity<Review>> {
-        match &self.content {
-            Content::Review(review) => Some(review),
             _ => None,
         }
     }

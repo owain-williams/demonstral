@@ -71,7 +71,11 @@ impl Workspace {
         .detach();
         // The recorder panel must not keep the app running without this window. Quitting
         // stops and saves a recording.
-        window.on_window_should_close(cx, |_, cx| {
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            // The window and its screen are gone before GPUI tells anyone that the app quits.
+            this.read_with(cx, |this, cx| this.save_before_exit(cx))
+                .ok();
             cx.quit();
             true
         });
@@ -85,6 +89,14 @@ impl Workspace {
             panel: None,
             problem: None,
             _screen_events: events,
+        }
+    }
+
+    fn save_before_exit(&self, cx: &App) {
+        if let Screen::Session(session) = &self.screen
+            && let Some(review) = session.read(cx).review()
+        {
+            review.read(cx).save_before_exit();
         }
     }
 

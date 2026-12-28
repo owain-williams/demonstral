@@ -4,6 +4,8 @@ use std::{
     fs::{self, Permissions},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
+    process::Command,
+    thread,
     time::Duration,
 };
 
@@ -401,6 +403,85 @@ fn quitting_saves_what_was_just_typed(cx: &mut TestAppContext) {
     cx.quit();
     let title = fixture.step(0).authored().title.clone();
     assert_eq!(title.as_deref(), Some("Approve"));
+}
+
+#[gpui::test]
+fn quitting_waits_for_a_save_under_way(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let mut cx = cx.new_app();
+    let (workspace, window) = fixture.open(&mut cx);
+    write("field-title", "Approve", window);
+    let saver = workspace.read_with(window, |workspace, cx| {
+        let Screen::Session(view) = &workspace.screen else {
+            panic!("not opened");
+        };
+        view.read(cx).review().unwrap().read(cx).saver().clone()
+    });
+
+    // Saving reads the old file first. A pipe holds it up there until something is written.
+    let path = fixture.dir().join("workflow.json");
+    let old = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let saving = thread::spawn({
+        let saver = saver.clone();
+        move || saver.save()
+    });
+    while saver.is_waiting() {
+        thread::yield_now();
+    }
+    let releasing = thread::spawn({
+        let path = path.clone();
+        move || {
+            thread::sleep(Duration::from_millis(200));
+            fs::write(path, old).unwrap();
+        }
+    });
+
+    cx.quit();
+    let is_saved = fs::symlink_metadata(&path).unwrap().is_file();
+    releasing.join().unwrap();
+    saving.join().unwrap().unwrap();
+    assert!(is_saved, "quit before the save was done");
+    let title = fixture.step(0).authored().title.clone();
+    assert_eq!(title.as_deref(), Some("Approve"));
+}
+
+#[gpui::test]
+fn closing_the_window_saves_what_was_just_typed(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let (_, cx) = fixture.open(cx);
+    write("field-title", "Approve", cx);
+    assert_eq!(fixture.step(0).authored().title, None);
+    // On a Mac the window is gone before the app quits, so it has to be saved by now.
+    assert!(cx.simulate_close());
+    let title = fixture.step(0).authored().title.clone();
+    assert_eq!(title.as_deref(), Some("Approve"));
+}
+
+#[gpui::test]
+fn the_selected_step_says_so_wherever_the_focus_is(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let (_, cx) = fixture.open(cx);
+    for (index, step) in ["step-0", "step-1", "step-2"].into_iter().enumerate() {
+        click(step, cx);
+        for focus in [step, "field-title"] {
+            click(focus, cx);
+            let row = cx.debug_bounds(step).unwrap();
+            let label = cx.debug_bounds("selected-label").unwrap();
+            assert!(
+                row.contains(&label.origin),
+                "step {index}, focus in {focus}"
+            );
+            assert!(row.contains(&label.bottom_right()), "step {index}");
+        }
+    }
 }
 
 #[gpui::test]

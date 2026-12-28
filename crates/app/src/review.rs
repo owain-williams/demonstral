@@ -253,13 +253,7 @@ impl Review {
                 }
             }),
             cx.on_app_quit(|this, _| {
-                // GPUI gives the returned future only a moment, so wait here.
-                if this.saver.is_waiting() {
-                    thread::scope(|scope| {
-                        // Nobody is left to tell if this fails.
-                        scope.spawn(|| this.saver.save().ok());
-                    });
-                }
+                this.save_before_exit();
                 async {}
             }),
             // GPUI keeps images on the GPU until told otherwise.
@@ -309,6 +303,16 @@ impl Review {
 
     pub fn saving(&self) -> &Saving {
         &self.saving
+    }
+
+    /// Returns only when everything is on disk, including a save already under way: the app is
+    /// about to end, and GPUI would not wait long enough.
+    pub fn save_before_exit(&self) {
+        let saver = &self.saver;
+        thread::scope(|scope| {
+            // Nobody is left to tell if this fails.
+            scope.spawn(|| saver.save().ok());
+        });
     }
 
     /// Saves everything now. Returns whether that worked.
@@ -600,11 +604,9 @@ impl Review {
 
     fn list(&self, cx: &Context<Self>) -> Stateful<Div> {
         let count = self.session.workflow.steps().len();
-        let rows = cx.processor(|this, range: Range<usize>, window, cx| {
-            let has_focus = this.list_focus.is_focused(window);
-            range
-                .map(|index| this.row(index, has_focus, cx))
-                .collect::<Vec<_>>()
+        let link = theme::colors(cx).link;
+        let rows = cx.processor(|this, range: Range<usize>, _, cx| {
+            range.map(|index| this.row(index, cx)).collect::<Vec<_>>()
         });
         let index = |this: &Self| this.selected().map_or(0, |(index, _)| index);
         div()
@@ -614,6 +616,11 @@ impl Review {
             .debug_selector(|| "steps".into())
             .key_context("StepList")
             .track_focus(&self.list_focus)
+            // Always there, so that focus moves nothing.
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .rounded(px(TOKENS.radius.control))
+            .focus(move |style| style.border_color(link))
             .on_action(cx.listener(move |this, _: &PreviousStep, _, cx| {
                 this.select_index(index(this).saturating_sub(1), cx);
             }))
@@ -631,7 +638,7 @@ impl Review {
             )
     }
 
-    fn row(&self, index: usize, list_has_focus: bool, cx: &Context<Self>) -> AnyElement {
+    fn row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         let colors = theme::colors(cx);
         let steps = self.session.workflow.steps();
         let step = &steps[index];
@@ -667,12 +674,7 @@ impl Review {
             .rounded(px(TOKENS.radius.control))
             .border_color(gpui::transparent_black())
             .when(is_selected, |row| {
-                row.bg(colors.selected_background)
-                    .border_color(if list_has_focus {
-                        colors.link
-                    } else {
-                        colors.border
-                    })
+                row.bg(colors.selected_background).border_color(colors.link)
             })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx)))
@@ -695,14 +697,39 @@ impl Review {
                     .when(is_selected, |title| title.font_weight(FontWeight::BOLD))
                     .child(text!(id = "heading", heading(step))),
             )
-            .child(mono(cx).truncate().text_color(colors.muted).child(text!(
-                id = "when",
-                if gate.is_some() {
-                    format!("{when} · Approval gate")
-                } else {
-                    when
-                }
-            )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        mono(cx)
+                            .min_w_0()
+                            .truncate()
+                            .text_color(colors.muted)
+                            .child(text!(
+                                id = "when",
+                                // Short enough to fit next to "Selected".
+                                if gate.is_some() {
+                                    format!("{when} · Gate")
+                                } else {
+                                    when
+                                }
+                            )),
+                    )
+                    .when(is_selected, |line| {
+                        line.child(
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "selected-label".into())
+                                .text_size(px(TOKENS.type_size.caption))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(colors.link)
+                                .child(text!(id = "selected", "Selected")),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 
@@ -1339,7 +1366,9 @@ impl Render for Review {
 
         if !is_wide {
             // Everything in one column, in the order it is used.
-            let height = ROW_HEIGHT * self.session.workflow.steps().len().min(3) as f32;
+            let rows = self.session.workflow.steps().len().min(3);
+            // With the border of the list.
+            let height = ROW_HEIGHT * rows as f32 + px(4.);
             let mut parts = vec![
                 (None, warning.into_any_element()),
                 self.goal(cx),
@@ -1384,7 +1413,7 @@ impl Render for Review {
                     .child(ui::heading("steps-heading", 2, "Steps"))
                     .child(undecided),
             )
-            .child(self.list(cx).flex_1().min_h_0().p(px(4.)));
+            .child(self.list(cx).flex_1().min_h_0().mx(px(4.)).mb(px(4.)));
 
         // What the panes on either side, their gaps and the window's margins leave.
         let width = viewport.width - LIST_WIDTH - DETAILS_WIDTH - px(2. * 12. + 2. * 24. + 32.);
@@ -1461,5 +1490,9 @@ impl Render for Review {
 impl Review {
     pub fn list_focus(&self) -> &FocusHandle {
         &self.list_focus
+    }
+
+    pub fn saver(&self) -> &Arc<Saver> {
+        &self.saver
     }
 }
