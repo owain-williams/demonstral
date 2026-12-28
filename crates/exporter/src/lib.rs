@@ -9,12 +9,16 @@
 //! └── screenshots/    named by step
 //! ```
 //!
+//! A ZIP export is the same in one file. A text-only export is a single Markdown file, which names
+//! the screenshots it leaves out. The same review and the same checks come before each of them.
+//!
 //! The JSON follows the schemas in `schemas/bundle`. Only the export time in the manifest differs
 //! between two exports of the same revision by the same version of Demonstral.
 //!
 //! Must not depend on GPUI or macOS capture code (enforced by `demonstral-boundaries`).
 #![forbid(unsafe_code)]
 
+mod archive;
 mod build;
 mod check;
 mod contract;
@@ -22,6 +26,7 @@ mod destination;
 mod files;
 mod markdown;
 mod publish;
+mod text_only;
 
 use std::{
     fmt, io,
@@ -42,6 +47,30 @@ pub use check::Problem;
 pub use contract::Counts;
 pub use destination::{Destination, Occupied, inspect};
 pub use markdown::Section;
+
+/// What an export consists of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// The bundle.
+    Folder,
+    /// The bundle, packed into one file.
+    Zip,
+    /// One Markdown file without images.
+    Text,
+}
+
+impl Format {
+    pub const ALL: [Self; 3] = [Self::Folder, Self::Zip, Self::Text];
+
+    /// What the name of the file ends with, if it is one.
+    pub fn extension(self) -> Option<&'static str> {
+        match self {
+            Self::Folder => None,
+            Self::Zip => Some("zip"),
+            Self::Text => Some("md"),
+        }
+    }
+}
 
 /// Why nothing was exported. Whatever was at the destination is unchanged.
 ///
@@ -81,7 +110,7 @@ impl fmt::Display for Error {
                 "{occupied}. It was left unchanged. Choose another name or folder."
             ),
             Self::CannotReplace => f.write_str(
-                "This disk cannot replace a folder in one step, so the earlier export was left \
+                "This disk cannot replace an export in one step, so the earlier export was left \
                  unchanged. Choose another name or folder.",
             ),
             Self::Cancelled => f.write_str("The export was cancelled."),
@@ -158,7 +187,7 @@ impl PreviewImage {
     }
 }
 
-/// What to do if an earlier bundle of the same workflow is at the destination.
+/// What to do if an earlier export of the same workflow is at the destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Existing {
     Keep,
@@ -166,12 +195,12 @@ pub enum Existing {
     Replace,
 }
 
-/// What became of an export that succeeded. The bundle is there whatever this says.
+/// What became of an export that succeeded. It is there whatever this says.
 #[derive(Debug)]
 pub struct Exported {
     /// Whether the session could be marked as completed.
     pub marked: demonstral_storage::Result<()>,
-    /// Where the replaced bundle still is, if it could not be removed.
+    /// Where the replaced export still is, if it could not be removed.
     pub leftover: Option<PathBuf>,
 }
 
@@ -183,6 +212,7 @@ pub struct Preview {
     revision: u32,
     counts: Counts,
     guide: Vec<Section>,
+    text: Vec<Section>,
     images: Vec<PreviewImage>,
     files: Vec<FileEntry>,
 }
@@ -233,6 +263,7 @@ impl Preview {
             revision,
             counts,
             guide,
+            text,
             images,
             files,
             ..
@@ -242,6 +273,7 @@ impl Preview {
             revision,
             counts,
             guide,
+            text,
             images,
             files,
         }
@@ -255,9 +287,12 @@ impl Preview {
         self.counts
     }
 
-    /// `workflow.md`, in parts.
-    pub fn guide(&self) -> &[Section] {
-        &self.guide
+    /// The Markdown file of an export in this format, in parts. Their number is always the same.
+    pub fn guide(&self, format: Format) -> &[Section] {
+        match format {
+            Format::Folder | Format::Zip => &self.guide,
+            Format::Text => &self.text,
+        }
     }
 
     /// The image that a line of the guide shows, if it shows one.
@@ -280,16 +315,17 @@ impl Preview {
         Ok(png)
     }
 
-    /// Writes this as a bundle to a folder, which appears there only once it is whole and
-    /// checked, and then marks the session as completed. On any error, and if it is cancelled,
-    /// whatever was at the destination is unchanged and nothing else is left.
+    /// Writes this to a folder or file, which appears there only once it is whole and checked, and
+    /// then marks the session as completed. On any error, and if it is cancelled, whatever was at
+    /// the destination is unchanged and nothing else is left.
     ///
     /// Reads and writes many files, so call it away from the UI thread. `is_cancelled` is asked
-    /// often, for the last time right before the bundle is moved into place.
+    /// often, for the last time right before the export is moved into place.
     pub fn export(
         &self,
         store: &SessionStore,
         destination: &Path,
+        format: Format,
         existing: Existing,
         exported_at: SystemTime,
         is_cancelled: &dyn Fn() -> bool,
@@ -299,22 +335,32 @@ impl Preview {
         if !remaining.is_empty() {
             return Err(Error::Remaining(remaining));
         }
-        let found = inspect(destination, self.id)?;
+        let found = inspect(destination, self.id, format)?;
         if (found, existing) == (Destination::SameWorkflow, Existing::Keep) {
             return Err(Error::DestinationExists(Occupied::SameWorkflow));
         }
         let staging = Staging::new(destination)?;
-        let files = Files::new(Some(&staging), is_cancelled);
+        // A text-only export is checked against the whole bundle too, but that is not written.
+        let bundle = (format != Format::Text).then_some(&staging);
+        let files = Files::new(bundle, is_cancelled);
         let built = build::write(store, &session, exported_at, files)?;
-        if built.files != self.files {
+        if built.files != self.files || built.text != self.text {
             return Err(Error::ChangedSincePreview);
         }
-        Contents::read(&built)?.check()?;
-        staging.verify(&built.files, &built.manifest)?;
+        let contents = Contents::read(&built)?;
+        contents.check()?;
+        if bundle.is_some() {
+            staging.verify(&built.files, &built.manifest)?;
+        }
+        match format {
+            Format::Folder => {}
+            Format::Zip => staging.pack(&built.files, &built.manifest, is_cancelled)?,
+            Format::Text => staging.write_text(&contents.text)?,
+        }
         if is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let leftover = staging.publish(destination, self.id, existing)?;
+        let leftover = staging.publish(destination, self.id, format, existing)?;
         Ok(Exported {
             marked: store.mark_exported(self.id, &session.workflow),
             leftover,

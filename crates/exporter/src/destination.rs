@@ -1,31 +1,38 @@
-//! What is at the place where a bundle is to go.
+//! What is at the place where an export is to go.
 
-use std::{fmt, fs, io, path::Path};
+use std::{
+    fmt,
+    fs::{self, File},
+    io,
+    path::Path,
+};
 
 use demonstral_model::StepId;
 use demonstral_storage::SessionId;
 use serde_json::Value;
 
-use crate::{Error, Moment, Result, contract::FORMAT, screenshot_path};
+use crate::{Error, Format, Moment, Result, archive, contract::FORMAT, screenshot_path, text_only};
 
-/// A place that a bundle can go to.
+/// A place that an export can go to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Destination {
     /// Nothing is there.
     Free,
-    /// An earlier bundle of the same workflow and nothing else. It can be replaced once the user
-    /// has agreed.
+    /// An earlier export of the same workflow in the same format and nothing else. It can be
+    /// replaced once the user has agreed.
     SameWorkflow,
 }
 
 /// What is in the way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Occupied {
-    /// An earlier bundle of the same workflow, which the user has not agreed to replace.
+    /// An earlier export of the same workflow, which the user has not agreed to replace.
     SameWorkflow,
     OtherWorkflow,
     /// The same workflow, together with something that does not come from Demonstral.
     OtherFiles,
+    /// A text-only export of the same workflow in which something is different now.
+    Edited,
     /// Any other file, folder or link.
     Unrelated,
 }
@@ -38,33 +45,47 @@ impl fmt::Display for Occupied {
             Self::OtherFiles => {
                 "The earlier export with this name also holds files that Demonstral did not make"
             }
+            Self::Edited => "The earlier export with this name has been edited",
             Self::Unrelated => "There is already something else with this name",
         })
     }
 }
 
-/// Looks at a destination without changing anything. It is an error if no bundle of this
-/// workflow may go there.
-pub fn inspect(path: &Path, workflow: SessionId) -> Result<Destination> {
+/// Looks at a destination without changing anything. It is an error if no export of this workflow
+/// in this format may go there.
+pub fn inspect(path: &Path, workflow: SessionId, format: Format) -> Result<Destination> {
     let metadata = match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Destination::Free),
         metadata => metadata?,
     };
-    let occupied = |by| Err(Error::DestinationExists(by));
     // Not through a link: what it leads to has another name.
-    if !metadata.is_dir() {
-        return occupied(Occupied::Unrelated);
-    }
-    let Some(manifest) = manifest(path) else {
-        return occupied(Occupied::Unrelated);
+    let is_right_kind = match format {
+        Format::Folder => metadata.is_dir(),
+        Format::Zip | Format::Text => metadata.is_file(),
     };
-    if manifest["workflowId"] != *workflow.to_string() {
-        return occupied(Occupied::OtherWorkflow);
-    }
-    if !has_only_ours(path)? {
-        return occupied(Occupied::OtherFiles);
-    }
-    Ok(Destination::SameWorkflow)
+    // Whose it is, and what is wrong with it if it is that of this workflow.
+    let found = match format {
+        _ if !is_right_kind => None,
+        Format::Folder => match manifest(path) {
+            Some(manifest) => {
+                let extra = (!has_only_ours(path)?).then_some(Occupied::OtherFiles);
+                Some((manifest["workflowId"].clone(), extra))
+            }
+            None => None,
+        },
+        Format::Zip => File::open(path).ok().and_then(archive::identify),
+        Format::Text => fs::read(path).ok().and_then(|text| {
+            let (workflow, is_unchanged) = text_only::identify(&text)?;
+            Some((workflow.into(), (!is_unchanged).then_some(Occupied::Edited)))
+        }),
+    };
+    let occupied = match found {
+        None => Occupied::Unrelated,
+        Some((id, _)) if id != *workflow.to_string() => Occupied::OtherWorkflow,
+        Some((_, Some(problem))) => problem,
+        Some((_, None)) => return Ok(Destination::SameWorkflow),
+    };
+    Err(Error::DestinationExists(occupied))
 }
 
 /// `None` if this is not a bundle.
@@ -73,19 +94,33 @@ fn manifest(bundle: &Path) -> Option<Value> {
     if !fs::symlink_metadata(&path).ok()?.is_file() {
         return None;
     }
-    let manifest: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    parse_manifest(&fs::read(path).ok()?)
+}
+
+/// `None` if this is not the manifest of a bundle.
+pub fn parse_manifest(content: &[u8]) -> Option<Value> {
+    let manifest: Value = serde_json::from_slice(content).ok()?;
     (manifest["format"] == FORMAT).then_some(manifest)
+}
+
+const FILES: [&str; 4] = [
+    "manifest.json",
+    "workflow.json",
+    "workflow.md",
+    "events.jsonl",
+];
+
+/// Whether a bundle can have a file with this path.
+pub fn is_our_path(path: &str) -> bool {
+    match path.strip_prefix("screenshots/") {
+        Some(name) => is_screenshot(name),
+        None => FILES.contains(&path),
+    }
 }
 
 /// Whether everything in a bundle has a name that Demonstral gives. Goes by the names and not by
 /// the manifest, which anyone can have changed.
 fn has_only_ours(bundle: &Path) -> io::Result<bool> {
-    const FILES: [&str; 4] = [
-        "manifest.json",
-        "workflow.json",
-        "workflow.md",
-        "events.jsonl",
-    ];
     for (folder, is_ours) in [
         ("", (|name| FILES.contains(&name)) as fn(&str) -> bool),
         ("screenshots", is_screenshot),

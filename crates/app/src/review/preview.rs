@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use demonstral_exporter::{Preview, PreviewImage};
+use demonstral_exporter::{Format, Preview, PreviewImage};
 use demonstral_model::Requirement;
 use gpui::{
     AnyElement, App, Context, Div, ObjectFit, Pixels, Role, SharedString, Stateful, Task, Window,
@@ -183,7 +183,7 @@ impl Review {
         let Previewing::Ready(shown) = &mut self.export.preview else {
             return;
         };
-        let last = shown.preview.guide().len() - 1;
+        let last = shown.preview.guide(self.export.format).len() - 1;
         shown.part = index.min(last);
         // The button that was pressed is not available at either end.
         if shown.part == 0 {
@@ -196,11 +196,11 @@ impl Review {
     }
 
     /// Loads the images of the part on screen, and lets go of any others.
-    fn load_preview_pictures(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_preview_pictures(&mut self, cx: &mut Context<Self>) {
         let Previewing::Ready(shown) = &mut self.export.preview else {
             return;
         };
-        let guide = &shown.preview.guide()[shown.part].markdown;
+        let guide = &shown.preview.guide(self.export.format)[shown.part].markdown;
         let images = guide
             .lines()
             .filter_map(|line| shown.preview.image_in(line));
@@ -241,15 +241,26 @@ impl Review {
 // What is on screen.
 impl Review {
     pub(super) fn preview_parts(&self, window: &Window, cx: &Context<Self>) -> Vec<Part> {
+        let about = match self.export.format {
+            Format::Folder | Format::Zip => {
+                "The guide, workflow.md, exactly as it will be exported, with the final images. It \
+                 is shown as plain text, and nothing is loaded from the network."
+            }
+            Format::Text => {
+                "The Markdown file exactly as it will be exported. It names each image that it \
+                 leaves out. It is shown as plain text, and nothing is loaded from the network."
+            }
+        };
         let intro = div()
             .flex()
             .flex_col()
             .gap(px(8.))
             .child(ui::heading("preview", 2, "Preview"))
-            .child(div().text_color(theme::colors(cx).muted).child(text!(
-                "The guide, workflow.md, exactly as it will be exported, with the final images. It \
-                 is shown as plain text, and nothing is loaded from the network."
-            )));
+            .child(
+                div()
+                    .text_color(theme::colors(cx).muted)
+                    .child(text!(id = "about", about)),
+            );
         let is_draft = !self.can_preview();
         let is_hidden = matches!(self.export.preview, Previewing::Later);
         let toggle = is_draft.then(|| {
@@ -319,7 +330,7 @@ impl Review {
             Previewing::Ready(shown) => shown,
         };
 
-        let guide = shown.preview.guide();
+        let guide = shown.preview.guide(self.export.format);
         let (part, last) = (shown.part, guide.len() - 1);
         let button = |id: &'static str, label: &'static str, focus, to: Option<usize>| match to {
             Some(to) => {
@@ -374,7 +385,7 @@ impl Review {
         const LINE: Pixels = px(48.);
         let link = theme::colors(cx).link;
         let page = |this: &Self| this.export.scroll.bounds().size.height * 0.8;
-        page_content(shown, cx)
+        page_content(shown, self.export.format, cx)
             .key_context("Preview")
             .track_focus(&self.export.guide_focus)
             .focus(move |style| style.border_color(link))
@@ -394,9 +405,9 @@ impl Review {
 }
 
 /// The part of the guide on screen, line by line, with each image below the line that shows it.
-fn page_content(shown: &Shown, cx: &App) -> Stateful<Div> {
+fn page_content(shown: &Shown, format: Format, cx: &App) -> Stateful<Div> {
     let colors = theme::colors(cx);
-    let guide = &shown.preview.guide()[shown.part];
+    let guide = &shown.preview.guide(format)[shown.part];
     let lines = guide.markdown.lines().enumerate().map(|(index, line)| {
         let image = shown.preview.image_in(line);
         div()

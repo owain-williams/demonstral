@@ -15,7 +15,7 @@ use demonstral_engine::{
     Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction, SessionState, Shot, Target,
     WindowContext,
 };
-use demonstral_exporter::Preview;
+use demonstral_exporter::{Format, Preview};
 use demonstral_model::{Decision, Parameter, ParameterType, Step, Workflow};
 use demonstral_storage::{Recording, SessionStore};
 use gpui::{Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, size};
@@ -1117,7 +1117,11 @@ fn the_preview_follows_the_workflow_and_details_need_confirmation(cx: &mut TestA
     wait_for_save(cx);
     assert!(is_shown("guide", cx));
     let preview = Preview::new(&fixture.store, fixture.id, &|| false).unwrap();
-    let guide: String = preview.guide().iter().map(|part| &*part.markdown).collect();
+    let guide: String = preview
+        .guide(Format::Folder)
+        .iter()
+        .map(|part| &*part.markdown)
+        .collect();
     assert!(guide.contains("(human-authored):** Who pays?\n"));
 
     // What will be exported is on screen, wherever it was hidden before.
@@ -1326,6 +1330,7 @@ fn a_text_entry_is_rewritten_or_excluded_before_export(cx: &mut TestAppContext) 
     click("step-1", cx);
     click("exclude", cx);
     assert_eq!(summary(cx), "No text entry needs your input.");
+    cx.simulate_resize(size(px(1280.), px(4000.)));
     click("open-export", cx);
     assert_eq!(to_do(cx), ["todo-confirmation"]);
     click("confirm", cx);
@@ -1444,8 +1449,17 @@ fn exporting_works_from_the_keyboard(cx: &mut TestAppContext) {
     ready_to_export(&fixture, cx);
     press("escape", cx);
     click("open-export", cx);
-    // Back to steps, the goal, the details, the inputs, and the next part of the preview.
-    for _ in 0..5 {
+    // Back to steps, the goal, the details, the inputs, and the three formats.
+    for _ in 0..6 {
+        press("tab", cx);
+    }
+    press("space", cx);
+    assert!(is_shown("choice-zip", cx));
+    press("shift-tab", cx);
+    press("enter", cx);
+    assert!(is_shown("choice-folder", cx));
+    // The next part of the preview.
+    for _ in 0..3 {
         press("tab", cx);
     }
     // The focus stays on a button that works.
@@ -1887,6 +1901,60 @@ fn an_earlier_export_is_replaced_only_after_asking_and_shown_in_finder(cx: &mut 
     fs::create_dir(&mine).unwrap();
     export_to(&mine, cx);
     assert!(!cx.has_pending_prompt() && is_shown("not-exported", cx));
+}
+
+#[gpui::test]
+fn the_same_review_is_exported_as_a_zip_or_as_text(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let mac = Arc::new(FakeMac::default());
+    let (_, cx) = fixture.open_on(mac.clone(), cx);
+    ready_to_export(&fixture, cx);
+    click("next-part", cx);
+    assert!(is_shown("choice-folder", cx) && is_shown("preview-image", cx));
+    let outside = tempfile::tempdir().unwrap();
+    for (format, choice, extension) in [
+        ("format-zip", "choice-zip", "zip"),
+        ("format-text", "choice-text", "md"),
+    ] {
+        click(format, cx);
+        assert!(is_shown(choice, cx));
+        // The part stays, and the confirmation holds. Only text has no images.
+        assert!(is_shown("part-1", cx) && to_do(cx).is_empty());
+        assert_eq!(is_shown("preview-image", cx), extension == "zip");
+
+        // The name gets its ending, and what is there with that name is safe.
+        let file = outside.path().join(format!("export.{extension}"));
+        fs::write(&file, "mine").unwrap();
+        export_to(&outside.path().join("export"), cx);
+        assert!(is_shown("not-exported", cx) && !cx.has_pending_prompt());
+        assert_eq!(fs::read(&file).unwrap(), b"mine");
+        fs::remove_file(&file).unwrap();
+
+        export_to(&file, cx);
+        assert!(is_shown("exported", cx));
+        assert_eq!(state(&fixture), SessionState::Completed);
+        click("reveal", cx);
+        assert_eq!(mac.state().revealed.last(), Some(&file));
+        export_to(&file, cx);
+        let (question, _) = cx.pending_prompt().unwrap();
+        assert_eq!(question, "Replace the earlier export?");
+        cx.simulate_prompt_answer("Replace export");
+        cx.run_until_parked();
+        assert!(is_shown("exported", cx));
+    }
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 2);
+    let text = fs::read_to_string(outside.path().join("export.md")).unwrap();
+    assert!(text.starts_with("# A slot is booked\n") && text.contains("Image left out"));
+
+    // What was said about the last one is not about another format.
+    click("format-folder", cx);
+    assert!(!is_shown("exported", cx) && is_shown("preview-image", cx));
+    // Without everything reviewed there is no export in any format.
+    click("confirm", cx);
+    for format in ["format-folder", "format-zip", "format-text"] {
+        click(format, cx);
+        assert!(is_shown("export-unavailable", cx) && !is_shown("export-to", cx));
+    }
 }
 
 #[gpui::test]

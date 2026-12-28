@@ -75,6 +75,8 @@ pub struct Contents {
     pub workflow: Value,
     pub events: Vec<Value>,
     pub guide: String,
+    /// The text-only export.
+    pub text: String,
 }
 
 impl Contents {
@@ -90,11 +92,8 @@ impl Contents {
                 .filter(|line| !line.is_empty())
                 .map(|line| json("events.jsonl", line))
                 .collect::<Result<_>>()?,
-            guide: built
-                .guide
-                .iter()
-                .map(|section| &*section.markdown)
-                .collect(),
+            guide: markdown::join(&built.guide),
+            text: markdown::join(&built.text),
         })
     }
 
@@ -296,9 +295,19 @@ impl Contents {
         if linked.iter().any(|path| !used.contains(path)) {
             return Err(Problem::new("workflow.md", "refers to an unknown image"));
         }
+        if self
+            .text
+            .lines()
+            .any(|line| markdown::image_path(line).is_some())
+        {
+            return Err(Problem::new("The text-only file", "refers to an image"));
+        }
         for path in &used {
             if !linked.contains(path) {
                 return Err(Problem::new(*path, "is missing from workflow.md"));
+            }
+            if !self.text.contains(&format!("`{path}`")) {
+                return Err(Problem::new(*path, "is not named in the text-only file"));
             }
         }
         for name in ["workflow.json", "workflow.md", "events.jsonl"] {

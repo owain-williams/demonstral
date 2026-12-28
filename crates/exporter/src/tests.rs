@@ -77,22 +77,38 @@ impl Fixture {
     }
 
     fn export(&self, name: &str) -> Result<PathBuf> {
-        self.export_over(name, Existing::Keep, &|| false)
+        self.export_as(name, Format::Folder)
+    }
+
+    fn export_as(&self, name: &str, format: Format) -> Result<PathBuf> {
+        self.export_over(name, format, Existing::Keep, &|| false)
     }
 
     fn replace(&self, name: &str) -> Result<PathBuf> {
-        self.export_over(name, Existing::Replace, &|| false)
+        self.replace_as(name, Format::Folder)
+    }
+
+    fn replace_as(&self, name: &str, format: Format) -> Result<PathBuf> {
+        self.export_over(name, format, Existing::Replace, &|| false)
     }
 
     fn export_over(
         &self,
         name: &str,
+        format: Format,
         existing: Existing,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<PathBuf> {
         let destination = self.root.path().join(name);
         let preview = self.preview()?;
-        let exported = preview.export(&self.store, &destination, existing, time(), is_cancelled)?;
+        let exported = preview.export(
+            &self.store,
+            &destination,
+            format,
+            existing,
+            time(),
+            is_cancelled,
+        )?;
         exported.marked.unwrap();
         assert_eq!(exported.leftover, None);
         Ok(destination)
@@ -126,8 +142,7 @@ impl Fixture {
 }
 
 fn guide(preview: &Preview) -> String {
-    let parts = preview.guide().iter();
-    parts.map(|part| &*part.markdown).collect()
+    crate::markdown::join(preview.guide(Format::Folder))
 }
 
 fn time() -> SystemTime {
@@ -1120,7 +1135,12 @@ fn a_destination_that_appears_meanwhile_stays_too() {
     staging.write("workflow.md", b"ours").unwrap();
     // Even an empty folder, which the system would replace without asking.
     fs::create_dir(&destination).unwrap();
-    let refused = staging.publish(&destination, five_steps().id, Existing::Replace);
+    let refused = staging.publish(
+        &destination,
+        five_steps().id,
+        Format::Folder,
+        Existing::Replace,
+    );
     assert!(matches!(refused, Err(Error::DestinationExists(_))));
     assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
@@ -1158,9 +1178,14 @@ fn only_the_export_time_differs_between_two_exports() {
     let later = SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
     let preview = fixture.preview().unwrap();
     preview
-        .export(&fixture.store, &destination, Existing::Keep, later, &|| {
-            false
-        })
+        .export(
+            &fixture.store,
+            &destination,
+            Format::Folder,
+            Existing::Keep,
+            later,
+            &|| false,
+        )
         .unwrap();
     let mut second = files(&destination);
     let old = String::from_utf8(first["manifest.json"].clone()).unwrap();
@@ -1199,7 +1224,11 @@ fn the_preview_is_what_is_exported() {
     let files = files(&bundle);
     let guide = guide(&preview);
     assert_eq!(guide.as_bytes(), files["workflow.md"]);
-    let names: Vec<_> = preview.guide().iter().map(|part| &*part.name).collect();
+    let names: Vec<_> = preview
+        .guide(Format::Folder)
+        .iter()
+        .map(|part| &*part.name)
+        .collect();
     let steps = ["step-001", "step-002", "step-003", "step-004"];
     assert_eq!(names[1..5], steps);
     let mut shown = BTreeSet::new();
@@ -1231,6 +1260,7 @@ fn only_what_was_previewed_is_exported() {
     let export = preview.export(
         &fixture.store,
         &destination,
+        Format::Folder,
         Existing::Keep,
         time(),
         &|| false,
@@ -1260,7 +1290,7 @@ fn a_bundle_is_replaced_as_a_whole_and_only_after_agreement() {
     // Finder leaves this behind.
     fs::write(bundle.join(".DS_Store"), "x").unwrap();
     assert_eq!(
-        inspect(&bundle, fixture.id).unwrap(),
+        inspect(&bundle, fixture.id, Format::Folder).unwrap(),
         Destination::SameWorkflow
     );
     let refused = fixture.export("bundle");
@@ -1344,7 +1374,7 @@ fn cancelling_at_any_moment_leaves_the_old_bundle_and_nothing_else() {
                 false
             }
         };
-        match fixture.export_over("bundle", Existing::Replace, &is_cancelled) {
+        match fixture.export_over("bundle", Format::Folder, Existing::Replace, &is_cancelled) {
             Err(Error::Cancelled) => {
                 assert_eq!(files(&bundle), old, "{moments}");
                 assert_eq!(fixture.beside(), ["bundle"], "{moments}");
@@ -1375,7 +1405,14 @@ fn failing_at_any_stage_leaves_the_old_bundle_and_nothing_else() {
     let preview = fixture.preview().unwrap();
     let replace = || {
         let replace = Existing::Replace;
-        preview.export(&fixture.store, &bundle, replace, time(), &|| false)
+        preview.export(
+            &fixture.store,
+            &bundle,
+            Format::Folder,
+            replace,
+            time(),
+            &|| false,
+        )
     };
     let assert_untouched = || {
         assert_eq!(files(&bundle), old);
@@ -1440,15 +1477,18 @@ fn every_kind_of_broken_bundle_is_recognised_and_the_item_is_named() {
     let fixture = five_steps();
     fixture.finish_review();
     let bundle = fixture.export("bundle").unwrap();
+    let text = fixture.export_as("text.md", Format::Text).unwrap();
+    let text = fs::read_to_string(text).unwrap();
     let contents = || Contents {
         manifest: json(&bundle, "manifest.json"),
         workflow: json(&bundle, "workflow.json"),
         events: events(&bundle),
         guide: markdown(&bundle),
+        text: text.clone(),
     };
     contents().check().unwrap();
     type Change = fn(&mut Contents);
-    let cases: [(Change, &str); 22] = [
+    let cases: [(Change, &str); 24] = [
         (
             |c| c.workflow["parameters"] = parameters(&["Date", "date"]),
             "Input number 2 has the same name as another",
@@ -1546,6 +1586,17 @@ fn every_kind_of_broken_bundle_is_recognised_and_the_item_is_named() {
             "screenshots/step-002-after.png is missing from workflow.md",
         ),
         (
+            |c| c.text = c.text.replace("screenshots/step-002-after.png", ""),
+            "screenshots/step-002-after.png is not named in the text-only file",
+        ),
+        (
+            |c| {
+                c.text
+                    .push_str("![After](screenshots/step-002-after.png)\n")
+            },
+            "The text-only file refers to an image",
+        ),
+        (
             |c| c.manifest["counts"]["steps"] = 4.into(),
             "manifest.json does not agree with the other files on the number of steps",
         ),
@@ -1584,7 +1635,7 @@ fn what_was_written_is_read_back() {
         verify(),
         "screenshots/._x.png does not belong in the bundle"
     );
-    fs::remove_file(staging.path().join("screenshots/._x.png")).unwrap();
+    fs::remove_file(staging.folder().join("screenshots/._x.png")).unwrap();
     staging.write("screenshots/x.png", b"").unwrap();
     assert_eq!(verify(), "screenshots/x.png does not belong in the bundle");
 }
@@ -1622,8 +1673,16 @@ fn exports_to_a_disk_without_extended_attributes() {
     let dir = PathBuf::from(std::env::var_os("DEMONSTRAL_EXFAT_DIR").unwrap());
     let destination = dir.join("bundle");
     let preview = fixture.preview().unwrap();
-    let export =
-        |existing| preview.export(&fixture.store, &destination, existing, time(), &|| false);
+    let export = |existing| {
+        preview.export(
+            &fixture.store,
+            &destination,
+            Format::Folder,
+            existing,
+            time(),
+            &|| false,
+        )
+    };
     export(Existing::Keep).unwrap().marked.unwrap();
     let status = Command::new("xattr")
         .args(["-w", "com.example.test", "x"])
@@ -1631,7 +1690,7 @@ fn exports_to_a_disk_without_extended_attributes() {
         .status();
     assert!(status.unwrap().success());
     assert!(destination.join("._workflow.md").exists());
-    let found = inspect(&destination, fixture.id).unwrap();
+    let found = inspect(&destination, fixture.id, Format::Folder).unwrap();
     assert_eq!(found, Destination::SameWorkflow);
     // Not every disk can swap two folders. Either way one whole bundle is there.
     match export(Existing::Replace) {
@@ -1639,6 +1698,21 @@ fn exports_to_a_disk_without_extended_attributes() {
         other => panic!("{other:?}"),
     }
     assert!(destination.join("manifest.json").exists());
+    for (format, name) in [(Format::Zip, "export.zip"), (Format::Text, "export.md")] {
+        let destination = dir.join(name);
+        let export = |existing| {
+            let store = &fixture.store;
+            preview.export(store, &destination, format, existing, time(), &|| false)
+        };
+        export(Existing::Keep).unwrap().marked.unwrap();
+        let content = fs::read(&destination).unwrap();
+        assert!(!content.is_empty());
+        match export(Existing::Replace) {
+            Ok(_) | Err(Error::CannotReplace) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(&destination).unwrap(), content);
+    }
     let names = fs::read_dir(&dir).unwrap();
     let mut names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
     assert!(!names.any(|name| name.contains("demonstral-export")));
@@ -1767,3 +1841,6 @@ fn a_combined_step_around_another_counts_as_a_changed_order() {
     let limitations = json(&bundle, "workflow.json")["limitations"].to_string();
     assert!(limitations.contains(CHANGED));
 }
+
+#[path = "format_tests.rs"]
+mod formats;

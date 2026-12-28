@@ -35,6 +35,9 @@ sha2 = "0.11"
 tempfile = "3"
 unicode-segmentation = "1"
 uuid = { version = "1", features = ["v4"] }
+# Without its default features it only stores files uncompressed, which is all an export needs and
+# keeps the result independent of any compression library.
+zip = { version = "9", default-features = false }
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
