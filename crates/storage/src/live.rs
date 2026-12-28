@@ -614,6 +614,8 @@ impl Live {
             for finished in self.frames.end(at_ms, reason) {
                 self.queue_finished(Some(finished));
             }
+            // A press that was never decided leaves nothing behind it to wait for.
+            self.queue_focus();
             self.end_focus_failure(at_ms);
         } else if self.risk.is_none() {
             self.stretches.push((at_ms, None));
@@ -1844,6 +1846,54 @@ mod tests {
         assert!(!test.enter(2, 1200, 1210), "it waits");
         test.release(press, 1300).unwrap();
         assert_eq!(test.kinds(3000), [(1000, "drag"), (1210, "window")]);
+    }
+
+    #[test]
+    fn what_waits_for_an_undecided_press_is_saved_before_recording_breaks_off() {
+        type BreakOff = fn(&Fixture);
+        let breaks: [BreakOff; 3] = [
+            |test| test.live.pause(test.at(1300)).unwrap(),
+            |test| assert!(test.live.check(AWAY, test.at(1300))),
+            |test| test.live.stop(test.at(1300)).unwrap(),
+        ];
+        for break_off in breaks {
+            let test = Fixture::new();
+            test.enter(1, 100, 110);
+            test.press(1000, Button::Main, false);
+            assert!(!test.enter(2, 1200, 1210), "it waits");
+            break_off(&test);
+            // As the sampling loop goes on doing.
+            test.live.settle(test.at(1400));
+            test.live.save();
+            let status = test.live.status(test.at(1400));
+            assert_eq!(status.problem, None);
+            assert_ne!(status.state, SessionState::Interrupted);
+            if status.state.is_active() {
+                test.live.stop(test.at(2000)).unwrap();
+                test.live.save();
+            }
+            let session = test.open();
+            assert_eq!(session.summary.state, SessionState::Review);
+            let events = &session.journal.events;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].at_ms, 1210);
+            assert_eq!(test.windows(), [2]);
+            // The press itself is marked.
+            let marked = &session.journal.incomplete[0];
+            assert_eq!((marked.start_ms, marked.end_ms), (1000, 1000));
+        }
+    }
+
+    #[test]
+    fn a_text_entry_waiting_for_an_undecided_press_is_saved_when_recording_pauses() {
+        let test = Fixture::new();
+        test.press(1000, Button::Main, false);
+        assert_eq!(test.focus(1100, 1150, true), Ok(false));
+        test.live.pause(test.at(1300)).unwrap();
+        test.live.settle(test.at(1400));
+        test.live.save();
+        assert_eq!(test.live.status(test.at(1400)).problem, None);
+        assert_eq!(test.kinds(2000), [(1150, "text entry")]);
     }
 
     #[test]

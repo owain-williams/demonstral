@@ -486,6 +486,67 @@ mod tests {
     }
 
     #[test]
+    fn a_new_window_is_offered_while_the_selected_one_is_minimised_or_closed() {
+        for is_closed in [false, true] {
+            let mut group = two(OTHER);
+            each(&group, |fake| {
+                if is_closed {
+                    fake.close(1);
+                } else {
+                    fake.minimise(1);
+                }
+            });
+            open_unselected(&group, (100.0, 600.0, 300.0, 200.0));
+            if is_closed {
+                assert_eq!(active(&mut group), Err(R::WindowClosed), "reported first");
+            }
+            for _ in 0..2 {
+                let checked = group.check();
+                assert_eq!(checked.risk(), Some(R::OutsideScope));
+                assert_eq!((checked.active, checked.unselected), (None, Some(3)));
+            }
+            // A dialog does not say whose it is.
+            group.watches[0].source.is_ordinary.set(false);
+            let checked = group.check();
+            assert_eq!(checked.risk(), Some(R::UnknownWindow));
+            assert_eq!(checked.unselected, None);
+            group.watches[0].source.is_ordinary.set(true);
+            // Once the user has added it, it can be recorded.
+            let added = Fake::new(3, APP);
+            *added.on_screen.borrow_mut() = group.watches[0].source.on_screen.borrow().clone();
+            let new = added.on_screen.borrow()[0].clone();
+            *added.open.borrow_mut() = vec![new];
+            added.front.set(APP);
+            group.selection.add(3, APP);
+            group.watches.push(Watch::new(3, APP, added));
+            assert_eq!(active(&mut group), Ok(3));
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_told_from_a_minimised_window_is_not_offered() {
+        // In the place of the selected window, which was never identified.
+        let mut group = two(OTHER);
+        group.watches[0].window = None;
+        each(&group, |fake| fake.minimise(1));
+        open_unselected(&group, FIRST);
+        let checked = group.check();
+        assert_eq!(checked.risk(), Some(R::UnknownWindow));
+        assert_eq!(checked.unselected, None);
+        // Two windows in the same place.
+        let at = (100.0, 600.0, 300.0, 200.0);
+        let mut group = two(OTHER);
+        each(&group, |fake| fake.minimise(1));
+        open_unselected(&group, at);
+        each(&group, |fake| {
+            fake.on_screen.borrow_mut().push(window(4, APP, 0, at));
+        });
+        let checked = group.check();
+        assert_eq!(checked.risk(), Some(R::UnknownWindow));
+        assert_eq!(checked.unselected, None);
+    }
+
+    #[test]
     fn a_window_that_could_be_another_one_is_not_offered() {
         let mut group = two(OTHER);
         let at = (100.0, 600.0, 300.0, 200.0);

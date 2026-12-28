@@ -260,13 +260,14 @@ impl<S: Source> Watch<S> {
                 seen.active = WindowOwnership::Unselected;
                 return seen;
             }
-            Some(_) if seen.exists => {}
-            _ => return seen,
+            // Even if the window has closed: the user may want another one of the app instead.
+            Some(_) => {}
+            None => return seen,
         }
         let checked = if selected.is_some() {
             self.active()
         } else {
-            Ok(WindowOwnership::Unknown)
+            self.active_without_selected(windows)
         }
         .and_then(|active| Ok((active, self.focus()?)));
         match checked {
@@ -292,7 +293,12 @@ impl<S: Source> Watch<S> {
     /// if that is not certain.
     fn other(&self, windows: &[Window]) -> Option<u32> {
         let focused = self.source.focused_window().ok()?;
-        let frame = self.source.frame(&focused)?;
+        self.on_screen(&focused, windows)
+    }
+
+    /// The ID of a window of the app, if exactly one on screen is in its place.
+    fn on_screen(&self, window: &S::Element, windows: &[Window]) -> Option<u32> {
+        let frame = self.source.frame(window)?;
         let mut matching = windows
             .iter()
             .filter(|window| (window.pid, window.layer, window.frame) == (self.pid, 0, frame));
@@ -401,6 +407,34 @@ impl<S: Source> Watch<S> {
         } else {
             // A dialog that does not say whose it is. If the element of the selected window is
             // gone, the next check finds another, or that the window has closed.
+            WindowOwnership::Unknown
+        })
+    }
+
+    /// The same while the selected window is minimised, on another desktop or closed. Only an
+    /// ordinary window on screen that is certainly another one counts as that.
+    fn active_without_selected(&self, windows: &[Window]) -> Result<WindowOwnership, Refused> {
+        let focused = match self.source.focused_window() {
+            Ok(focused) => focused,
+            Err(AXError::APIDisabled) => return Err(Refused),
+            Err(_) => return Ok(WindowOwnership::Unknown),
+        };
+        let may_be_selected = match &self.window {
+            Some(window) => focused == *window,
+            // Never identified, so only its place can tell it from the others.
+            None => {
+                let all = self.source.all_windows();
+                let selected = self.selected(&all).map(|window| window.frame);
+                selected.is_some() && selected == self.source.frame(&focused)
+            }
+        };
+        let is_other = !may_be_selected
+            && !self.is_within(&focused)
+            && self.source.is_ordinary(&focused)
+            && self.on_screen(&focused, windows).is_some();
+        Ok(if is_other {
+            WindowOwnership::Unselected
+        } else {
             WindowOwnership::Unknown
         })
     }
@@ -706,7 +740,7 @@ mod tests {
         }
 
         /// Takes a window off screen without closing it.
-        fn minimise(&self, id: u32) {
+        pub fn minimise(&self, id: u32) {
             let mut on_screen = self.on_screen.borrow_mut();
             if let Some(index) = on_screen.iter().position(|window| window.id == id) {
                 self.off_screen.borrow_mut().push(on_screen.remove(index));
