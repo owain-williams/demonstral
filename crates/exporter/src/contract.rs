@@ -221,6 +221,20 @@ pub enum Action {
         window: &'static str,
         target: Target,
     },
+    /// The keyboard focus moved to a control, other than by clicking it.
+    FocusChange {
+        app: Text,
+        window: &'static str,
+        target: Target,
+    },
+    /// The keyboard focus came to a field that text can be entered in.
+    #[serde(rename_all = "camelCase")]
+    TextEntry {
+        app: Text,
+        window: &'static str,
+        target: Target,
+        typed_text: &'static str,
+    },
     Checkpoint {
         label: Text,
     },

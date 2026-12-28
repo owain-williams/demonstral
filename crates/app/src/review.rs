@@ -624,7 +624,7 @@ impl Review {
         match (&event?.action, side) {
             (Action::Click(click), Side::Before) => Some(&click.before),
             (Action::Click(click), Side::After) => Some(&click.after),
-            (Action::Checkpoint { .. }, _) => None,
+            (Action::Checkpoint { .. } | Action::Focus(_) | Action::TextEntry(_), _) => None,
         }
     }
 
@@ -759,6 +759,20 @@ impl Review {
             }))
     }
 
+    /// What to call a step on one line, also if it has no instruction.
+    fn heading(&self, step: &Step) -> SharedString {
+        let heading = if step.needs_input() {
+            evidence::text_entry(self.events(step).first().copied())
+        } else {
+            match step.heading() {
+                "" => "No instruction".into(),
+                heading => heading.into(),
+            }
+        };
+        // Captured labels can contain line breaks.
+        heading.replace(['\n', '\r'], " ").into()
+    }
+
     fn list(&self, cx: &Context<Self>) -> Stateful<Div> {
         let count = self.session.workflow.steps().len();
         let link = theme::colors(cx).link;
@@ -811,7 +825,7 @@ impl Review {
             .role(Role::ListBoxOption)
             .aria_label(format!(
                 "{id}, {}, {}",
-                heading(step),
+                self.heading(step),
                 decision_label(step.decision())
             ))
             .aria_selected(is_selected)
@@ -852,7 +866,7 @@ impl Review {
                 div()
                     .truncate()
                     .when(is_selected, |title| title.font_weight(FontWeight::BOLD))
-                    .child(text!(id = "heading", heading(step))),
+                    .child(text!(id = "heading", self.heading(step))),
             )
             .child(
                 div()
@@ -1054,7 +1068,9 @@ impl Review {
                 .child(text!(id = (name, 1_usize), message))
         };
         let Some(image) = image else {
-            return frame.child(placeholder("No image is recorded for a checkpoint.".into()));
+            let events = self.events(step);
+            let why = events.first().and_then(|event| evidence::no_images(event));
+            return frame.child(placeholder(why.unwrap_or("No image is recorded.").into()));
         };
         let screenshot = match image {
             Image::Captured(screenshot) | Image::DidNotSettle(screenshot) => screenshot,
@@ -1158,9 +1174,16 @@ impl Review {
         };
         let show = |field_: Field| {
             let input = editor.input(field_);
-            let origin = field_.origin(field_.read(step.authored()).is_empty());
-            let selector = field_.selector();
-            field(field_.label(), field_.hint(), origin, selector, input, cx)
+            let mut origin = field_.origin(field_.read(step.authored()).is_empty());
+            let mut hint = field_.hint();
+            if field_ == Field::Instruction && step.is_text_entry() {
+                origin = Some("Human-authored");
+                hint = Some(
+                    "Say what to enter here, without private values. What you typed was not \
+                     recorded, but screenshots of other steps may show it.",
+                );
+            }
+            field(field_.label(), hint, origin, field_.selector(), input, cx)
         };
         let heading = ui::heading("details", 2, format!("Edit {}", step.id));
         let mut parts = vec![(None, heading.into_any_element())];
@@ -1349,16 +1372,6 @@ impl Review {
             )
             .into_any_element()
     }
-}
-
-/// Takes the place of an instruction that was deleted.
-fn heading(step: &Step) -> SharedString {
-    let heading = match step.heading() {
-        "" => "No instruction",
-        heading => heading,
-    };
-    // Captured labels can contain line breaks.
-    heading.replace(['\n', '\r'], " ").into()
 }
 
 fn mono(_: &App) -> Div {

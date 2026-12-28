@@ -2,6 +2,7 @@
 
 mod assets;
 mod capture;
+mod focus;
 mod library;
 mod new_demonstration;
 mod recorder;

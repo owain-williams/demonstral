@@ -255,6 +255,23 @@ impl Review {
             ))
     }
 
+    /// Names every text entry that nobody has explained yet.
+    pub fn text_entry_summary(&self) -> String {
+        let unanswered: Vec<_> = self
+            .session
+            .workflow
+            .needing_input()
+            .map(|step| format!("{}: {}", step.id, self.heading(step)))
+            .collect();
+        if unanswered.is_empty() {
+            return "No text entry needs your input.".into();
+        }
+        format!(
+            "Write an instruction for each text entry, or exclude it. {}",
+            unanswered.join("; ")
+        )
+    }
+
     /// Each thing that has to be done, and whether it is.
     fn requirements(&self, cx: &Context<Self>) -> Div {
         let remaining = self.session.workflow.remaining();
@@ -264,6 +281,11 @@ impl Review {
                 Requirement::Goal if is_done => ("goal", "todo-goal", "A goal is written.".into()),
                 Requirement::Goal => ("goal", "todo-goal", "Write a goal.".into()),
                 Requirement::Decisions => ("decisions", "todo-decisions", self.undecided_summary()),
+                Requirement::TextEntries => (
+                    "text-entries",
+                    "todo-text-entries",
+                    self.text_entry_summary(),
+                ),
                 Requirement::IncludedStep if is_done => (
                     "included",
                     "todo-included",

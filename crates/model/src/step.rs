@@ -17,6 +17,10 @@ pub struct Step {
     pub source_events: Vec<EventId>,
     #[serde(default)]
     decision: Decision,
+    /// Something was entered here that was deliberately not recorded. Only the user can say what
+    /// to do, so there is no instruction until they write one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_text_entry: bool,
 }
 
 /// What the user can write about a step. Only the first instruction is made from what was
@@ -61,6 +65,8 @@ pub enum Decision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Missing {
     Instruction,
+    /// The instruction of a step where text was entered.
+    TextEntry,
     GateName,
     GateInstruction,
 }
@@ -69,6 +75,7 @@ impl fmt::Display for Missing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Instruction => "Write an instruction.",
+            Self::TextEntry => "Say what to enter here, or exclude the step.",
             Self::GateName => "Name the approval gate.",
             Self::GateInstruction => "Say what the approval gate asks for.",
         })
@@ -85,6 +92,14 @@ impl Step {
             },
             source_events,
             decision: Decision::default(),
+            is_text_entry: false,
+        }
+    }
+
+    pub(crate) fn text_entry(id: StepId, source_events: Vec<EventId>) -> Self {
+        Self {
+            is_text_entry: true,
+            ..Self::new(id, String::new(), source_events)
         }
     }
 
@@ -96,7 +111,17 @@ impl Step {
         self.decision
     }
 
-    /// What to call the step where there is room for one line.
+    /// Whether text was entered here. All of its instruction then comes from a person.
+    pub fn is_text_entry(&self) -> bool {
+        self.is_text_entry
+    }
+
+    /// Whether the user still has to say what to enter here. No decision changes that.
+    pub fn needs_input(&self) -> bool {
+        self.is_text_entry && self.authored.instruction.is_empty()
+    }
+
+    /// What to call the step where there is room for one line. Empty if nobody wrote anything.
     pub fn heading(&self) -> &str {
         let authored = &self.authored;
         authored.title.as_deref().unwrap_or(&authored.instruction)
@@ -106,7 +131,14 @@ impl Step {
     pub fn missing(&self) -> Vec<Missing> {
         let gate = self.authored.approval_gate.as_ref();
         [
-            (self.authored.instruction.is_empty(), Missing::Instruction),
+            (
+                self.authored.instruction.is_empty(),
+                if self.is_text_entry {
+                    Missing::TextEntry
+                } else {
+                    Missing::Instruction
+                },
+            ),
             (
                 gate.is_some_and(|gate| gate.name.is_empty()),
                 Missing::GateName,
@@ -202,7 +234,7 @@ pub(crate) fn text(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Workflow;
+    use crate::{Requirement, Workflow};
 
     fn workflow() -> (Workflow, StepId) {
         let mut workflow = Workflow::default();
@@ -308,6 +340,45 @@ mod tests {
         );
         assert_eq!(workflow.step(id).unwrap().decision(), Decision::NeedsReview);
         assert_eq!(workflow.decide(id, Decision::Excluded), Ok(true));
+    }
+
+    #[test]
+    fn a_text_entry_needs_an_instruction_whatever_is_decided() {
+        let mut workflow = Workflow::new(Some("Book a slot".into()));
+        workflow.add_step("Click Approve", vec![EventId(1)]);
+        let id = workflow.add_text_entry(vec![EventId(2)]);
+        let needs_input = |workflow: &Workflow| {
+            let is_named = workflow.needing_input().map(|step| step.id).eq([id]);
+            let is_required = workflow.remaining().contains(&Requirement::TextEntries);
+            assert_eq!(is_named, is_required);
+            is_named
+        };
+        assert!(needs_input(&workflow));
+        let refused = Err(vec![Missing::TextEntry]);
+        assert_eq!(workflow.decide(id, Decision::Reviewed), refused);
+        // A title does not say what to enter.
+        workflow.edit_step(id, |step| step.title = Some("Date".into()));
+        workflow.edit_step(id, |step| step.instruction = "  ".into());
+        assert!(needs_input(&workflow));
+
+        // Not even a document in which it was marked as reviewed gets around it.
+        let json = serde_json::to_string(&workflow).unwrap();
+        let json = json.replace("needsReview", "reviewed");
+        let mut reviewed: Workflow = serde_json::from_str(&json).unwrap();
+        assert_eq!(reviewed.undecided().count(), 0);
+        assert!(needs_input(&reviewed));
+        assert!(!reviewed.confirm(true));
+
+        workflow.decide(id, Decision::Excluded).unwrap();
+        assert!(!needs_input(&workflow));
+        workflow.decide(id, Decision::NeedsReview).unwrap();
+        assert!(needs_input(&workflow));
+        workflow.edit_step(id, |step| step.instruction = "Enter the date".into());
+        assert!(!needs_input(&workflow));
+        assert_eq!(workflow.decide(id, Decision::Reviewed), Ok(true));
+        // Taking it back leaves the question open again.
+        workflow.edit_step(id, |step| step.instruction.clear());
+        assert!(needs_input(&workflow));
     }
 
     #[test]

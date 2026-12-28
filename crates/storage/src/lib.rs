@@ -43,7 +43,9 @@ use journal::JOURNAL_FILE;
 pub use blocked_apps::BlockedAppsStore;
 pub use error::{Error, Result};
 pub use journal::{Asset, Journal, MissingAsset};
-pub use live::{LiveRecording, Observation, Press, Refused, ResumeRefused, Sample, Status};
+pub use live::{
+    FocusChange, LiveRecording, Observation, Press, Refused, ResumeRefused, Sample, Status,
+};
 pub use picture::CleanImage;
 pub use recording::Recording;
 pub use removal::Removal;

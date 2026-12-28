@@ -62,7 +62,7 @@ Open a draft in the library. Start the fixture with `./scripts/fixture`. To repe
 
 ## Recorder panel and lifecycle
 
-Open a draft, choose a Fixture window, press Start recording and click in that window. The recording is "Suspended" until you do, because Demonstral's own window is active. Steps counts the clicks that are saved. A session's `journal.jsonl` shows what was kept.
+Open a draft, choose a Fixture window, press Start recording and click in that window. The recording is "Suspended" until you do, because Demonstral's own window is active. Steps counts the clicks, focus changes and text entries that are saved. A session's `journal.jsonl` shows what was kept.
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
@@ -102,7 +102,7 @@ Start the fixture with `./scripts/fixture`, choose Fixture Controls and start re
 
 ## Clicks
 
-Start the fixture with `./scripts/fixture`, choose Fixture Controls unless the item says otherwise, start recording and click once in the window's background so that recording begins. That click does not count.
+Start the fixture with `./scripts/fixture`, choose Fixture Controls unless the item says otherwise, start recording and click once in the window's background so that recording begins. That click does not count. Focus changes and text entries add steps of their own (TE-01 to TE-05); leave them out when counting here.
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
@@ -118,6 +118,26 @@ Start the fixture with `./scripts/fixture`, choose Fixture Controls unless the i
 | CL-10 | Clicking links and buttons in a browser and in an Electron app gives the right role and label, or the fallback. Note any that is left out or marked incomplete | not yet verified | | | | |
 | CL-11 | Turning off Input Monitoring during a recording suspends it. After turning it on again and pressing Resume, clicks are recorded. Note whether Demonstral has to be reopened | not yet verified | | | | |
 | CL-12 | The step list is readable in light and dark, and VoiceOver reads each step with its details | not yet verified | | | | |
+
+## Text entry and focus
+
+Record Fixture Controls as under Clicks. Type only made-up text. If the background click gives the focus to something, note it.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| TE-01 | Clicking Note in Fixture Controls gives two steps: the click, then “Text entry: needs your input (“Note”)”, in that order and with no image on the second | not yet verified | | | | |
+| TE-02 | Clicking in Note several more times while it has the focus, and typing for 10 seconds, adds a step for each click but no second text entry | not yet verified | | | | |
+| TE-03 | With the focus elsewhere, reaching Note with Tab gives one text entry and no click. “Leave text field” and going back gives another | not yet verified | | | | |
+| TE-04 | With Keyboard navigation turned on in System Settings, moving from Note to a button with Tab gives “Move the focus to …” with that button's label. Clicking a button gives only the click | not yet verified | | | | |
+| TE-05 | Reaching Passcode with Tab, and clicking it, suspends. `journal.jsonl` has only the gap for it: no focus event, no text entry and not the word “Passcode” | not yet verified | | | | |
+| TE-06 | After typing `synthetic-4929` in Note and pressing Stop, `grep -r synthetic-4929` in the session's folder finds nothing. Repeat with text that is pasted | not yet verified | | | | |
+| TE-07 | The review reminds you that screenshots can show text you typed. Check the images of a click made while `synthetic-4929` is in Note: they do show it | not yet verified | | | | |
+| TE-08 | The text entry cannot be marked reviewed, and the export screen names it under what has to be done. Writing an instruction or excluding it resolves it; clearing the instruction brings it back | not yet verified | | | | |
+| TE-09 | Pausing while Note has the focus and resuming adds no second text entry. Entering Note during the pause gives one after Resume, with the time of the resume | not yet verified | | | | |
+| TE-10 | Starting with the focus already in Note gives one text entry once recording begins | not yet verified | | | | |
+| TE-11 | In a browser, a text field without a label on a local test page gives “label unavailable”; one with a label gives that label. Note what an editable area, a search field and the address bar give, and any field that gives two steps for one visit | not yet verified | | | | |
+| TE-12 | In an Electron app and one with a read-only text area, note which controls give a text entry, and any focus step that nobody would expect | not yet verified | | | | |
+| TE-13 | The mouse, typing and the recorded app stay smooth. Note any “Recording incomplete” message, and any click whose focus change came more than half a second later and gave its own step | not yet verified | | | | |
 
 ## Screenshots
 
@@ -191,7 +211,7 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and pre
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
-| EX-01 | The screen lists what remains, and export becomes possible only with a goal, a decision for every step, at least one included step and the final privacy check | not yet verified | | | | |
+| EX-01 | The screen lists what remains, and export becomes possible only with a goal, a decision for every step, an answer to every text entry, at least one included step and the final privacy check | not yet verified | | | | |
 | EX-02 | Editing the goal or a step, or changing a decision, asks for the final privacy check again | not yet verified | | | | |
 | EX-03 | "Export to a new folder…" opens a macOS save dialog with a suggested name. Cancel exports nothing. Note whether macOS asks for access to a folder such as Documents | not yet verified | | | | |
 | EX-04 | The exported folder has the five parts, `workflow.md` shows its images in a Markdown viewer, and it is still readable after moving the folder and quitting Demonstral | not yet verified | | | | |

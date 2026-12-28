@@ -10,8 +10,9 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Bounds, Click, Image, Label, LabelSource, Mapping, NoImage, Point, Scope, ScreenPoint,
-    Screenshot, SecureFieldCheck, SessionAction, SessionState, Shot, Target, WindowContext,
+    Action, Bounds, Click, FocusedControl, Image, Label, LabelSource, Mapping, NoImage, Point,
+    Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction, SessionState, Shot, Target,
+    WindowContext,
 };
 use demonstral_model::{Decision, Step, Workflow};
 use demonstral_storage::{Recording, SessionStore};
@@ -979,6 +980,7 @@ fn to_do(cx: &mut VisualTestContext) -> Vec<&'static str> {
     let all = [
         "todo-goal",
         "todo-decisions",
+        "todo-text-entries",
         "todo-included",
         "todo-confirmation",
     ];
@@ -1036,6 +1038,92 @@ fn export_waits_for_every_part_of_the_review(cx: &mut TestAppContext) {
     // Unless there is none, it survives a restart.
     wait_for_save(cx);
     assert!(fixture.workflow().remaining().is_empty());
+}
+
+/// A field that has the focus.
+fn record_text_entry(recording: &mut Recording, at_ms: u64, label: Option<&str>) {
+    let field = FocusedControl {
+        window: WindowContext {
+            app: Some("Fixture".into()),
+            title: Some("Fixture Controls".into()),
+        },
+        target: Target::Accessibility {
+            role: "AXTextField".into(),
+            label: label.map(|text| Label {
+                text: text.into(),
+                source: Some(LabelSource::Description),
+            }),
+            bounds: Some(BUTTON),
+        },
+    };
+    let action = Action::TextEntry(Box::new(field));
+    recording.append(at_ms, action, vec![]).unwrap();
+}
+
+#[gpui::test]
+fn a_text_entry_is_rewritten_or_excluded_before_export(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(|recording| {
+        record_text_entry(recording, 1000, Some("Note"));
+        record_text_entry(recording, 2000, None);
+    });
+    let (workspace, cx) = fixture.open(cx);
+    let summary = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            let Screen::Session(session) = &workspace.screen else {
+                panic!("not reviewing");
+            };
+            let review = session.read(cx).review().unwrap();
+            review.read(cx).text_entry_summary()
+        })
+    };
+    let named = summary(cx);
+    let note = "step-001: Text entry: needs your input (“Note”)";
+    let unlabelled = "step-002: Text entry: needs your input (label unavailable)";
+    assert!(
+        named.contains(note) && named.contains(unlabelled),
+        "{named}"
+    );
+    assert!(is_shown("warning", cx) && is_shown("no-image-before", cx));
+
+    // It cannot be marked as reviewed as it is.
+    assert!(!is_shown("mark-reviewed", cx));
+    write("field-goal", "A note is written", cx);
+    click("open-export", cx);
+    let left = ["todo-decisions", "todo-text-entries", "todo-confirmation"];
+    assert_eq!(to_do(cx), left);
+    assert!(!is_shown("export-to", cx));
+    click("back-to-steps", cx);
+
+    write("field-instruction", "Enter the reason", cx);
+    click("mark-reviewed", cx);
+    let named = summary(cx);
+    assert!(
+        !named.contains(note) && named.contains(unlabelled),
+        "{named}"
+    );
+    // Without an instruction it is open again.
+    write("field-instruction", " ", cx);
+    assert!(!is_shown("mark-reviewed", cx) && summary(cx).contains(note));
+    write("field-instruction", "Enter the reason for the visit", cx);
+    click("mark-reviewed", cx);
+
+    click("step-1", cx);
+    click("exclude", cx);
+    assert_eq!(summary(cx), "No text entry needs your input.");
+    click("open-export", cx);
+    assert_eq!(to_do(cx), ["todo-confirmation"]);
+    click("confirm", cx);
+    assert!(is_shown("export-to", cx));
+    wait_for_save(cx);
+    let step = fixture.step(0);
+    assert_eq!(
+        step.authored().instruction,
+        "Enter the reason for the visit"
+    );
+    assert_eq!(
+        fixture.decisions(),
+        [Decision::Reviewed, Decision::Excluded]
+    );
 }
 
 /// Reviews everything and opens the export screen, ready to export.

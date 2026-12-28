@@ -21,12 +21,13 @@ use crate::{
 /// Version of the session folder: `session.json`, the journal and the asset layout.
 /// Version 2 added lifecycle records to the journal, and version 3 clicks and records of
 /// incomplete stretches, version 4 screenshots of clicks, and version 5 redacted texts and
-/// images.
-const SESSION_VERSION: u32 = 5;
+/// images, and version 6 text entries and changes of focus.
+const SESSION_VERSION: u32 = 6;
 /// Version 2 added review decisions, outcomes, rationales and approval gates to steps, and
 /// version 3 the events that are being deleted, version 4 the texts and images that are being
-/// redacted, and version 5 the revision and the final privacy confirmation.
-const WORKFLOW_VERSION: u32 = 5;
+/// redacted, version 5 the revision and the final privacy confirmation, and version 6 steps where
+/// text was entered.
+const WORKFLOW_VERSION: u32 = 6;
 
 const SESSION_FILE: &str = "session.json";
 const WORKFLOW_FILE: &str = "workflow.json";
@@ -121,7 +122,10 @@ impl From<Workflow> for WorkflowDocument {
 pub fn add_recorded_steps(workflow: &mut Workflow, events: &[Event]) {
     if !workflow.has_had_steps() {
         for event in events {
-            workflow.add_step(event.action.instruction(), vec![event.id]);
+            match event.action.instruction() {
+                Some(instruction) => workflow.add_step(instruction, vec![event.id]),
+                None => workflow.add_text_entry(vec![event.id]),
+            };
         }
     }
 }

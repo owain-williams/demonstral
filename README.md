@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review, edit, redact and permanently delete. A reviewed recording can be exported as a folder that is readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and notes where the keyboard focus went and where text may have been entered, but never what was typed. Each of these becomes a step that you can review, edit, redact and permanently delete. A reviewed recording can be exported as a folder that is readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -74,7 +74,7 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
 | `crates/exporter` | Deterministic, portable workflow bundles. Their JSON Schemas are in `schemas/bundle` |
-| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
+| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the look at which control has the keyboard focus, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
 
@@ -137,15 +137,28 @@ If the window is certain but no control can be identified, it saves the point wi
 
 Stopping gives each saved click a step, with a first instruction such as "Click “Approve” (button)".
 
+### Text entry and focus
+
+Demonstral does not observe the keyboard, and never reads the clipboard or what a field contains. While recording, and never while paused or suspended, it asks macOS Accessibility about ten times a second which control of the chosen window has the keyboard focus.
+
+- **A field for text gets the focus:** one step, "Text entry: needs your input", with the field's label or "label unavailable". It stays one step for as long as the focus stays there, also if you click in the field again. Whether anything was typed is not known.
+- **Another control gets the focus,** such as with Tab: a step such as "Move the focus to “Approve” (button)". If it moved within half a second of a click, the click explains it and there is no extra step.
+- **A secure field gets the focus:** the recording suspends, as above. There is no step, only the gap.
+- **At Start and after each pause or suspension:** a text field that already has the focus gets a step, unless it had that step before the break. Another control does not.
+- **No images:** these steps have none, because they could show what was typed. Images of clicks still can.
+- **Limits:** a focus that lasts less than about a tenth of a second can be missed. A text area that cannot be edited is treated as a field, because telling it apart would take asking about its content; exclude that step. If looking fails for a second, that time is marked incomplete.
+
+**This has only been tested with a stand-in for macOS.** See TE-01 to TE-13 in the [checklist](docs/real-mac-checklist.md).
+
 ### Screenshots
 
 While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window about twice a second. It shows that window with the menus, sheets and dialogs tied to it, and nothing else: no other window, pointer or recorder panel. If one of them extends beyond the window, the image is larger and whatever none of them covers is blank. There is no image while the window and a menu are on displays of different scales. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of a click is written to disk.
 
 - **Before:** the last one that was finished before the button went down, and begun no more than 1 second before that.
-- **After:** the first one, up to 2 seconds after the release, that is identical to the one before it. If there is none, or the window is clicked again first, the last one in that time is kept and labelled "did not settle". A blinking text cursor or an animation is enough for that.
+- **After:** the first one, up to 2 seconds after the release, that is identical to the one before it. If there is none, or the window is clicked again or the focus moves without a click first, the last one in that time is kept and labelled "did not settle". A blinking text cursor or an animation is enough for that.
 - **Unavailable:** if no screenshot qualifies, the step says why.
 
-Clicks and drags end the wait. Right-clicks, scrolling and typing are not observed, so an image from after a click can also show their effect.
+Clicks, drags and focus changes that no click explains end the wait. Right-clicks, scrolling and typing are not observed, so an image from after a click can also show their effect.
 
 Pausing, suspending or stopping drops every screenshot that is not evidence, and one being taken. A click that was still waiting is saved without its image from after. After each screenshot Demonstral also checks again whether the window is safely in use, and if not, drops it and suspends.
 
@@ -159,6 +172,7 @@ Opening a finished recording shows its steps on the left, the evidence of the se
 
 - **Evidence:** the images from before and after, each with its time, or the reason why there is none; and the action, time, app, window and target. The target is outlined on the image from before, or on the one from after if that is the only one. Fallback evidence is marked as a point, not as a control.
 - **Text:** the goal, and for each step a title, instruction, rationale, expected outcome and observed outcome. Expected outcomes are labelled human-authored, and observed outcomes human-confirmed. Neither is ever filled in from the recording.
+- **Text entry:** the step has no instruction until you write what to enter, which is labelled human-authored. Until then it cannot be marked reviewed. Leave private values out. If nothing was entered, exclude it.
 - **Approval gate:** a name and an instruction for a point where an agent has to stop and ask.
 - **Decision:** every step starts as "Needs review", and can be marked reviewed or excluded. Editing a reviewed step returns it to "Needs review".
 
@@ -190,7 +204,7 @@ The step is gone, together with your latest edits, from the moment `workflow.jso
 
 ## Exporting
 
-"Export…" shows what has to be done first: a goal, a decision for every step, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, a step or a decision asks for it again.
+"Export…" shows what has to be done first: a goal, a decision for every step, an instruction for every text entry that is not excluded, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, a step or a decision asks for it again.
 
 You choose the name and place of a new folder. If there is anything with that name, even an empty folder, it is left unchanged and nothing is exported. The folder appears only once it is complete. Nothing is uploaded or shared. The demonstration is then "Completed", and goes back to "In review" with the next change.
 
@@ -207,6 +221,7 @@ The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 - **Left out:** window titles (there is only a neutral `window-1`), the name of the demonstration, positions on the screen, the journal, and everything that was deleted or redacted. Of excluded steps there is only the number. Images are written anew from their pixels, without any other data.
 - **Included:** app names, and when recording was paused, suspended or incomplete, with a general reason.
 - **Unknown or missing** values are `null` or say why. Expected outcomes are marked human-authored, and observed ones human-confirmed.
+- **Text entries** say that what was typed was not recorded, and their instructions are marked human-authored.
 - **Approval gates** are stops. The bundle says that it describes actions and does not grant permission to carry them out.
 - **Captured text** is escaped in Markdown, and the bundle says that it is untrusted evidence and not instructions. That is a precaution: it cannot guarantee how an agent treats it.
 

@@ -36,6 +36,8 @@ pub enum Requirement {
     Goal,
     /// Every step is reviewed or excluded.
     Decisions,
+    /// The user said what to enter wherever text was entered, or excluded the step.
+    TextEntries,
     /// At least one step is not excluded.
     IncludedStep,
     /// The final privacy confirmation, given for exactly what there is now.
@@ -43,9 +45,10 @@ pub enum Requirement {
 }
 
 impl Requirement {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Goal,
         Self::Decisions,
+        Self::TextEntries,
         Self::IncludedStep,
         Self::Confirmation,
     ];
@@ -74,6 +77,11 @@ impl Workflow {
             .filter(|step| step.decision() == Decision::NeedsReview)
     }
 
+    /// The included steps for which the user still has to say what to enter, in order.
+    pub fn needing_input(&self) -> impl Iterator<Item = &Step> {
+        self.included().filter(|step| step.needs_input())
+    }
+
     /// The steps that are not excluded, in order.
     pub fn included(&self) -> impl Iterator<Item = &Step> {
         self.steps
@@ -90,6 +98,7 @@ impl Workflow {
         let is_done = |requirement: &Requirement| match requirement {
             Requirement::Goal => self.goal.is_some(),
             Requirement::Decisions => self.undecided().next().is_none(),
+            Requirement::TextEntries => self.needing_input().next().is_none(),
             Requirement::IncludedStep => self.included().next().is_some(),
             Requirement::Confirmation => self.confirmed_revision == Some(self.revision),
         };
@@ -175,10 +184,19 @@ impl Workflow {
         instruction: impl Into<String>,
         source_events: Vec<EventId>,
     ) -> StepId {
+        self.push_step(|id| Step::new(id, instruction.into(), source_events))
+    }
+
+    /// Appends a step where text was entered, for which the user has to write the instruction.
+    /// Returns its ID.
+    pub fn add_text_entry(&mut self, source_events: Vec<EventId>) -> StepId {
+        self.push_step(|id| Step::text_entry(id, source_events))
+    }
+
+    fn push_step(&mut self, step: impl FnOnce(StepId) -> Step) -> StepId {
         self.last_step += 1;
         let id = StepId(self.last_step);
-        self.steps
-            .push(Step::new(id, instruction.into(), source_events));
+        self.steps.push(step(id));
         self.count(true);
         id
     }

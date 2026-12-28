@@ -99,7 +99,8 @@ fn step(step: &Step, lines: &mut Lines) {
         None => missing.into(),
     };
     lines.add(format!(
-        "- **Instruction (human-reviewed):** {}",
+        "- **Instruction ({}):** {}",
+        step.instruction.source,
         escape(&step.instruction.text)
     ));
     lines.add(format!(
@@ -162,7 +163,7 @@ fn picture(step: &Step, name: &str, screenshot: &Screenshot, note: &str) -> Stri
 
 /// What was observed, with everything that was captured in quotation marks.
 fn describe(action: &Action) -> String {
-    let (app, window, target) = match action {
+    let (what, app, window, target) = match action {
         Action::Checkpoint { label } => {
             return format!("Checkpoint, label {}.", quote(label));
         }
@@ -170,7 +171,23 @@ fn describe(action: &Action) -> String {
             app,
             window,
             target,
-        } => (app, window, target),
+        } => ("Click on", app, window, target),
+        Action::FocusChange {
+            app,
+            window,
+            target,
+        } => ("Keyboard focus moved to", app, window, target),
+        Action::TextEntry {
+            app,
+            window,
+            target,
+            ..
+        } => (
+            "Text entry, typed text not recorded, in",
+            app,
+            window,
+            target,
+        ),
     };
     let target = match target {
         Target::Accessibility {
@@ -196,7 +213,7 @@ fn describe(action: &Action) -> String {
             position.x, position.y
         ),
     };
-    format!("Click on {target}, in app {}, {window}.", quote(app))
+    format!("{what} {target}, in app {}, {window}.", quote(app))
 }
 
 fn quote(text: &Text) -> String {

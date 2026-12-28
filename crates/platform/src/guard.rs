@@ -1,9 +1,11 @@
 //! Whether the selected window is safely in use. Reports only the facts that
 //! `demonstral-policy` needs, never which other app or window it saw.
 
+mod focus;
 mod look;
 mod tie;
 
+pub use focus::Focused;
 pub use look::Found;
 
 use std::{
@@ -198,6 +200,8 @@ struct Watch<S: Source> {
     /// Windows in which another process was seen to show something. They are not tied again,
     /// because an open menu could hide it later.
     shared: Vec<u32>,
+    /// What had the focus at the last look at it.
+    last_focused: Option<S::Element>,
 }
 
 impl<S: Source> Watch<S> {
@@ -208,6 +212,7 @@ impl<S: Source> Watch<S> {
             source,
             window: None,
             shared: Vec::new(),
+            last_focused: None,
         }
     }
 
@@ -588,6 +593,7 @@ mod tests {
         /// one that has focus.
         closes_during_check: Cell<Option<u32>>,
         pub focused_secure: Cell<Secure>,
+        pub focused_element: Cell<Result<u32, AXError>>,
         pub app_at: Cell<Result<i32, AXError>>,
         pub control: RefCell<Control>,
         pub was_asked_for_control: Cell<bool>,
@@ -615,6 +621,7 @@ mod tests {
                 answers: Cell::new(true),
                 closes_during_check: Cell::new(None),
                 focused_secure: Cell::new(Secure::No),
+                focused_element: Cell::new(Err(AXError::NoValue)),
                 app_at: Cell::new(Err(AXError::NoValue)),
                 control: RefCell::default(),
                 was_asked_for_control: Cell::new(false),
@@ -788,6 +795,10 @@ mod tests {
     impl look::Controls for Fake {
         fn app_at(&self, _: CGPoint) -> Result<i32, AXError> {
             self.app_at.get()
+        }
+
+        fn focused_element(&self) -> Result<u32, AXError> {
+            self.focused_element.get()
         }
 
         fn secure(&self, element: &u32) -> Secure {

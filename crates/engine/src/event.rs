@@ -37,15 +37,16 @@ impl CapturedText {
 impl Event {
     /// `None` if it was not captured, or was removed.
     pub fn text(&self, which: CapturedText) -> Option<&str> {
-        let click = match &self.action {
+        let (window, target) = match &self.action {
             Action::Checkpoint { label } => {
                 return label.as_deref().filter(|_| which == CapturedText::Label);
             }
-            Action::Click(click) => click,
+            Action::Click(click) => (&click.window, &click.target),
+            Action::Focus(focus) | Action::TextEntry(focus) => (&focus.window, &focus.target),
         };
-        match (which, &click.target) {
-            (CapturedText::App, _) => click.window.app.as_deref(),
-            (CapturedText::WindowTitle, _) => click.window.title.as_deref(),
+        match (which, target) {
+            (CapturedText::App, _) => window.app.as_deref(),
+            (CapturedText::WindowTitle, _) => window.title.as_deref(),
             (CapturedText::Label, Target::Accessibility { label, .. }) => {
                 label.as_ref().map(|label| &*label.text)
             }
@@ -59,16 +60,25 @@ impl Event {
         if self.text(which).is_none() {
             return;
         }
-        match &mut self.action {
-            Action::Checkpoint { label } => *label = replacement,
-            Action::Click(click) => match (which, &mut click.target) {
-                (CapturedText::App, _) => click.window.app = replacement,
-                (CapturedText::WindowTitle, _) => click.window.title = replacement,
+        let place = match &mut self.action {
+            Action::Checkpoint { label } => {
+                *label = replacement;
+                None
+            }
+            Action::Click(click) => Some((&mut click.window, &mut click.target, replacement)),
+            Action::Focus(focus) | Action::TextEntry(focus) => {
+                Some((&mut focus.window, &mut focus.target, replacement))
+            }
+        };
+        if let Some((window, target, replacement)) = place {
+            match (which, target) {
+                (CapturedText::App, _) => window.app = replacement,
+                (CapturedText::WindowTitle, _) => window.title = replacement,
                 (CapturedText::Label, Target::Accessibility { label, .. }) => {
                     *label = replacement.map(|text| Label { text, source: None });
                 }
                 (CapturedText::Label, Target::Fallback { .. }) => {}
-            },
+            }
         }
         if !self.redacted.contains(&which) {
             self.redacted.push(which);
@@ -98,8 +108,8 @@ impl Event {
     /// Every asset it refers to. One can occur more than once.
     pub fn assets(&self) -> impl Iterator<Item = AssetId> {
         let images = match &self.action {
-            Action::Checkpoint { .. } => None,
             Action::Click(click) => Some([click.before, click.after]),
+            Action::Checkpoint { .. } | Action::Focus(_) | Action::TextEntry(_) => None,
         };
         let shown = images.into_iter().flatten();
         self.evidence
@@ -117,6 +127,20 @@ pub enum Action {
     Checkpoint { label: Option<String> },
     /// One press and release of the main mouse button, without dragging.
     Click(Box<Click>),
+    /// The keyboard focus moved to a control, other than by clicking that control.
+    Focus(Box<FocusedControl>),
+    /// The keyboard focus came to an ordinary field that text can be entered in. Whether
+    /// anything was entered, and what, is never observed.
+    TextEntry(Box<FocusedControl>),
+}
+
+/// The control that got the keyboard focus. Has no images, because those could show what is then
+/// typed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusedControl {
+    pub window: WindowContext,
+    pub target: Target,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -138,7 +162,7 @@ pub struct WindowContext {
     pub title: Option<String>,
 }
 
-/// What was clicked, told apart by where the information comes from.
+/// The control that was used, told apart by where the information comes from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "source",
@@ -230,22 +254,31 @@ pub enum IncompleteCause {
 }
 
 impl Action {
-    /// A first instruction for the step, made only of what was observed.
-    pub fn instruction(&self) -> String {
-        match self {
+    /// A first instruction for the step, made only of what was observed. `None` if only the user
+    /// can say what to do.
+    pub fn instruction(&self) -> Option<String> {
+        Some(match self {
             Self::Checkpoint { label: Some(label) } => label.clone(),
             Self::Checkpoint { label: None } => "Checkpoint".into(),
-            Self::Click(click) => match &click.target {
-                Target::Accessibility {
-                    role,
-                    label: Some(label),
-                    ..
-                } => format!("Click “{}” ({})", label.text, role_name(role)),
-                Target::Accessibility { role, .. } => {
-                    format!("Click an unlabelled control ({})", role_name(role))
-                }
-                Target::Fallback { .. } => "Click a control that could not be identified".into(),
-            },
+            Self::Click(click) => format!("Click {}", click.target.describe()),
+            Self::Focus(focus) => format!("Move the focus to {}", focus.target.describe()),
+            Self::TextEntry(_) => return None,
+        })
+    }
+}
+
+impl Target {
+    fn describe(&self) -> String {
+        match self {
+            Self::Accessibility {
+                role,
+                label: Some(label),
+                ..
+            } => format!("“{}” ({})", label.text, role_name(role)),
+            Self::Accessibility { role, .. } => {
+                format!("an unlabelled control ({})", role_name(role))
+            }
+            Self::Fallback { .. } => "a control that could not be identified".into(),
         }
     }
 }
@@ -327,14 +360,57 @@ mod tests {
                 bounds: None,
             })
         };
+        let instruction = |label| control(label).instruction().unwrap();
         assert_eq!(
-            control(Some("Colour")).instruction(),
+            instruction(Some("Colour")),
             "Click “Colour” (pop up button)"
         );
         assert_eq!(
-            control(None).instruction(),
+            instruction(None),
             "Click an unlabelled control (pop up button)"
         );
+    }
+
+    #[test]
+    fn a_text_entry_says_where_and_has_no_room_for_what() {
+        let field = FocusedControl {
+            window: WindowContext {
+                app: Some("Fixture".into()),
+                title: Some("Fixture Controls".into()),
+            },
+            target: Target::Accessibility {
+                role: "AXTextField".into(),
+                label: None,
+                bounds: None,
+            },
+        };
+        let focus = Action::Focus(Box::new(field.clone())).instruction();
+        let expected = "Move the focus to an unlabelled control (text field)";
+        assert_eq!(focus.as_deref(), Some(expected));
+        let mut event = Event {
+            id: EventId(1),
+            at_ms: 5,
+            action: Action::TextEntry(Box::new(field)),
+            evidence: Vec::new(),
+            redacted: Vec::new(),
+        };
+        assert_eq!(event.action.instruction(), None);
+        assert_eq!(event.assets().count(), 0);
+        let json = serde_json::to_value(&event.action).unwrap();
+        let expected = serde_json::json!({
+            "kind": "textEntry",
+            "window": {"app": "Fixture", "title": "Fixture Controls"},
+            "target": {
+                "source": "accessibility",
+                "role": "AXTextField",
+                "label": null,
+                "bounds": null,
+            },
+        });
+        assert_eq!(json, expected);
+        event.redact_text(CapturedText::WindowTitle, None);
+        assert_eq!(event.text(CapturedText::WindowTitle), None);
+        assert_eq!(event.redacted, [CapturedText::WindowTitle]);
     }
 
     #[test]

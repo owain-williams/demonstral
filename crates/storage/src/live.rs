@@ -8,9 +8,9 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Chosen, Click, FinishedClick, Frame, Frames, Gate, Image, Incomplete, IncompleteCause,
-    Interruption, Interval, InvalidTransition, NoImage, NotRecording, PauseReason, Scope,
-    SessionAction, SessionState, Shot, SuspendReason, Target, WindowContext,
+    Action, Chosen, Click, FinishedClick, FocusedControl, Frame, Frames, Gate, Image, Incomplete,
+    IncompleteCause, Interruption, Interval, InvalidTransition, NoImage, NotRecording, PauseReason,
+    Scope, SessionAction, SessionState, Shot, SuspendReason, Target, WindowContext,
 };
 use demonstral_model::AssetId;
 use demonstral_policy::Surroundings;
@@ -39,6 +39,19 @@ pub struct Observation {
 pub struct Press {
     during: Interval,
     at_ms: u64,
+}
+
+/// The keyboard focus came to a control.
+#[derive(Debug)]
+pub struct FocusChange {
+    /// Taken from `LiveRecording::interval` before looking at anything.
+    pub during: Interval,
+    /// When the focus was last known to be elsewhere.
+    pub from: Instant,
+    /// When it was seen to be at this control.
+    pub at: Instant,
+    pub control: FocusedControl,
+    pub is_text_entry: bool,
 }
 
 /// Permission to take one screenshot.
@@ -94,6 +107,8 @@ struct Live {
     stretches: Vec<(u64, Option<u64>)>,
     frames: Frames,
     queue: VecDeque<Entry>,
+    /// Focus changes that wait until the click or press before them is finished.
+    focus: VecDeque<(u64, Action)>,
     steps: usize,
     problem: Option<String>,
 }
@@ -120,6 +135,7 @@ impl LiveRecording {
                 stretches: Vec::new(),
                 frames: Frames::default(),
                 queue: VecDeque::new(),
+                focus: VecDeque::new(),
                 steps: 0,
                 problem: None,
             }),
@@ -162,9 +178,12 @@ impl LiveRecording {
         Some(Press { during, at_ms })
     }
 
-    /// The last press was not in the recorded window, or did not become a click.
-    pub fn forget_press(&self) {
-        self.live().frames.forget_press();
+    /// The last press was not in the recorded window, or did not become a click. Returns whether
+    /// there is something to save.
+    pub fn forget_press(&self) -> bool {
+        let mut live = self.live();
+        live.frames.forget_press();
+        live.queue_focus()
     }
 
     /// The window was used at `at`, so what it shows from then on is no longer the result of the
@@ -318,6 +337,36 @@ impl LiveRecording {
         Ok(())
     }
 
+    /// Accepts a change of focus, or drops it like `offer` does. If a click explains it, only a
+    /// text entry is kept, and saved after that click. Otherwise it is an interaction of its
+    /// own, and ends the wait for the image from after the click before it. Returns whether there
+    /// is something to save.
+    pub fn offer_focus(&self, change: FocusChange) -> Result<bool, Refused> {
+        let (from_ms, at_ms) = (self.ms(change.from), self.ms(change.at));
+        let mut live = self.live();
+        live.gate
+            .admit(change.during)
+            .map_err(|NotRecording| Refused::NotRecording)?;
+        let is_explained = live.frames.explains_focus(from_ms, at_ms);
+        if is_explained && !change.is_text_entry {
+            return Ok(false);
+        }
+        if !is_explained {
+            let finished = live.frames.next_interaction(from_ms);
+            live.queue_click(finished);
+        }
+        live.require_room(at_ms)?;
+        let control = Box::new(change.control);
+        let action = if change.is_text_entry {
+            Action::TextEntry(control)
+        } else {
+            Action::Focus(control)
+        };
+        live.focus.push_back((at_ms, action));
+        live.queue_focus();
+        Ok(!live.queue.is_empty())
+    }
+
     /// Saves everything that is waiting, including what another call is saving now. After
     /// a stop, the session is ready for review when this returns. If saving fails, the
     /// recording ends as interrupted.
@@ -345,6 +394,7 @@ impl LiveRecording {
                     let interrupted = live.gate.apply(interrupt, 0);
                     debug_assert!(interrupted.is_ok());
                     live.queue.clear();
+                    live.focus.clear();
                     live.frames.end(NoImage::Stopped);
                     live.problem = Some(error.to_string());
                 }
@@ -389,19 +439,41 @@ impl Live {
             .map_err(|NotRecording| Refused::NotRecording)?;
         let finished = self.frames.next_interaction(at_ms);
         self.queue_click(finished);
-        if self.queue.len() >= QUEUE {
+        self.require_room(at_ms)
+    }
+
+    fn require_room(&mut self, at_ms: u64) -> Result<(), Refused> {
+        if self.queue.len() + self.focus.len() >= QUEUE {
             self.mark_incomplete(at_ms, at_ms, IncompleteCause::QueueFull);
             return Err(Refused::QueueFull);
         }
         Ok(())
     }
 
-    /// There is always room, because the click was admitted.
+    /// There is always room, because the click was admitted. Returns whether there is something
+    /// to save.
     fn queue_click(&mut self, finished: Option<FinishedClick>) -> bool {
         let is_finished = finished.is_some();
+        if let Some(click) = finished {
+            self.queue_focus_before(click.at_ms);
+            self.queue.push_back(Entry::Click(Box::new(click)));
+        }
+        self.queue_focus() || is_finished
+    }
+
+    /// Queues the focus changes that need not wait for a click any more. Returns whether there
+    /// was one.
+    fn queue_focus(&mut self) -> bool {
+        self.queue_focus_before(self.frames.unfinished().unwrap_or(u64::MAX))
+    }
+
+    fn queue_focus_before(&mut self, end_ms: u64) -> bool {
+        let waiting = self.focus.iter();
+        let count = waiting.take_while(|(at_ms, _)| *at_ms < end_ms).count();
+        let ready = self.focus.drain(..count);
         self.queue
-            .extend(finished.map(|click| Entry::Click(Box::new(click))));
-        is_finished
+            .extend(ready.map(|(at_ms, action)| Entry::Action(at_ms, action)));
+        count > 0
     }
 
     /// When the stretch that is still going on began.
@@ -1244,5 +1316,101 @@ mod tests {
         assert_eq!(journal.events.len(), QUEUE);
         assert!(matches!(journal.events[0].action, Action::Click(_)));
         assert_eq!(journal.incomplete[0].start_ms, 500);
+    }
+
+    impl Fixture {
+        /// Reports that the focus moved between these times.
+        fn focus(&self, from: u64, at: u64, is_text_entry: bool) -> Result<bool, Refused> {
+            self.live.offer_focus(FocusChange {
+                during: self.live.interval().unwrap(),
+                from: self.at(from),
+                at: self.at(at),
+                control: FocusedControl {
+                    window: WindowContext {
+                        app: Some("Fixture".into()),
+                        title: None,
+                    },
+                    target: Target::Accessibility {
+                        role: "AXTextField".into(),
+                        label: None,
+                        bounds: None,
+                    },
+                },
+                is_text_entry,
+            })
+        }
+
+        /// Stops at `at`, and returns the time and kind of every event.
+        fn kinds(&self, at: u64) -> Vec<(u64, &'static str)> {
+            self.live.stop(self.at(at)).unwrap();
+            self.live.save();
+            let events = self.open().journal.events.into_iter();
+            events
+                .map(|event| {
+                    let kind = match event.action {
+                        Action::Click(_) => "click",
+                        Action::Focus(_) => "focus",
+                        Action::TextEntry(_) => "text entry",
+                        Action::Checkpoint { .. } => "checkpoint",
+                    };
+                    (event.at_ms, kind)
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_text_entry_waits_for_the_click_that_led_to_it() {
+        let test = Fixture::new();
+        test.click(1000).unwrap();
+        assert_eq!(test.focus(950, 1100, true), Ok(false));
+        test.sample(1200, 1250, 4);
+        test.sample(1700, 1750, 4);
+        assert!(test.live.settle(test.at(2100)));
+        // A focus change that a click explains is left out, others are not.
+        test.click(3000).unwrap();
+        assert_eq!(test.focus(2950, 3100, false), Ok(false));
+        assert_eq!(test.focus(3600, 3700, false), Ok(true));
+        assert_eq!(test.focus(3700, 3800, true), Ok(true));
+        let expected = [
+            (1000, "click"),
+            (1100, "text entry"),
+            (3000, "click"),
+            (3700, "focus"),
+            (3800, "text entry"),
+        ];
+        assert_eq!(test.kinds(4000), expected);
+        let Action::Click(click) = &test.open().journal.events[0].action else {
+            unreachable!()
+        };
+        assert!(matches!(click.after, Image::Captured(_)));
+    }
+
+    #[test]
+    fn a_text_entry_waits_for_a_press_and_is_kept_if_that_was_no_click() {
+        let test = Fixture::new();
+        let press = test.live.press(test.at(1000), WINDOW).unwrap();
+        assert_eq!(test.focus(950, 1100, true), Ok(false));
+        test.release(press, 1200).unwrap();
+        test.live.pause(test.at(1300)).unwrap();
+        test.live.check(SAFE, test.at(1400));
+        test.live.resume(test.at(1400)).unwrap();
+        test.live.save();
+        test.live.press(test.at(2000), WINDOW).unwrap();
+        assert_eq!(test.focus(1950, 2100, true), Ok(false));
+        assert!(test.live.forget_press());
+        let expected = [(1000, "click"), (1100, "text entry"), (2100, "text entry")];
+        assert_eq!(test.kinds(3000), expected);
+    }
+
+    #[test]
+    fn a_text_entry_without_room_to_save_it_is_marked() {
+        let test = Fixture::new();
+        for at in 0..QUEUE as u64 {
+            test.focus(100 + at, 101 + at, true).unwrap();
+        }
+        assert_eq!(test.focus(1000, 1001, true), Err(Refused::QueueFull));
+        assert_eq!(test.kinds(2000).len(), QUEUE);
+        assert_eq!(test.open().journal.incomplete[0].start_ms, 1001);
     }
 }

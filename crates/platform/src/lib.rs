@@ -13,7 +13,7 @@ mod permissions;
 mod screenshot;
 mod windows;
 
-pub use guard::{Found, Guard, secure_input};
+pub use guard::{Focused, Found, Guard, secure_input};
 pub use mouse::{Handler, Input, Missed, Observer};
 pub use outline::Outline;
 pub use permissions::{Permission, is_granted, request};
@@ -23,12 +23,12 @@ pub use windows::{AppWindow, Frame, Window, app_windows, on_screen_windows};
 /// Whether this build can capture what the user does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureSupport {
-    /// Clicks with screenshots, and no other interaction.
-    Clicks,
+    /// Clicks with screenshots, and where the keyboard focus goes. No other interaction.
+    ClicksAndFocus,
 }
 
 pub fn capture_support() -> CaptureSupport {
-    CaptureSupport::Clicks
+    CaptureSupport::ClicksAndFocus
 }
 
 #[cfg(test)]

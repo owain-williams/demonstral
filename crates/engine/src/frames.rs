@@ -20,6 +20,8 @@ pub const MOST_FRAMES: usize = 3;
 const BEFORE: u64 = 1000;
 /// How long an interaction may take to show its result.
 const SETTLE: u64 = 2000;
+/// How soon after a click the keyboard focus moves if the click moved it.
+const FOCUS_FOLLOWS: u64 = 500;
 /// How long after a frame it is certain that a click made before it has been reported, unless
 /// it is known to be waiting. Covers the time until a failing observer is noticed.
 const REPORTED: u64 = 250;
@@ -173,6 +175,28 @@ impl Frames {
             },
         };
         Some(awaiting.finish(after))
+    }
+
+    /// The time of the oldest press or click that is not finished. Whatever comes after it has
+    /// to wait for it, so that everything is saved in order.
+    pub fn unfinished(&self) -> Option<u64> {
+        let pressed = self.pressed.as_ref();
+        let awaiting = self.awaiting.as_ref().map(|click| &click.pressed);
+        pressed.into_iter().chain(awaiting).map(|p| p.at_ms).min()
+    }
+
+    /// Whether a click or press explains that the focus moved, some time after `from_ms` and
+    /// before `at_ms`. If not, it is an interaction of its own.
+    pub fn explains_focus(&self, from_ms: u64, at_ms: u64) -> bool {
+        let explains = |pressed: &Pressed, released_ms: u64| {
+            pressed.at_ms <= at_ms && from_ms <= released_ms + FOCUS_FOLLOWS
+        };
+        let is_pressed = self.pressed.as_ref();
+        is_pressed.is_some_and(|pressed| explains(pressed, at_ms))
+            || self
+                .awaiting
+                .as_ref()
+                .is_some_and(|click| explains(&click.pressed, click.released_ms))
     }
 
     /// Interactions may have been missed from `from_ms` on.

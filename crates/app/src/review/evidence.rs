@@ -69,7 +69,7 @@ impl Fact {
 /// What was observed. Images are described separately.
 pub fn facts(event: &Event) -> Vec<Fact> {
     let time = Fact::trace_data("Recorded at", ui::format_moment(event.at_ms));
-    let click = match &event.action {
+    let (action, target) = match &event.action {
         Action::Checkpoint { .. } => {
             let label = CapturedText::Label;
             return vec![
@@ -78,17 +78,19 @@ pub fn facts(event: &Event) -> Vec<Fact> {
                 Fact::captured("Label", event, label, "No label", str::to_owned),
             ];
         }
-        Action::Click(click) => click,
+        Action::Click(click) => ("Click", &click.target),
+        Action::Focus(focus) => ("Focus change", &focus.target),
+        Action::TextEntry(field) => ("Text entry", &field.target),
     };
     let app = CapturedText::App;
     let title = CapturedText::WindowTitle;
     let mut facts = vec![
-        Fact::text("Action", "Click"),
+        Fact::text("Action", action),
         time,
         Fact::captured("App", event, app, "Not available", str::to_owned),
         Fact::captured("Window", event, title, "Untitled window", str::to_owned),
     ];
-    match &click.target {
+    match target {
         Target::Accessibility {
             role,
             label,
@@ -140,13 +142,48 @@ pub fn facts(event: &Event) -> Vec<Fact> {
             ));
         }
     }
+    if matches!(event.action, Action::TextEntry(_)) {
+        facts.push(Fact::text(
+            "Typed text",
+            "Not recorded, and it is unknown whether there was any. Images of other steps can \
+             show it.",
+        ));
+    }
     facts
 }
 
+/// What stands in for the instruction of a step where text was entered, until the user writes
+/// one.
+pub fn text_entry(event: Option<&Event>) -> String {
+    let label = CapturedText::Label;
+    let label = match event {
+        Some(event) => match event.text(label) {
+            Some(text) => format!("“{text}”"),
+            None if event.redacted.contains(&label) => "label removed".into(),
+            None => "label unavailable".into(),
+        },
+        None => "label unavailable".into(),
+    };
+    format!("Text entry: needs your input ({label})")
+}
+
+/// Why an event has no images, if it is of a kind that never has any.
+pub fn no_images(event: &Event) -> Option<&'static str> {
+    match event.action {
+        Action::Click(_) => None,
+        Action::Checkpoint { .. } => Some("No image is recorded for a checkpoint."),
+        Action::Focus(_) => Some("No image is recorded for a change of focus."),
+        Action::TextEntry(_) => {
+            Some("No image is recorded for a text entry, because it could show what was typed.")
+        }
+    }
+}
+
+/// What was clicked.
 pub fn target(event: &Event) -> Option<&Target> {
     match &event.action {
         Action::Click(click) => Some(&click.target),
-        Action::Checkpoint { .. } => None,
+        Action::Checkpoint { .. } | Action::Focus(_) | Action::TextEntry(_) => None,
     }
 }
 
@@ -252,7 +289,8 @@ pub fn covered(
 #[cfg(test)]
 mod tests {
     use demonstral_engine::{
-        Bounds, Click, Label, Mapping, NoImage, Point, Scope, ScreenPoint, WindowContext,
+        Bounds, Click, FocusedControl, Label, Mapping, NoImage, Point, Scope, ScreenPoint,
+        WindowContext,
     };
     use demonstral_model::{AssetId, EventId};
 
@@ -337,6 +375,40 @@ mod tests {
         assert_eq!(fact("App").captured, None);
         assert_eq!(fact("Window").captured, Some(CapturedText::WindowTitle));
         assert_eq!(fact("Target").captured, None);
+    }
+
+    #[test]
+    fn a_text_entry_names_the_field_and_says_what_is_not_known() {
+        let field = |label: Option<&str>| {
+            let mut event = event(Target::Accessibility {
+                role: "AXTextField".into(),
+                label: label.map(|text| Label {
+                    text: text.into(),
+                    source: Some(LabelSource::Description),
+                }),
+                bounds: None,
+            });
+            if let Action::Click(click) = event.action {
+                event.action = Action::TextEntry(Box::new(FocusedControl {
+                    window: click.window,
+                    target: click.target,
+                }));
+            }
+            event
+        };
+        let mut note = field(Some("Note"));
+        let facts = facts(&note);
+        let value = |wanted| &facts.iter().find(|fact| fact.name == wanted).unwrap().value;
+        assert_eq!(value("Action"), "Text entry");
+        assert_eq!(value("Label"), "“Note” (from its description)");
+        assert!(value("Typed text").starts_with("Not recorded"));
+        let placeholder = |event: &Event| text_entry(Some(event));
+        let expected = "Text entry: needs your input (“Note”)";
+        assert_eq!(placeholder(&note), expected);
+        let expected = "Text entry: needs your input (label unavailable)";
+        assert_eq!(placeholder(&field(None)), expected);
+        note.redact_text(CapturedText::Label, None);
+        assert!(placeholder(&note).ends_with("(label removed)"));
     }
 
     #[test]

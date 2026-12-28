@@ -10,9 +10,9 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Bounds, CapturedText, Click, Image, Incomplete, IncompleteCause, Label, LabelSource,
-    Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction,
-    SessionState, Shot, Target, WindowContext,
+    Action, Bounds, CapturedText, Click, FocusedControl, Image, Incomplete, IncompleteCause, Label,
+    LabelSource, Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck,
+    SessionAction, SessionState, Shot, Target, WindowContext,
 };
 use demonstral_model::{ApprovalGate, Decision, Workflow};
 use demonstral_storage::Recording;
@@ -437,10 +437,95 @@ fn unknown_and_missing_things_are_named() {
     assert_eq!(recording["apps"], serde_json::json!(["Fixture"]));
     for part in [
         "success criterion",
-        "Some clicks can be missing",
+        "Some clicks or text entries can be missing",
         "suspended",
     ] {
         assert!(markdown.contains(part), "{part}");
+    }
+}
+
+/// 1: the focus moves to a button. 2: a field with a label. 3: a field without one.
+fn typing() -> Fixture {
+    Fixture::new(|recording| {
+        let control = |role: &str, label: Option<&str>| {
+            let Target::Accessibility { label, bounds, .. } = button(label) else {
+                unreachable!()
+            };
+            Box::new(FocusedControl {
+                window: WindowContext {
+                    app: Some("Fixture".into()),
+                    title: Some(TITLE.into()),
+                },
+                target: Target::Accessibility {
+                    role: role.into(),
+                    label,
+                    bounds,
+                },
+            })
+        };
+        let actions = [
+            Action::Focus(control("AXButton", Some("Approve"))),
+            Action::TextEntry(control("AXTextField", Some("Note"))),
+            Action::TextEntry(control("AXTextField", None)),
+        ];
+        for (action, at_ms) in actions.into_iter().zip([1000, 2000, 3000]) {
+            recording.append(at_ms, action, vec![]).unwrap();
+        }
+    })
+}
+
+#[test]
+fn a_text_entry_blocks_the_export_until_a_person_explains_it() {
+    let fixture = typing();
+    fixture.edit(|workflow| {
+        workflow.set_goal("A note is written");
+        for index in 0..3 {
+            let step = &workflow.steps()[index];
+            let (id, is_text_entry) = (step.id, step.is_text_entry());
+            let decided = workflow.decide(id, Decision::Reviewed);
+            assert_eq!(decided.is_err(), is_text_entry);
+        }
+    });
+    let Err(Error::Remaining(remaining)) = fixture.export("bundle") else {
+        panic!("exported");
+    };
+    assert!(remaining.contains(&Requirement::TextEntries));
+    assert!(fixture.beside().is_empty());
+
+    fixture.edit(|workflow| {
+        let ids = [1, 2].map(|index| workflow.steps()[index].id);
+        workflow.edit_step(ids[0], |step| {
+            step.instruction = "Enter the reason for the visit".into();
+        });
+        workflow.decide(ids[1], Decision::Excluded).unwrap();
+    });
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    assert!(!has(&bundle, TITLE) && !has(&bundle, "step-003"));
+    let workflow = json(&bundle, "workflow.json");
+    let [focus, entry] = &workflow["steps"].as_array().unwrap()[..] else {
+        panic!("{workflow}");
+    };
+    assert_eq!(focus["actions"][0]["kind"], "focus-change");
+    assert_eq!(focus["instruction"]["source"], "human-reviewed");
+    assert_eq!(focus["evidence"]["before"]["reason"], "focus-change");
+    let action = &entry["actions"][0];
+    assert_eq!(action["kind"], "text-entry");
+    assert_eq!(action["typedText"], "not-recorded");
+    assert_eq!(action["target"]["label"]["text"], "Note");
+    assert_eq!(entry["instruction"]["source"], "human-authored");
+    assert_eq!(entry["evidence"]["after"]["reason"], "text-entry");
+    let apps = &json(&bundle, "manifest.json")["recording"]["apps"];
+    assert_eq!(*apps, serde_json::json!(["Fixture"]));
+    let markdown = markdown(&bundle);
+    for part in [
+        "- **Instruction (human-authored):** Enter the reason for the visit",
+        "Text entry, typed text not recorded, in",
+        "Keyboard focus moved to",
+        "What was typed was not recorded, and it is unknown whether anything was.",
+    ] {
+        assert!(markdown.contains(part), "{part}\n{markdown}");
     }
 }
 
