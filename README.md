@@ -189,13 +189,13 @@ In the step list, Up, Down, Home and End select a step, and Option with Up or Do
 Below the text of a step are the controls that change the guide without changing what was recorded. Each step keeps showing its recorded position, which is the number of its event in the recording, and the journal stays as it is.
 
 - **Move** a step up or down, wherever it was recorded.
-- **Combine** a step with the one before or after it. The result has the ID of the first, the text and approval gates of both and all their events, and shows the first image from before and the last from after. A recorded step and a human-authored one cannot be combined, because what a person added would then look as if it had been recorded. A text entry can be combined only once you have written what to enter.
+- **Combine** a step with the one before or after it. The result has the ID of the first, the text, branch notes and approval gates of both and all their events, and shows the first image from before and the last from after. A recorded step and a human-authored one cannot be combined, because what a person added would then look as if it had been recorded. A text entry can be combined only once you have written what to enter.
 - **Split** a step before any of its events but the first. Both parts get new IDs. The text, branch notes and an approval gate stay with the first part, and the outcomes go to the second, so check both. If there is a text entry in the second part, you have to write its instruction again.
 - **Add** a step after the selected one, such as for something done with the keyboard. It is always labelled human-authored and has no captured evidence.
 
 The steps this affects need review again, except that an excluded step stays excluded when it is moved. Moving affects only the step that is moved. No step ID is ever used again, also after an undo.
 
-**Undo** (Command-Z) reverses edits of text, workflow details, branch notes and gates, combining, splitting, moving, adding and excluding, back to when the demonstration was opened. A step whose content or place this changes needs review again, unless it is excluded. Marking a step as reviewed is not part of it. There is no redo. While you are marking areas or replacing a text to redact it, undo is not available.
+**Undo** (Command-Z) reverses edits of the goal, workflow details, text, branch notes and gates, combining, splitting, moving, adding and excluding, back to when the demonstration was opened. A step whose content or place this changes needs review again, unless it is excluded. Marking a step as reviewed is not part of it. There is no redo. While you are marking areas or replacing a text to redact it, undo is not available.
 
 Undo never reverses a redaction or a deletion. What they removed is taken out of the earlier versions as well, so some changes cannot be undone afterwards: after deleting a step, nothing from before it was last combined or split; after redacting a text, no version of what you wrote that has the text or about half of it or more.
 

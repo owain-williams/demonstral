@@ -163,7 +163,8 @@ impl Review {
                 .into_iter()
                 .find(|field| editor.input(*field).focus_handle(cx).is_focused(window))
         });
-        let entry = self.focused_entry(window, cx);
+        let place = self.focused_place(window, cx);
+        let details = self.session.workflow.details().clone();
         let selected = self.selected().map(|(index, step)| (index, step.id));
         let Session {
             history, workflow, ..
@@ -180,7 +181,13 @@ impl Review {
                 let index = selected.map_or(0, |(index, _)| index);
                 Some(steps.get(index).or(steps.last())?.id)
             });
-        self.show_workflow_texts_again(cx);
+        self.show_goal_again(cx);
+        // Otherwise the fields stay, with any entry that is still blank.
+        if *self.session.workflow.details() != details {
+            self.show_details_again(cx);
+            // What changes should be seen.
+            self.details.is_open = true;
+        }
         if let Some(show) = show {
             self.show_changed(show, cx);
         }
@@ -189,10 +196,10 @@ impl Review {
             let has_gate = |(_, step): (usize, &Step)| step.authored().approval_gate.is_some();
             !is_of_gate || self.selected().is_some_and(has_gate)
         });
-        let entry = entry.and_then(|entry| self.focus_of_entry(&entry, cx));
+        let place = place.and_then(|place| self.focus_of_place(place, cx));
         let focus = match (&self.editor, field) {
             _ if is_in_goal => self.goal.focus_handle(cx),
-            _ if let Some(entry) = entry.clone() => entry,
+            _ if let Some(place) = place => place,
             (Some(editor), Some(field)) => editor.input(field).focus_handle(cx),
             _ if self.is_export_open() => self.export.focus().clone(),
             // For using it again.
@@ -372,8 +379,8 @@ impl Review {
             .child(if step.source_events.len() > 1 {
                 note(
                     "split-note",
-                    "Splitting leaves the text with the first part and the outcomes with the \
-                     second. Check both.",
+                    "Splitting leaves the text and branch notes with the first part and the outcomes \
+                     with the second. Check both.",
                 )
             } else {
                 note(

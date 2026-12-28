@@ -357,17 +357,20 @@ impl Review {
 
     /// Fills every text field again after a redaction changed what the user wrote.
     fn show_written_again(&mut self, cx: &mut Context<Self>) {
-        self.show_workflow_texts_again(cx);
+        self.show_goal_again(cx);
+        self.show_details_again(cx);
         if let Some(editor) = &self.editor {
             self.edit_fields_of(editor.step, cx);
         }
     }
 
-    /// The goal and the workflow details.
-    fn show_workflow_texts_again(&mut self, cx: &mut Context<Self>) {
-        (self.goal, self._goal_edits) = Self::goal_input(&self.session, cx);
+    fn show_details_again(&mut self, cx: &mut Context<Self>) {
         let details = self.session.workflow.details();
         self.details = Details::new(details, self.details.is_open, cx);
+    }
+
+    fn show_goal_again(&mut self, cx: &mut Context<Self>) {
+        (self.goal, self._goal_edits) = Self::goal_input(&self.session, cx);
     }
 
     pub fn session(&self) -> &Session {

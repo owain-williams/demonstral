@@ -44,11 +44,11 @@ struct Change {
     before: Version,
 }
 
-/// Versions share the steps in which they do not differ.
+/// Versions share the details and the steps in which they do not differ.
 #[derive(Clone, Debug)]
 struct Version {
     goal: Option<String>,
-    details: Details,
+    details: Arc<Details>,
     steps: Vec<Arc<Step>>,
 }
 
@@ -177,7 +177,7 @@ impl History {
         });
         workflow.steps = steps.collect();
         workflow.goal = before.goal;
-        workflow.details = before.details;
+        workflow.details = Arc::unwrap_or_clone(before.details);
         workflow.count(true);
         Some(step)
     }
@@ -206,7 +206,8 @@ impl History {
     ) {
         let events: HashSet<_> = events.iter().collect();
         let mut goal = workflow.goal.clone();
-        let mut details = workflow.details.clone();
+        // The next later version, and what that was made from.
+        let mut details = (None, Arc::new(workflow.details.clone()));
         // The next later version of each step, and what that was made from.
         let mut later: HashMap<StepId, (Option<Arc<Step>>, Arc<Step>)> = workflow
             .steps
@@ -223,8 +224,12 @@ impl History {
                 }
             }
             goal.clone_from(&before.goal);
-            before.details.rewrite_earlier(&rewrite, &is_part, &details);
-            details.clone_from(&before.details);
+            if !matches!(&details.0, Some(original) if Arc::ptr_eq(original, &before.details)) {
+                let mut new = Details::clone(&before.details);
+                new.rewrite_earlier(&rewrite, &is_part, &details.1);
+                details = (Some(before.details.clone()), Arc::new(new));
+            }
+            before.details = details.1.clone();
             for step in &mut before.steps {
                 let known = later.get(&step.id);
                 if let Some((Some(original), done)) = known
@@ -265,9 +270,14 @@ impl History {
     }
 
     fn version(&self, workflow: &Workflow) -> Version {
-        let last = self.changes.last().into_iter();
+        let last = self.changes.last().map(|change| &change.before);
+        let details = match last {
+            Some(last) if *last.details == workflow.details => last.details.clone(),
+            _ => Arc::new(workflow.details.clone()),
+        };
         let known: HashMap<_, _> = last
-            .flat_map(|change| &change.before.steps)
+            .into_iter()
+            .flat_map(|version| &version.steps)
             .map(|step| (step.id, step))
             .collect();
         let steps = workflow.steps.iter().map(|step| match known.get(&step.id) {
@@ -276,7 +286,7 @@ impl History {
         });
         Version {
             goal: workflow.goal.clone(),
-            details: workflow.details.clone(),
+            details,
             steps: steps.collect(),
         }
     }
@@ -649,6 +659,97 @@ mod tests {
         assert_eq!(history.undo(&mut workflow), None);
     }
 
+    fn note(condition: &str, outcome: &str) -> BranchNote {
+        BranchNote {
+            condition: condition.into(),
+            outcome: outcome.into(),
+        }
+    }
+
+    #[test]
+    fn combining_and_splitting_keep_every_branch_note() {
+        let (mut workflow, id) = reviewed();
+        let (late, full) = (note("It is late", "Wait"), note("It is full", "Stop"));
+        workflow.edit_step(id[0], |step| step.branch_notes = vec![late.clone()]);
+        workflow.edit_step(id[1], |step| {
+            step.branch_notes = vec![late.clone(), full.clone()];
+        });
+        workflow.combine(id[0], id[1]).unwrap();
+        let notes = |workflow: &Workflow, id| {
+            let step: &Step = workflow.step(id).unwrap();
+            step.authored().branch_notes.clone()
+        };
+        assert_eq!(notes(&workflow, id[0]), [late.clone(), full.clone()]);
+        let [first, second] = workflow.split(id[0], e(2), Some("Do 2".into())).unwrap();
+        assert_eq!(notes(&workflow, first), [late, full]);
+        assert_eq!(notes(&workflow, second), []);
+    }
+
+    #[test]
+    fn details_and_branch_notes_can_be_undone_but_never_bring_back_what_was_redacted() {
+        let (mut workflow, id) = reviewed();
+        let mut history = History::default();
+        let ask = |history: &mut History, workflow: &mut Workflow, questions: &[&str]| {
+            history.change(workflow, Kind::Edit, None, |workflow| {
+                workflow.edit_details(|details| {
+                    details.questions = questions.iter().map(|text| text.to_string()).collect();
+                })
+            });
+        };
+        let trigger = |history: &mut History, workflow: &mut Workflow, text: &str| {
+            history.change(workflow, Kind::Edit, None, |workflow| {
+                workflow.edit_details(|details| details.trigger = Some(text.into()))
+            });
+        };
+        ask(&mut history, &mut workflow, &["Why?"]);
+        ask(&mut history, &mut workflow, &["Why?", "Is Zanzi"]);
+        ask(&mut history, &mut workflow, &["Why?", "Is Zanzibar far?"]);
+        ask(&mut history, &mut workflow, &["Why?"]);
+        trigger(&mut history, &mut workflow, "To Zanzi");
+        trigger(&mut history, &mut workflow, "To Zanzibar");
+        for notes in [
+            vec![note("In Zanzi", "Wait")],
+            vec![note("In Zanzibar", "Wait")],
+            vec![note("In Zanzib", "Wait"), note("Late", "Stop")],
+            vec![],
+        ] {
+            history.change(&mut workflow, Kind::Edit, Some(id[0]), |workflow| {
+                workflow.edit_step(id[0], |step| step.branch_notes = notes)
+            });
+        }
+
+        let rewrite = |text: &str| {
+            text.contains("Zanzibar")
+                .then(|| text.replace("Zanzibar", "X"))
+        };
+        workflow.redact(&[], rewrite);
+        history.redact(&workflow, &[], rewrite, |text| text.contains("Zanz"));
+        assert!(!all(&history).contains("Zanz"), "{history:?}");
+        assert_eq!(workflow.details().trigger.as_deref(), Some("To X"));
+
+        let notes = |workflow: &Workflow| {
+            let step = workflow.step(id[0]).unwrap();
+            step.authored().branch_notes.clone()
+        };
+        history.undo(&mut workflow);
+        assert_eq!(notes(&workflow), [note("", "Wait"), note("Late", "Stop")]);
+        history.undo(&mut workflow);
+        assert_eq!(notes(&workflow), [note("In X", "Wait")]);
+        history.undo(&mut workflow);
+        assert_eq!(notes(&workflow), []);
+        // The unfinished version is the same as the finished one now.
+        history.undo(&mut workflow);
+        assert_eq!(workflow.details().trigger, None);
+        assert_eq!(workflow.details().questions, ["Why?"]);
+        history.undo(&mut workflow);
+        assert_eq!(workflow.details().questions, ["Why?", "Is X far?"]);
+        history.undo(&mut workflow);
+        assert_eq!(workflow.details().questions, ["Why?"]);
+        history.undo(&mut workflow);
+        assert_eq!(*workflow.details(), Details::default());
+        assert_eq!(history.undo(&mut workflow), None);
+    }
+
     #[test]
     fn a_text_entry_stays_open_through_combining_and_splitting() {
         let mut workflow = Workflow::default();
@@ -676,82 +777,5 @@ mod tests {
         assert_eq!(first.authored().instruction, "Click 1. Enter step-002");
         assert!(workflow.step(second).unwrap().needs_input());
         assert!(workflow.remaining().contains(&Requirement::TextEntries));
-    }
-
-    #[test]
-    fn details_and_branch_notes_are_undone_and_lose_what_was_redacted() {
-        let (mut workflow, id) = reviewed();
-        let mut history = History::default();
-        let write = |history: &mut History, workflow: &mut Workflow, texts: &[&str]| {
-            let texts: Vec<_> = texts.iter().map(|text| text.to_string()).collect();
-            history.change(workflow, Kind::Edit, None, |workflow| {
-                workflow.edit_details(|details| {
-                    details.trigger = texts.last().cloned();
-                    details.questions.clone_from(&texts);
-                })
-            });
-            history.change(workflow, Kind::Edit, Some(id[0]), |workflow| {
-                workflow.edit_step(id[0], |step| {
-                    let notes = texts.iter().map(|text| BranchNote {
-                        condition: text.clone(),
-                        outcome: "Wait".into(),
-                    });
-                    step.branch_notes = notes.collect();
-                })
-            });
-        };
-        // Saved with a pause while the secret was being typed, in lists of different lengths.
-        for texts in [
-            &["Why?", "Zanzi"][..],
-            &["Why?", "Zanzibar"],
-            &["Zanzibar?"],
-        ] {
-            write(&mut history, &mut workflow, texts);
-        }
-        write(&mut history, &mut workflow, &["Other"]);
-
-        let rewrite = |text: &str| {
-            text.contains("Zanzibar")
-                .then(|| text.replace("Zanzibar", "X"))
-        };
-        workflow.redact(&[], rewrite);
-        history.redact(&workflow, &[], rewrite, |text| text.contains("Zanz"));
-        assert!(!all(&history).contains("Zanz"), "{history:?}");
-
-        let written = |workflow: &Workflow| {
-            let step = workflow.step(id[0]).unwrap();
-            let notes = step.authored().branch_notes.iter();
-            let notes: Vec<_> = notes.map(|note| note.condition.clone()).collect();
-            (workflow.details().questions.clone(), notes)
-        };
-        assert_eq!(written(&workflow).0, ["Other"]);
-        history.undo(&mut workflow);
-        assert_eq!(
-            written(&workflow),
-            (vec!["Other".into()], vec!["X?".into()])
-        );
-        history.undo(&mut workflow);
-        assert_eq!(written(&workflow).0, ["X?"]);
-        while history.undo(&mut workflow).is_some() {}
-        assert_eq!(written(&workflow), (vec![], vec![]));
-        assert_eq!(workflow.details().trigger, None);
-    }
-
-    #[test]
-    fn combining_keeps_the_branch_notes_of_both() {
-        let (mut workflow, id) = reviewed();
-        for id in &id[..2] {
-            workflow.edit_step(*id, |step| {
-                step.branch_notes.push(BranchNote {
-                    condition: id.to_string(),
-                    outcome: "Wait".into(),
-                });
-            });
-        }
-        workflow.combine(id[0], id[1]).unwrap();
-        let [first, second] = workflow.split(id[0], e(2), Some("Do 2".into())).unwrap();
-        let notes = |id| &workflow.step(id).unwrap().authored().branch_notes;
-        assert_eq!(notes(first).len(), 2);
-        assert_eq!(notes(second).len(), 0);
     }
 }

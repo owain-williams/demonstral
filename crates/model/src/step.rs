@@ -346,6 +346,12 @@ impl Authored {
         };
         let both =
             |first: String, second: String| either(text(&first), text(&second)).unwrap_or_default();
+        let mut branch_notes = self.branch_notes;
+        for note in next.branch_notes {
+            if !branch_notes.contains(&note) {
+                branch_notes.push(note);
+            }
+        }
         Self {
             title: either(self.title, next.title),
             // Also if they are the same: then it was done twice.
@@ -360,7 +366,7 @@ impl Authored {
                 }),
                 (first, second) => first.or(second),
             },
-            branch_notes: [self.branch_notes, next.branch_notes].concat(),
+            branch_notes,
         }
     }
 

@@ -128,14 +128,6 @@ pub(super) struct List {
     add_focus: FocusHandle,
 }
 
-/// Where a field is.
-pub(super) struct Entry {
-    /// The index in `Details::lists`. `None` for the branch notes of the step.
-    detail: Option<usize>,
-    row: usize,
-    input: usize,
-}
-
 /// The fields of one entry.
 struct Row {
     inputs: Vec<Entity<TextInput>>,
@@ -185,18 +177,20 @@ impl List {
 }
 
 impl Row {
-    /// One field for each name and text.
+    /// One field for each name and text. `on_edit` gets the index of the field.
     fn new<'a>(
         fields: impl IntoIterator<Item = (String, &'a str)>,
-        on_edit: impl Fn(&mut Review, &mut Context<Review>) + Clone + 'static,
+        on_edit: impl Fn(&mut Review, usize, &mut Context<Review>) + Clone + 'static,
         cx: &mut Context<Review>,
     ) -> Self {
         let mut inputs = Vec::new();
         let mut edits = Vec::new();
-        for (name, text) in fields {
+        for (index, (name, text)) in fields.into_iter().enumerate() {
             let input = cx.new(|cx| TextInput::wrapped(name, text, cx));
             let on_edit = on_edit.clone();
-            edits.push(cx.subscribe(&input, move |this, _, _: &Edited, cx| on_edit(this, cx)));
+            edits.push(cx.subscribe(&input, move |this, _, _: &Edited, cx| {
+                on_edit(this, index, cx);
+            }));
             inputs.push(input);
         }
         Self {
@@ -220,7 +214,7 @@ fn detail_row(detail: Detail, number: usize, text: &str, cx: &mut Context<Review
     };
     Row::new(
         [(name, text)],
-        move |this, cx| this.write_detail(detail, Kind::Typing(detail.label()), cx),
+        move |this, _, cx| this.write_detail(detail, Kind::Typing(detail.label()), cx),
         cx,
     )
 }
@@ -255,11 +249,11 @@ fn note_names(number: usize) -> Vec<String> {
 fn note_row(step: StepId, number: usize, note: &BranchNote, cx: &mut Context<Review>) -> Row {
     let texts = [&*note.condition, &note.outcome];
     let fields = note_names(number).into_iter().zip(texts);
-    Row::new(
-        fields,
-        move |this, cx| this.write_notes(step, Kind::Typing("branch notes"), cx),
-        cx,
-    )
+    let on_edit = move |this: &mut Review, index: usize, cx: &mut Context<Review>| {
+        let kind = Kind::Typing(["branch-if", "branch-then"][index]);
+        this.write_notes(step, kind, cx);
+    };
+    Row::new(fields, on_edit, cx)
 }
 
 /// The fields for the branch notes of a step.
@@ -270,7 +264,61 @@ pub(super) fn note_list(step: &model::Step, cx: &mut Context<Review>) -> List {
     List::new(rows, cx)
 }
 
+/// A field that is found again after all of them were made anew.
+#[derive(Clone, Copy)]
+pub(super) enum Place {
+    Detail { detail: Detail, row: usize },
+    Note { row: usize, input: usize },
+}
+
+impl List {
+    /// The entry and the field in it that has the focus.
+    fn focused(&self, window: &Window, cx: &Context<Review>) -> Option<(usize, usize)> {
+        self.rows.iter().enumerate().find_map(|(row, entry)| {
+            let mut inputs = entry.inputs.iter();
+            let input = inputs.position(|input| input.focus_handle(cx).is_focused(window))?;
+            Some((row, input))
+        })
+    }
+
+    /// A field, or the button to add one if it is gone.
+    fn focus_of(&self, row: usize, input: usize, cx: &Context<Review>) -> FocusHandle {
+        match self.rows.get(row) {
+            Some(row) => row.inputs[input].focus_handle(cx),
+            None => self.add_focus.clone(),
+        }
+    }
+}
+
 impl Review {
+    /// The detail or branch note in which the user is typing.
+    pub(super) fn focused_place(&self, window: &Window, cx: &Context<Self>) -> Option<Place> {
+        let note = || {
+            let (row, input) = self.editor.as_ref()?.notes.focused(window, cx)?;
+            Some(Place::Note { row, input })
+        };
+        let mut details = Detail::ALL.into_iter().zip(&self.details.lists);
+        details
+            .find_map(|(detail, list)| {
+                let (row, _) = list.focused(window, cx)?;
+                Some(Place::Detail { detail, row })
+            })
+            .or_else(note)
+    }
+
+    pub(super) fn focus_of_place(&self, place: Place, cx: &Context<Self>) -> Option<FocusHandle> {
+        match place {
+            Place::Detail { detail, row } => {
+                let list = &self.details.lists[detail as usize];
+                Some(list.focus_of(row, 0, cx))
+            }
+            Place::Note { row, input } => {
+                let editor = self.editor.as_ref()?;
+                Some(editor.notes.focus_of(row, input, cx))
+            }
+        }
+    }
+
     fn write_detail(&mut self, detail: Detail, kind: Kind, cx: &mut Context<Self>) {
         let texts = self.details.lists[detail as usize].texts(cx).concat();
         let Session {
@@ -297,30 +345,6 @@ impl Review {
         });
         let notes = notes.collect();
         self.edit(step, kind, |step| step.branch_notes = notes, cx);
-    }
-
-    /// Which field of the workflow details or the branch notes has the focus.
-    pub(super) fn focused_entry(&self, window: &Window, cx: &Context<Self>) -> Option<Entry> {
-        let details = self.details.lists.iter().enumerate();
-        let notes = self.editor.iter().map(|editor| (None, &editor.notes));
-        let mut lists = details.map(|(at, list)| (Some(at), list)).chain(notes);
-        lists.find_map(|(detail, list)| {
-            list.rows.iter().enumerate().find_map(|(row, fields)| {
-                let mut inputs = fields.inputs.iter();
-                let input = inputs.position(|input| input.focus_handle(cx).is_focused(window))?;
-                Some(Entry { detail, row, input })
-            })
-        })
-    }
-
-    /// The same field after they were made anew, or the button to add one if it is gone.
-    pub(super) fn focus_of_entry(&self, entry: &Entry, cx: &Context<Self>) -> Option<FocusHandle> {
-        let list = match entry.detail {
-            Some(detail) => &self.details.lists[detail],
-            None => &self.editor.as_ref()?.notes,
-        };
-        let input = list.rows.get(entry.row).map(|row| &row.inputs[entry.input]);
-        Some(input.map_or_else(|| list.add_focus.clone(), |input| input.focus_handle(cx)))
     }
 
     fn written_details(&self) -> usize {
@@ -407,9 +431,8 @@ impl Review {
             parts.push(remove_part(row, entry, index, remove, cx));
         }
         let add = cx.listener(move |this: &mut Self, _, window, cx| {
-            let number = this.details.lists[detail as usize].rows.len() + 1;
-            // Each entry is undone by itself.
             this.session.history.end_typing();
+            let number = this.details.lists[detail as usize].rows.len() + 1;
             let row = detail_row(detail, number, "", cx);
             this.details.lists[detail as usize].add(row, window, cx);
         });
@@ -453,10 +476,10 @@ impl Review {
             parts.push(remove_part(row, ENTRY, index, remove, cx));
         }
         let add = cx.listener(|this: &mut Self, _, window, cx| {
-            this.session.history.end_typing();
             let Some(editor) = &mut this.editor else {
                 return;
             };
+            this.session.history.end_typing();
             let number = editor.notes.rows.len() + 1;
             let row = note_row(editor.step, number, &BranchNote::default(), cx);
             editor.notes.add(row, window, cx);

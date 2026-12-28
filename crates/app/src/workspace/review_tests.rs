@@ -1944,7 +1944,7 @@ fn a_text_entry_cannot_be_hidden_by_regrouping(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn workflow_details_and_branch_notes_can_be_undone(cx: &mut TestAppContext) {
+fn each_workflow_detail_is_undone_by_itself(cx: &mut TestAppContext) {
     let fixture = Fixture::three_clicks();
     let (_, cx) = fixture.open(cx);
     cx.simulate_resize(size(px(1280.), px(5000.)));
@@ -1979,4 +1979,48 @@ fn workflow_details_and_branch_notes_can_be_undone(cx: &mut TestAppContext) {
     wait_for_save(cx);
     assert!(fixture.step(0).authored().branch_notes.is_empty());
     assert_eq!(questions(&fixture), ["Who pays?"]);
+}
+
+#[gpui::test]
+fn workflow_details_and_branch_notes_can_be_undone(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let (_, cx) = fixture.open(cx);
+    cx.simulate_resize(size(px(1280.), px(5000.)));
+    click("toggle-details", cx);
+    click("add-question", cx);
+    cx.simulate_input("Who pays?");
+    wait_for_save(cx);
+    cx.simulate_input(" When?");
+    click("add-branch-note", cx);
+    cx.simulate_input("No slot is free");
+    write("field-branch-then-0", "Wait", cx);
+    click("remove-branch-note-1", cx);
+    click("undo", cx);
+    let notes = |fixture: &Fixture| fixture.step(0).authored().branch_notes.clone();
+    wait_for_save(cx);
+    assert_eq!(notes(&fixture)[0].outcome, "Wait");
+
+    // Each text is undone by itself, and the focus stays where it was.
+    click("field-branch-if-0", cx);
+    press("cmd-z", cx);
+    cx.simulate_input("!");
+    wait_for_save(cx);
+    let [note] = &notes(&fixture)[..] else {
+        panic!("not one note");
+    };
+    assert_eq!((&*note.condition, &*note.outcome), ("No slot is free!", ""));
+    press("cmd-z", cx);
+    press("cmd-z", cx);
+    assert!(!is_shown("field-branch-if-0", cx));
+
+    // Also if the details were hidden meanwhile.
+    click("toggle-details", cx);
+    press("cmd-z", cx);
+    wait_for_save(cx);
+    assert!(is_shown("field-question-0", cx));
+    assert_eq!(fixture.workflow().details().questions, ["Who pays?"]);
+    click("undo", cx);
+    wait_for_save(cx);
+    assert!(fixture.workflow().details().questions.is_empty());
+    assert!(!is_shown("undo", cx) && !is_shown("field-question-0", cx));
 }
