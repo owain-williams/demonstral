@@ -635,7 +635,8 @@ impl Setup {
                 "While recording is active, Demonstral looks at the chosen window about twice a \
                  second and keeps up to 3 recent frames in memory. This lets it show what was \
                  there before you clicked. Frames that are not used as evidence are never \
-                 written to disk."
+                 written to disk. Those that are can show private information, including text \
+                 you typed."
             )))
             .children(
                 self.save_problem

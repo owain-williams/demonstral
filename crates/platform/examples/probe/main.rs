@@ -15,7 +15,7 @@ use std::{
 };
 
 use ax::{Attribute, Element, Secure};
-use demonstral_platform::secure_input;
+use demonstral_platform::{Camera, NoShot, secure_input};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_application_services::AXIsProcessTrusted;
 use objc2_core_foundation::{CFRunLoop, CGPoint, CGRect, kCFRunLoopDefaultMode};
@@ -23,7 +23,7 @@ use objc2_core_graphics::{
     CGEventType, CGPreflightListenEventAccess, CGPreflightScreenCaptureAccess,
 };
 use objc2_foundation::NSString;
-use screen::{Failure, Window};
+use screen::Window;
 use tap::{Event, Tap};
 
 const FIXTURE: &str = "io.github.owain-williams.demonstral.fixture";
@@ -498,19 +498,23 @@ impl Probe {
             return Ok(());
         }
         let started = Instant::now();
-        match screen::capture(id) {
+        match Camera::new(id, self.pid).take() {
             Ok(shot) => println!(
-                "Screenshot of {what}: {}x{} pixels at scale {}, showing {}, took {} ms",
+                "Screenshot of {what}: {}x{} pixels at scale {}, from ({:.0}, {:.0}), took {} ms",
                 shot.width,
                 shot.height,
-                shot.scale,
-                rect(shot.frame),
+                shot.mapping.scale,
+                shot.mapping.origin.x,
+                shot.mapping.origin.y,
                 started.elapsed().as_millis()
             ),
-            Err(Failure::Refused) => {
+            Err(NoShot::Refused) => {
                 return Err("macOS refused Screen Recording, so it was withdrawn; stopped".into());
             }
-            Err(Failure::Other(error)) => {
+            Err(NoShot::SystemTooOld) => {
+                println!("Screenshot of {what}: unavailable, this macOS is too old");
+            }
+            Err(NoShot::Failed(error)) => {
                 println!("Screenshot of {what}: unavailable, {error}");
             }
         }

@@ -1109,8 +1109,10 @@ dependencies = [
  "demonstral-engine",
  "demonstral-model",
  "demonstral-policy",
+ "png",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "uuid",
 ]

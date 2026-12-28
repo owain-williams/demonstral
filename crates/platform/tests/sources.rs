@@ -38,7 +38,7 @@ fn users(name: &str) -> Vec<PathBuf> {
 }
 
 #[test]
-fn nothing_reads_the_clipboard_field_values_keys_or_pixels() {
+fn nothing_reads_the_clipboard_field_values_keys_or_the_whole_screen() {
     for name in [
         // Clipboard.
         "NSPasteboard",
@@ -67,11 +67,11 @@ fn nothing_reads_the_clipboard_field_values_keys_or_pixels() {
         "addGlobalMonitor",
         "addLocalMonitor",
         "AXObserver",
-        // Pixels.
-        "screen_capture_kit",
-        "ScreenCaptureKit",
+        // Pixels, other than of a single window.
+        "initWithDisplay",
         "WindowListCreateImage",
         "DisplayCreateImage",
+        "SCStreamOutput",
     ] {
         assert_eq!(users(name), [] as [PathBuf; 0], "{name}");
     }
@@ -89,5 +89,18 @@ fn input_is_observed_in_one_place_and_only_once_recording_starts() {
     let mut makers = users("Observer::start(");
     makers.sort();
     let expected = ["app/src/system.rs", "platform/src/lib.rs"].map(PathBuf::from);
+    assert_eq!(makers, expected);
+}
+
+#[test]
+fn pixels_are_read_in_one_place_and_only_once_recording_starts() {
+    let screenshot = Path::new("platform/src/screenshot.rs");
+    for name in ["screen_capture_kit", "captureImage"] {
+        assert_eq!(users(name), [screenshot], "{name}");
+    }
+    // Beside its own test, made by the app only for a recording.
+    let mut makers = users("Camera::new(");
+    makers.sort();
+    let expected = ["app/src/system.rs", "platform/src/screenshot.rs"].map(PathBuf::from);
     assert_eq!(makers, expected);
 }

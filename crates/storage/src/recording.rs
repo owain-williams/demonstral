@@ -1,12 +1,13 @@
 //! Writing a session while it is being recorded.
 
-use std::{io::Write, path::PathBuf};
+use std::{collections::HashMap, io::Write, path::PathBuf};
 
 use demonstral_engine::{
     Action, Change, Event, EventSequence, Incomplete, Interruption, Lifecycle, SessionAction,
-    SessionState,
+    SessionState, Shot,
 };
 use demonstral_model::{AssetId, EventId};
+use sha2::{Digest, Sha256};
 
 use crate::{
     ASSETS_DIR,
@@ -28,6 +29,8 @@ pub struct Recording {
     journal: JournalWriter,
     events: EventSequence,
     last_asset: u64,
+    /// The assets saved from shots, by a hash of their size and pixels.
+    shots: HashMap<[u8; 32], AssetId>,
 }
 
 impl Recording {
@@ -49,6 +52,7 @@ impl Recording {
             journal,
             events: EventSequence::default(),
             last_asset: 0,
+            shots: HashMap::new(),
         };
         recording.save_change(SessionAction::Start, 0)?;
         Ok(recording)
@@ -97,6 +101,24 @@ impl Recording {
             let _ = std::fs::remove_file(&file);
         }
         self.stop_on_failure(saved.doing("save an image"))?;
+        Ok(id)
+    }
+
+    /// Saves a shot as a PNG and returns its ID. If the same image was saved before, that one
+    /// is used again. Encoding can take a while.
+    pub fn save_shot(&mut self, shot: &Shot) -> Result<AssetId> {
+        let mut hash = Sha256::new();
+        hash.update(shot.width.to_le_bytes());
+        hash.update(shot.height.to_le_bytes());
+        hash.update(&shot.pixels);
+        let hash = hash.finalize().into();
+        if let Some(id) = self.shots.get(&hash) {
+            return Ok(*id);
+        }
+        let encoded = encode(shot).map_err(std::io::Error::other);
+        let png = self.stop_on_failure(encoded.doing("save an image"))?;
+        let id = self.save_image(&png)?;
+        self.shots.insert(hash, id);
         Ok(id)
     }
 
@@ -159,7 +181,7 @@ impl Recording {
         }
     }
 
-    fn stop_on_failure(&mut self, saved: Result<()>) -> Result<()> {
+    fn stop_on_failure<T>(&mut self, saved: Result<T>) -> Result<T> {
         if saved.is_err()
             && let Ok(interrupted) = self
                 .record
@@ -174,6 +196,21 @@ impl Recording {
     }
 }
 
+/// A PNG with nothing in it but the pixels and what is needed to show them.
+fn encode(shot: &Shot) -> std::result::Result<Vec<u8>, png::EncodingError> {
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(&mut file, shot.width, shot.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+    // Pixels stay in memory until this is done.
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&shot.pixels)?;
+    writer.finish()?;
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -181,6 +218,8 @@ mod tests {
         io,
         os::unix::fs::PermissionsExt,
     };
+
+    use demonstral_engine::{Mapping, Scope, ScreenPoint};
 
     use super::*;
     use crate::{SessionStore, journal::Sink, tests::ready_session};
@@ -312,5 +351,53 @@ mod tests {
             assert_eq!(session.summary.state, SessionState::Interrupted);
             assert_eq!(SessionRecord::read(&dir).unwrap().state, saved_state);
         }
+    }
+
+    #[test]
+    fn identical_images_share_one_file_that_holds_nothing_but_pixels() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(root.path());
+        let id = ready_session(&store);
+        let mut recording = store.start_recording(id).unwrap();
+        let shot = |width, height, shows| Shot {
+            scope: Scope::Window(1),
+            width,
+            height,
+            mapping: Mapping {
+                origin: ScreenPoint { x: 0.0, y: 0.0 },
+                scale: 1.0,
+            },
+            pixels: [shows, 20, 30, 128].repeat(6),
+        };
+        let first = recording.save_shot(&shot(3, 2, 10)).unwrap();
+        // The same pixels, but another shape or another colour.
+        assert_ne!(recording.save_shot(&shot(2, 3, 10)).unwrap(), first);
+        assert_ne!(recording.save_shot(&shot(3, 2, 11)).unwrap(), first);
+        // Where it was taken is not part of the image.
+        let mut moved = shot(3, 2, 10);
+        moved.mapping.origin.x = -500.0;
+        assert_eq!(recording.save_shot(&moved).unwrap(), first);
+
+        let assets = recording.dir.join(ASSETS_DIR);
+        assert_eq!(fs::read_dir(&assets).unwrap().count(), 3);
+        let file = fs::read(assets.join("asset-001.png")).unwrap();
+        let decoder = png::Decoder::new(io::Cursor::new(&file));
+        let mut reader = decoder.read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(pixels, shot(3, 2, 10).pixels);
+
+        let mut chunks = Vec::new();
+        let mut rest = &file[8..];
+        while !rest.is_empty() {
+            let length = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            chunks.push(String::from_utf8(rest[4..8].to_vec()).unwrap());
+            rest = &rest[length + 12..];
+        }
+        let known = ["IHDR", "sRGB", "gAMA", "cHRM", "IDAT", "IEND"];
+        assert!(
+            chunks.iter().all(|chunk| known.contains(&&**chunk)),
+            "{chunks:?}"
+        );
     }
 }

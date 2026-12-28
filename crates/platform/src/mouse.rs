@@ -42,6 +42,8 @@ const OBSERVED: [CGEventType; 3] = [
 const QUEUE: usize = 256;
 /// How often each thread looks up from waiting.
 const WAKE: Duration = Duration::from_millis(100);
+/// How late an event may be delivered for its own time to be believed.
+const LATEST: Duration = Duration::from_secs(5);
 /// Movement in points that turns a click into a drag.
 const DRAG: f64 = 4.0;
 
@@ -63,6 +65,7 @@ pub enum Input<'a> {
         /// When it was pressed. Tells which press this belongs to, because others may have
         /// been missed in between.
         pressed_at: Instant,
+        at: Instant,
         is_click: bool,
     },
     /// Can come before input that is older, which is then not affected.
@@ -90,6 +93,7 @@ enum Press {
     },
     Up {
         pressed_at: Instant,
+        at: Instant,
         is_click: bool,
     },
 }
@@ -280,6 +284,7 @@ impl Callback {
         };
         let release = Press::Up {
             pressed_at: held.at,
+            at: now,
             is_click: !held.is_drag,
         };
         if !self.send(release) {
@@ -295,6 +300,28 @@ impl Callback {
         let from = held.map_or(last_working, |at| at.min(last_working));
         self.shared.outage.include(from, now);
     }
+}
+
+/// `CLOCK_UPTIME_RAW` in macOS's `time.h`, the clock behind `Instant`.
+const UPTIME: u32 = 8;
+
+unsafe extern "C" {
+    safe fn clock_gettime_nsec_np(clock: u32) -> u64;
+}
+
+/// Nanoseconds since startup, without time asleep.
+fn uptime() -> u64 {
+    clock_gettime_nsec_np(UPTIME)
+}
+
+/// When an event happened, which is a little before it is delivered. A screenshot taken in
+/// between must not count as from before it. `timestamp` is documented only as "roughly,
+/// nanoseconds since startup", so one that makes no sense is ignored.
+fn happened(timestamp: u64, uptime: u64, now: Instant) -> Instant {
+    let age = uptime.checked_sub(timestamp).map(Duration::from_nanos);
+    age.filter(|age| *age <= LATEST)
+        .and_then(|age| now.checked_sub(age))
+        .unwrap_or(now)
 }
 
 /// Takes no lock, looks nothing up and writes nothing to disk. Anything slow would delay
@@ -313,9 +340,9 @@ unsafe extern "C-unwind" fn received(
     );
     // The thread of the tap notices by itself that it is disabled.
     if !is_disabled && !callback.shared.is_stopped() {
-        let now = Instant::now();
         // SAFETY: macOS passes a valid event for every other type.
         let source = Some(unsafe { event.as_ref() });
+        let now = happened(CGEvent::timestamp(source), uptime(), Instant::now());
         let point = CGEvent::location(source);
         match kind {
             // This opens a context menu, so it is not a click.
@@ -451,9 +478,11 @@ fn work(
             }
             Ok(Press::Up {
                 pressed_at,
+                at,
                 is_click,
             }) => handler(Input::Up {
                 pressed_at,
+                at,
                 is_click,
             }),
             Err(RecvTimeoutError::Timeout) => {}
@@ -495,6 +524,13 @@ impl Observer {
     pub fn status(&self) -> impl Fn() -> bool + Send + 'static {
         let shared = self.0.clone();
         move || shared.is_working.load(Ordering::SeqCst)
+    }
+
+    /// Tells when the oldest press was that has not been passed on, or is being passed on now.
+    /// Never waits, and also works after the observer is dropped.
+    pub fn waiting(&self) -> impl Fn() -> Option<Instant> + Send + 'static {
+        let shared = self.0.clone();
+        move || shared.waiting.oldest()
     }
 
     /// What would be lost if observing ended now: what was missed but not passed on yet, and
@@ -570,12 +606,14 @@ mod tests {
             for to in path {
                 callback.moved(to);
             }
-            callback.up(end, Instant::now());
+            let at = Instant::now();
+            callback.up(end, at);
             assert!(matches!(queue.recv(), Ok(Press::Down { .. })));
             assert_eq!(
                 queue.recv(),
                 Ok(Press::Up {
                     pressed_at,
+                    at,
                     is_click: expected
                 }),
                 "{end:?}"
@@ -666,6 +704,7 @@ mod tests {
                 Input::Up {
                     pressed_at,
                     is_click,
+                    ..
                 } => {
                     assert!(is_click);
                     seen.push(("click", pressed_at, pressed_at));
@@ -744,6 +783,21 @@ mod tests {
         assert_eq!(observer.unfinished(), []);
         shared.overflow.include(first, first);
         assert_eq!(observer.unfinished()[0].cause, IncompleteCause::QueueFull);
+    }
+
+    #[test]
+    fn an_event_counts_from_when_it_happened_if_its_time_makes_sense() {
+        let now = Instant::now();
+        let ms = |ms: u64| ms * 1_000_000;
+        assert_eq!(
+            happened(ms(9_970), ms(10_000), now),
+            now - Duration::from_millis(30)
+        );
+        // In the future, far too old, and none at all.
+        for timestamp in [ms(10_001), ms(4_000), 0] {
+            assert_eq!(happened(timestamp, ms(10_000), now), now);
+        }
+        assert!(uptime() > 0);
     }
 
     #[test]

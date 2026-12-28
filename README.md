@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks and turns each into a step. **Clicks have only been tested with a stand-in for macOS. Screenshots, other interactions, editing steps and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step. **Recording has only been tested with a stand-in for macOS. Other interactions, editing steps and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -71,10 +71,10 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 |---|---|
 | `crates/model` | Editable workflow (goal and steps so far) and stable IDs |
 | `crates/policy` | Which apps and windows may be recorded, and when a recording must be suspended |
-| `crates/engine` | Session state machine, what a recording accepts at any moment, and observed events |
+| `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
 | `crates/exporter` | Deterministic, portable workflow bundles |
-| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, and the observer that captures clicks. The only place for capture code |
+| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
 
@@ -120,7 +120,7 @@ From Start to Stop, Demonstral watches the main mouse button through a passive m
 
 - the time, the app and the window title
 - the control's role, label and bounds within the window, and that they came from macOS Accessibility
-- that images from before and after are unavailable, because this version takes no screenshots
+- an image of the window from before and one from after, or the reason why there is none
 
 If the window is certain but no control can be identified, it saves the point within the window instead, marked as fallback evidence with "secure-field check unavailable". It never makes up a role or label.
 
@@ -130,6 +130,22 @@ If the window is certain but no control can be identified, it saves the point wi
 - **Not recorded yet:** right-clicks, Control-clicks and drags of 4 points or more. A double-click is saved as two clicks. A click that opens a menu is usually lost, because the menu suspends the recording before the button is released.
 
 Stopping gives each saved click a step, with a first instruction such as "Click “Approve” (button)".
+
+### Screenshots
+
+While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window about twice a second. It shows that window alone, without other windows, menus, sheets, the pointer or the recorder panel. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of a click is written to disk.
+
+- **Before:** the last one that was finished before the button went down, and begun no more than 1 second before that.
+- **After:** the first one, up to 2 seconds after the release, that is identical to the one before it. If there is none, or the window is clicked again first, the last one in that time is kept and labelled "did not settle". A blinking text cursor or an animation is enough for that.
+- **Unavailable:** if no screenshot qualifies, the step says why.
+
+Clicks and drags end the wait. Right-clicks, scrolling and typing are not observed, so an image from after a click can also show their effect.
+
+Pausing, suspending or stopping drops every screenshot that is not evidence, and one being taken. A click that was still waiting is saved without its image from after. After each screenshot Demonstral also checks again whether the window is safely in use, and if not, drops it and suspends.
+
+A click is saved, and counted under Steps, once its image from after is known. That takes up to about 2.5 seconds, and a crash in that time loses the click.
+
+Images are PNG files without metadata, and identical ones share a file. The journal has the time, window number, size in pixels, scale and position on screen for each use. **Screenshots can show anything that was in the window, including text you typed.** On macOS 14.0 and 14.1 there are no images, because those versions cannot leave out other windows.
 
 ## Where sessions are kept
 

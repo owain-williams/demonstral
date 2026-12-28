@@ -106,7 +106,7 @@ Start the fixture with `./scripts/fixture`, choose Fixture Controls unless the i
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
-| CL-01 | Clicking Approve in Fixture Controls raises Steps by one. After Stop there is one step, "Click “Approve” (button)", with the right time, app, window title and bounds | not yet verified | | | | |
+| CL-01 | Clicking Approve in Fixture Controls raises Steps by one within about 2.5 seconds. After Stop there is one step, "Click “Approve” (button)", with the right time, app, window title and bounds | not yet verified | | | | |
 | CL-02 | Clicking the "Mystery" box gives one step with a point in the window, marked as fallback evidence and "Secure-field check unavailable", with no role or label | not yet verified | | | | |
 | CL-03 | Clicking Passcode suspends and adds no step. `journal.jsonl` has a gap and neither "Passcode" nor coordinates. Repeat with a password field on a local web page | not yet verified | | | | |
 | CL-04 | Clicks in another Fixture window, another app, the Dock where it overlaps Fixture Controls, and the menu bar add no step | not yet verified | | | | |
@@ -118,6 +118,23 @@ Start the fixture with `./scripts/fixture`, choose Fixture Controls unless the i
 | CL-10 | Clicking links and buttons in a browser and in an Electron app gives the right role and label, or the fallback. Note any that is left out or marked incomplete | not yet verified | | | | |
 | CL-11 | Turning off Input Monitoring during a recording suspends it. After turning it on again and pressing Resume, clicks are recorded. Note whether Demonstral has to be reopened | not yet verified | | | | |
 | CL-12 | The step list is readable in light and dark, and VoiceOver reads each step with its details | not yet verified | | | | |
+
+## Screenshots
+
+Record Fixture Controls as under Clicks, and wait 3 seconds after each click unless the item says otherwise.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| SS-01 | Clicking Approve gives a step with an image from before and one from after. In the session's `assets` folder, each shows Fixture Controls at that moment, sharp and in the right colours | not yet verified | | | | |
+| SS-02 | Clicking "Load results" gives an image from after that shows the finished result, or is labelled "Did not settle". Note if it shows an unfinished one without that label | not yet verified | | | | |
+| SS-03 | Clicks in Fixture Motion give an image from after that is labelled "Did not settle" | not yet verified | | | | |
+| SS-04 | Two clicks within half a second leave the first without an image from after, or with one that does not show the effect of the second | not yet verified | | | | |
+| SS-05 | With the recorder panel and another app's window partly over Fixture Controls, no image shows either of them. Note if the other window suspends the recording | not yet verified | | | | |
+| SS-06 | Recording for 20 seconds without clicking adds no file to `assets` | not yet verified | | | | |
+| SS-07 | After pausing, showing a made-up secret in the Note field, clearing it and resuming, no image shows the secret. Pressing Stop straight after a click saves it without an image from after, with the reason | not yet verified | | | | |
+| SS-08 | Clicking Passcode adds no image of that click, and neither does reaching it with Tab | not yet verified | | | | |
+| SS-09 | On a Retina display, on one at scale 1, and on one left of or above the main one, the scale and origin in `journal.jsonl` match the display, and a target's bounds times the scale give its place in the image | not yet verified | | | | |
+| SS-10 | The mouse and the recorded app stay smooth with a window that fills a large display. Note any image that is unavailable because others were being saved | not yet verified | | | | |
 
 ## Fixture app
 

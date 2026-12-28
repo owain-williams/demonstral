@@ -1,8 +1,9 @@
 use std::{fs, path::Path, sync::Arc};
 
 use demonstral_engine::{
-    Action, Bounds, Click, Image, Incomplete, IncompleteCause, Label, LabelSource, NoImage, Point,
-    SecureFieldCheck, SessionAction, SessionState, Target, WindowContext,
+    Action, Bounds, Click, Image, Incomplete, IncompleteCause, Label, LabelSource, Mapping,
+    NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction, SessionState,
+    Target, WindowContext,
 };
 use demonstral_model::Workflow;
 use demonstral_platform::Permission;
@@ -262,15 +263,26 @@ fn renders_in_light_and_dark() {
             secure_field_check: SecureFieldCheck::Unavailable,
         },
     ] {
-        let action = Action::Click(Click {
+        let action = Action::Click(Box::new(Click {
             window: WindowContext {
                 app: "Fixture".into(),
                 title: Some("Fixture Controls".into()),
             },
             target,
-            before: Image::Unavailable(NoImage::NotSupported),
-            after: Image::Unavailable(NoImage::NotSupported),
-        });
+            before: Image::Unavailable(NoImage::NotInTime),
+            after: Image::DidNotSettle(Screenshot {
+                asset: image,
+                scope: Scope::Window(1),
+                taken_from_ms: 6100,
+                taken_until_ms: 6200,
+                width: 1080,
+                height: 1224,
+                mapping: Mapping {
+                    origin: ScreenPoint { x: 12., y: 42. },
+                    scale: 2.,
+                },
+            }),
+        }));
         recording.append(4200, action, vec![]).unwrap();
     }
     recording
