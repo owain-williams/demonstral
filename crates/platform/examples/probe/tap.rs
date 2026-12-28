@@ -4,13 +4,15 @@ use std::{
     ffi::c_void,
     ptr::NonNull,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
 };
 
-use objc2_core_foundation::{CFMachPort, CFRunLoop, CGPoint, kCFRunLoopCommonModes};
+use objc2_core_foundation::{
+    CFMachPort, CFRunLoop, CGPoint, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
+};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
     CGEventTapProxy, CGEventType,
@@ -28,6 +30,8 @@ pub const OBSERVED: [CGEventType; 7] = [
 ];
 
 const QUEUE: usize = 256;
+/// Seconds between checks that macOS has not disabled the tap.
+const CHECK: f64 = 0.25;
 
 pub fn mask() -> CGEventMask {
     OBSERVED.iter().fold(0, |mask, kind| mask | 1 << kind.0)
@@ -48,6 +52,7 @@ pub struct Event {
 struct Shared {
     sender: SyncSender<Event>,
     dropped: AtomicU64,
+    enabled: AtomicBool,
 }
 
 pub struct Tap {
@@ -59,6 +64,11 @@ impl Tap {
     /// Events lost because the queue was full.
     pub fn dropped(&self) -> u64 {
         self.shared.dropped.load(Ordering::Relaxed)
+    }
+
+    /// False once macOS has disabled the tap, which it may do without sending an event.
+    pub fn is_enabled(&self) -> bool {
+        self.shared.enabled.load(Ordering::Relaxed)
     }
 }
 
@@ -108,6 +118,7 @@ pub fn start() -> Result<Tap, &'static str> {
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         sender,
         dropped: AtomicU64::new(0),
+        enabled: AtomicBool::new(true),
     }));
     let (ready, is_ready) = sync_channel(1);
     thread::spawn(move || {
@@ -133,7 +144,10 @@ pub fn start() -> Result<Tap, &'static str> {
             return;
         }
         let _ = ready.send(Ok(()));
-        CFRunLoop::run();
+        while CGEvent::tap_is_enabled(&tap) {
+            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, CHECK, false);
+        }
+        shared.enabled.store(false, Ordering::Relaxed);
     });
     is_ready
         .recv()

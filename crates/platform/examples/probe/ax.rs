@@ -110,6 +110,11 @@ impl Element {
             .map(|text| text.to_string())
     }
 
+    /// Whether macOS refuses accessibility calls, whatever the permission check says.
+    pub fn is_refused(&self) -> bool {
+        self.text(Attribute::Role) == Err(AXError::APIDisabled)
+    }
+
     pub fn element(&self, attribute: Attribute) -> Result<Self, AXError> {
         self.copy::<AXUIElement>(attribute).map(Self)
     }

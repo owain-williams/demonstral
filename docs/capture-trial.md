@@ -73,7 +73,7 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 | 14 | Secure fields are recognised by subrole, on click and on focus | Not yet verified |
 | 15 | Following parents links a menu, context menu or sheet to its window, and does not link an unowned dialog | Not yet verified |
 | 16 | Without Accessibility, new windows are reported as "ownership undetermined" and not captured | Real Mac † |
-| 17 | Revoking each permission while running is noticed, and does not disturb system input. The Screen Recording check may keep returning its old answer until restart, which is why error -3801 is also handled | Not yet verified |
+| 17 | Revoking each permission while running is noticed, and does not disturb system input. The Screen Recording check may keep returning its old answer until restart, which is why the probe also stops on error -3801 at its next screenshot, on `APIDisabled` and on a disabled tap | Not yet verified |
 | 18 | Scale and position are right on Retina displays and on displays with negative origins | Not yet verified |
 
 ## Sandboxing

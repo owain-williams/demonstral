@@ -22,7 +22,7 @@ use objc2_core_graphics::{
     CGEventType, CGPreflightListenEventAccess, CGPreflightScreenCaptureAccess,
 };
 use objc2_foundation::NSString;
-use screen::Window;
+use screen::{Failure, Window};
 use tap::{Event, Tap};
 
 const FIXTURE: &str = "io.github.owain-williams.demonstral.fixture";
@@ -200,7 +200,7 @@ impl Probe {
     }
 
     fn observe(mut self, time: Duration) -> Result<(), String> {
-        self.screenshot("selected window", self.selected.id);
+        self.screenshot("selected window", self.selected.id)?;
 
         let (send, notifications) = channel();
         let observer = self
@@ -277,6 +277,13 @@ impl Probe {
                 Permissions::read().print();
                 return Err("a permission was withdrawn; stopped".into());
             }
+            // The checks above can lag behind, so believe the APIs themselves too.
+            if self.application.as_ref().is_some_and(Element::is_refused) {
+                return Err("macOS refused Accessibility, so it was withdrawn; stopped".into());
+            }
+            if tap.is_some_and(|tap| !tap.is_enabled()) {
+                return Err("macOS disabled the event tap; stopped".into());
+            }
             if secure_input() != secure {
                 secure = !secure;
                 println!("system secure input {}", on_off(secure));
@@ -292,7 +299,7 @@ impl Probe {
             }
             for window in &windows {
                 if known.insert(window.id) {
-                    self.appeared(window);
+                    self.appeared(window)?;
                 }
             }
             known.retain(|id| windows.iter().any(|window| window.id == *id));
@@ -336,7 +343,7 @@ impl Probe {
     }
 
     /// Reports a new window of the fixture, and whether it is tied to the selected window.
-    fn appeared(&self, window: &Window) {
+    fn appeared(&self, window: &Window) -> Result<(), String> {
         println!(
             "window {} appeared, layer {}, {}",
             window.id,
@@ -359,11 +366,25 @@ impl Probe {
         match (owner, &self.window) {
             (Some(owner), Some(selected)) if owner == *selected => {
                 println!("  tied to the selected window");
-                self.screenshot("tied window", window.id);
+                // Focusing a secure field can open a popup that reveals what it offers.
+                if may_capture_new_window(secure_input(), self.focused_secure()) {
+                    self.screenshot("tied window", window.id)?;
+                } else {
+                    println!("  screenshot withheld: a secure field may have focus");
+                }
             }
             (Some(_), Some(_)) => println!("  not tied to the selected window; not captured"),
             _ => println!("  ownership undetermined; not captured"),
         }
+        Ok(())
+    }
+
+    /// `Unknown` when the focused element cannot be read.
+    fn focused_secure(&self) -> Secure {
+        self.application
+            .as_ref()
+            .and_then(|application| application.element(Attribute::FocusedElement).ok())
+            .map_or(Secure::Unknown, |focused| focused.secure())
     }
 
     fn event(&mut self, event: Event) -> Result<(), String> {
@@ -436,7 +457,7 @@ impl Probe {
             }
         );
         if self.target(event.at) {
-            self.screenshot("selected window", self.selected.id);
+            self.screenshot("selected window", self.selected.id)?;
         }
         Ok(())
     }
@@ -474,9 +495,11 @@ impl Probe {
         false
     }
 
-    fn screenshot(&self, what: &str, id: u32) {
+    /// Fails only when macOS refuses for lack of permission, which must stop the probe.
+    fn screenshot(&self, what: &str, id: u32) -> Result<(), String> {
         if !self.permissions.screen {
-            return println!("Screenshot of {what}: not run, Screen Recording missing");
+            println!("Screenshot of {what}: not run, Screen Recording missing");
+            return Ok(());
         }
         let started = Instant::now();
         match screen::capture(id) {
@@ -488,8 +511,14 @@ impl Probe {
                 rect(shot.frame),
                 started.elapsed().as_millis()
             ),
-            Err(error) => println!("Screenshot of {what}: unavailable, {error}"),
+            Err(Failure::Refused) => {
+                return Err("macOS refused Screen Recording, so it was withdrawn; stopped".into());
+            }
+            Err(Failure::Other(error)) => {
+                println!("Screenshot of {what}: unavailable, {error}");
+            }
         }
+        Ok(())
     }
 
     fn relative(&self, point: CGPoint) -> String {
@@ -500,6 +529,11 @@ impl Probe {
             point.y - origin.y
         )
     }
+}
+
+/// A new window may be a secure field's popup, so anything uncertain rules it out.
+fn may_capture_new_window(secure_input: bool, focused: Secure) -> bool {
+    !secure_input && focused == Secure::No
 }
 
 fn describe(element: &Element) -> String {
@@ -565,6 +599,14 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn withholds_new_windows_unless_focus_is_known_to_be_safe() {
+        assert!(may_capture_new_window(false, Secure::No));
+        assert!(!may_capture_new_window(true, Secure::No));
+        assert!(!may_capture_new_window(false, Secure::Yes));
+        assert!(!may_capture_new_window(false, Secure::Unknown));
     }
 
     #[test]

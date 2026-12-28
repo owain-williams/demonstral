@@ -13,6 +13,7 @@ use objc2_core_graphics::{
 use objc2_foundation::NSError;
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
+    SCStreamErrorCode, SCStreamErrorDomain,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -85,20 +86,29 @@ pub struct Shot {
     pub frame: CGRect,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// macOS refused for lack of Screen Recording, whatever the permission check says.
+    Refused,
+    Other(String),
+}
+
 /// Captures one window by ID, without its sheets, menus and other child windows. macOS adds
 /// those by default, before anything has checked that they are in scope.
-pub fn capture(id: u32) -> Result<Shot, String> {
+pub fn capture(id: u32) -> Result<Shot, Failure> {
     let (send, receive) = sync_channel(1);
     let finish = send.clone();
     let captured = move |content: *mut SCShareableContent, error: *mut NSError| {
         // SAFETY: the system passes valid objects or null.
         let Some(content) = (unsafe { content.as_ref() }) else {
-            let _ = finish.try_send(Err(describe(error)));
+            let _ = finish.try_send(Err(unsafe { error.as_ref() }.into()));
             return;
         };
         let windows = unsafe { content.windows() };
         let Some(window) = windows.iter().find(|w| unsafe { w.windowID() } == id) else {
-            let _ = finish.try_send(Err("the window is no longer available".into()));
+            let _ = finish.try_send(Err(Failure::Other(
+                "the window is no longer available".into(),
+            )));
             return;
         };
         let filter = unsafe {
@@ -116,12 +126,12 @@ pub fn capture(id: u32) -> Result<Shot, String> {
     }
     receive
         .recv_timeout(TIMEOUT)
-        .unwrap_or_else(|_| Err(format!("no reply within {TIMEOUT:?}")))
+        .unwrap_or_else(|_| Err(Failure::Other(format!("no reply within {TIMEOUT:?}"))))
 }
 
 fn capture_filter(
     filter: &Retained<SCContentFilter>,
-    finish: std::sync::mpsc::SyncSender<Result<Shot, String>>,
+    finish: std::sync::mpsc::SyncSender<Result<Shot, Failure>>,
 ) {
     // SAFETY: plain property access, and a block that matches the expected signature.
     unsafe {
@@ -129,7 +139,9 @@ fn capture_filter(
         let configuration = SCStreamConfiguration::new();
         // Added in macOS 14.2.
         if !configuration.respondsToSelector(sel!(setIncludeChildWindows:)) {
-            let _ = finish.try_send(Err("this macOS cannot leave out child windows".into()));
+            let _ = finish.try_send(Err(Failure::Other(
+                "this macOS cannot leave out child windows".into(),
+            )));
             return;
         }
         configuration.setIncludeChildWindows(false);
@@ -145,7 +157,7 @@ fn capture_filter(
                     scale,
                     frame,
                 }),
-                None => Err(describe(error)),
+                None => Err(error.as_ref().into()),
             };
             let _ = finish.try_send(result);
         };
@@ -157,11 +169,36 @@ fn capture_filter(
     }
 }
 
-/// Error -3801 means that the user has not allowed, or has withdrawn, Screen Recording.
-fn describe(error: *mut NSError) -> String {
-    // SAFETY: the system passes a valid error or null.
-    match unsafe { error.as_ref() } {
-        Some(error) => format!("{} {}", error.domain(), error.code()),
-        None => "failed without an error".into(),
+impl From<Option<&NSError>> for Failure {
+    fn from(error: Option<&NSError>) -> Self {
+        let Some(error) = error else {
+            return Self::Other("failed without an error".into());
+        };
+        // SAFETY: a constant string.
+        let is_stream_error = *error.domain() == *unsafe { SCStreamErrorDomain };
+        if is_stream_error && error.code() == SCStreamErrorCode::UserDeclined.0 {
+            return Self::Refused;
+        }
+        Self::Other(format!("{} {}", error.domain(), error.code()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_foundation::ns_string;
+
+    use super::*;
+
+    #[test]
+    fn recognises_only_a_refused_permission() {
+        let domain = unsafe { SCStreamErrorDomain };
+        let failure = |code, domain| Failure::from(Some(&*NSError::new(code, domain)));
+        assert_eq!(failure(-3801, domain), Failure::Refused);
+        assert!(matches!(failure(-3802, domain), Failure::Other(_)));
+        assert!(matches!(
+            failure(-3801, ns_string!("another domain")),
+            Failure::Other(_)
+        ));
+        assert!(matches!(Failure::from(None), Failure::Other(_)));
     }
 }
