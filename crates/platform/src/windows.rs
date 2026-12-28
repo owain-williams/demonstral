@@ -130,6 +130,16 @@ pub fn app_windows() -> Vec<AppWindow> {
     })
 }
 
+/// The title that a window has now, if it is on screen and has one. Asks only the window
+/// server, which answers quickly.
+pub fn window_title(id: u32, pid: i32) -> Option<String> {
+    let windows = autoreleasepool(|_| on_screen_windows()).into_iter();
+    windows
+        .filter(|window| (window.id, window.pid) == (id, pid))
+        .find_map(|window| window.title)
+        .filter(|title| !title.trim().is_empty())
+}
+
 /// `None` for system processes and background helpers.
 fn app(pid: i32) -> Option<App> {
     let running = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;

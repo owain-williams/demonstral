@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use demonstral_engine::{
-    Action, Event, Image, Incomplete, IncompleteCause, Interruption, LabelSource, NoImage,
-    SecureFieldCheck, SessionState, Target, role_name,
+    Action, Event, HumanLabel, HumanSource, Image, Incomplete, IncompleteCause, Interruption,
+    LabelSource, NoImage, SecureFieldCheck, SessionState, Target, WindowContext, role_name,
 };
 use demonstral_platform::AppWindow;
 use demonstral_storage::{LiveRecording, MissingAsset, Result, Session, SessionId};
@@ -217,11 +217,28 @@ fn steps(session: &Session, cx: &Context<SessionView>) -> AnyElement {
 /// What was recorded for a step: when, where, the target and the evidence.
 fn observed(event: &Event) -> Vec<String> {
     let time = format!("At {}", ui::format_duration(event.at_ms));
-    let Action::Click(click) = &event.action else {
-        return vec![time];
+    let place = |window: &WindowContext| {
+        let title = window.title.as_deref().unwrap_or("Untitled window");
+        format!("{time} in {}: {title}", window.app)
     };
-    let title = click.window.title.as_deref().unwrap_or("Untitled window");
-    let mut lines = vec![format!("{time} in {}: {title}", click.window.app)];
+    let click = match &event.action {
+        Action::Click(click) => click,
+        Action::Checkpoint(checkpoint) => {
+            let label = match &checkpoint.label {
+                Some(HumanLabel {
+                    text,
+                    source: HumanSource::Human,
+                }) => format!("Checkpoint. Label written by a person, not observed: “{text}”"),
+                None => "Checkpoint without a label".into(),
+            };
+            return vec![
+                place(&checkpoint.window),
+                label,
+                describe_image("Checkpoint", &checkpoint.image),
+            ];
+        }
+    };
+    let mut lines = vec![place(&click.window)];
     match &click.target {
         Target::Accessibility {
             role,
@@ -294,7 +311,7 @@ fn no_image(reason: NoImage) -> &'static str {
         NoImage::SystemTooOld => "screenshots of a single window need macOS 14.2 or later",
         NoImage::Failed => "macOS did not provide a screenshot",
         NoImage::Busy => "too many images were still being saved",
-        NoImage::NotInTime => "none was taken close enough to the click",
+        NoImage::NotInTime => "none was taken close enough to that moment",
         NoImage::NextInteraction => "the window was used again first",
         NoImage::Paused => "recording paused or was suspended first",
         NoImage::Stopped => "recording stopped first",
@@ -359,7 +376,7 @@ fn problems(session: &Session) -> Vec<(&'static str, String)> {
         let list: Vec<_> = parts.map(describe_incomplete).collect();
         problems.push((
             "Recording incomplete",
-            format!("Clicks may be missing {}.", list.join("; ")),
+            format!("Clicks or checkpoints may be missing {}.", list.join("; ")),
         ));
     }
     if !session.missing_assets.is_empty() {

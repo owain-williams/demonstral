@@ -4,7 +4,7 @@ use std::{any::Any, sync::Arc, time::Instant};
 
 use demonstral_engine::Shot;
 use demonstral_platform::{
-    AppWindow, Frame, Guard, Handler, Missed, NoShot, Observer, Outline, Permission,
+    AppWindow, Frame, Guard, Handler, Missed, NoShot, Observer, Outline, Permission, Shortcut,
 };
 use demonstral_policy::Surroundings;
 use demonstral_storage::{BlockedAppsStore, SessionStore};
@@ -23,6 +23,8 @@ pub type Check = Box<dyn FnMut() -> Surroundings + Send>;
 pub struct Watch {
     pub check: Check,
     pub camera: Camera,
+    /// The window's title now, if it has one. Quick enough for the UI thread.
+    pub title: Box<dyn Fn() -> Option<String>>,
     /// Clicks are observed until this is dropped.
     pub observer: Box<dyn Observing>,
 }
@@ -36,6 +38,8 @@ pub struct Camera {
     /// When the oldest press was that is still to be passed on. Never waits.
     pub waiting: Box<dyn Fn() -> Option<Instant> + Send>,
 }
+
+pub type OnPress = Box<dyn Fn() + Send>;
 
 pub trait Observing {
     /// Clicks that would be lost if observing ended now. Never waits.
@@ -58,6 +62,9 @@ pub trait System: Send + Sync {
     fn windows(&self) -> Vec<AppWindow>;
     /// Outlines an area of the screen until the result is dropped. Main thread only.
     fn outline(&self, frame: Frame, color: [f64; 3]) -> Option<Box<dyn Any>>;
+    /// Calls `on_press` whenever Control-Option-Command-P is pressed, in any app, until the
+    /// result is dropped. `None` if macOS refuses. Main thread only.
+    fn shortcut(&self, on_press: OnPress) -> Option<Box<dyn Any>>;
     /// Starts to observe clicks in this window, and prepares to guard its recording and to take
     /// screenshots of it. Only for
     /// a recording that the user has started.
@@ -83,6 +90,10 @@ impl System for Mac {
         Some(Box::new(Outline::new(frame, color)?))
     }
 
+    fn shortcut(&self, on_press: OnPress) -> Option<Box<dyn Any>> {
+        Some(Box::new(Shortcut::register(on_press)?))
+    }
+
     fn watch(&self, window: &AppWindow, handler: Handler) -> Watch {
         let observer = Observer::start(window.id, window.pid, handler);
         let check = || -> Check {
@@ -97,6 +108,7 @@ impl System for Mac {
             })
         };
         let camera = demonstral_platform::Camera::new(window.id, window.pid);
+        let (id, pid) = (window.id, window.pid);
         Watch {
             check: check(),
             camera: Camera {
@@ -104,6 +116,7 @@ impl System for Mac {
                 check: check(),
                 waiting: Box::new(observer.waiting()),
             },
+            title: Box::new(move || demonstral_platform::window_title(id, pid)),
             observer: Box::new(observer),
         }
     }
@@ -136,6 +149,10 @@ pub mod fake {
         pub surroundings: Surroundings,
         /// Present only while clicks are observed.
         handler: Arc<Mutex<Option<Handler>>>,
+        /// Another app has the shortcut.
+        pub shortcut_is_taken: bool,
+        /// Present only while the shortcut is registered.
+        shortcut: Arc<Mutex<Option<OnPress>>>,
         /// Clicks that have not been dealt with.
         pub unfinished: Vec<Missed>,
         /// What the window shows, as one colour.
@@ -159,6 +176,8 @@ pub mod fake {
                 outlines: Arc::default(),
                 surroundings: Surroundings::SAFE,
                 handler: Arc::default(),
+                shortcut_is_taken: false,
+                shortcut: Arc::default(),
                 unfinished: Vec::new(),
                 shows: 1,
                 is_moving: false,
@@ -176,6 +195,13 @@ pub mod fake {
 
         pub fn is_observing(&self) -> bool {
             self.state().handler.lock().unwrap().is_some()
+        }
+
+        /// Presses the shortcut. Returns whether it is registered.
+        pub fn press_shortcut(&self) -> bool {
+            let shortcut = self.state().shortcut.clone();
+            let shortcut = shortcut.lock().unwrap();
+            shortcut.as_ref().map(|on_press| on_press()).is_some()
         }
 
         /// Passes on input, if it is observed.
@@ -262,7 +288,22 @@ pub mod fake {
             Some(Box::new(Shown(outlines, frame)))
         }
 
-        fn watch(&self, _: &AppWindow, handler: Handler) -> Watch {
+        fn shortcut(&self, on_press: OnPress) -> Option<Box<dyn Any>> {
+            struct Registered(Arc<Mutex<Option<OnPress>>>);
+            impl Drop for Registered {
+                fn drop(&mut self) {
+                    *self.0.lock().unwrap() = None;
+                }
+            }
+            let state = self.state();
+            if state.shortcut_is_taken {
+                return None;
+            }
+            *state.shortcut.lock().unwrap() = Some(on_press);
+            Some(Box::new(Registered(state.shortcut.clone())))
+        }
+
+        fn watch(&self, window: &AppWindow, handler: Handler) -> Watch {
             struct Observed(Arc<Mutex<Option<Handler>>>, Arc<Mutex<State>>);
             impl Observing for Observed {
                 fn unfinished(&self) -> Vec<Missed> {
@@ -290,6 +331,14 @@ pub mod fake {
                         let unfinished = &state.lock().unwrap().unfinished;
                         unfinished.first().map(|missed| missed.from)
                     }),
+                },
+                title: {
+                    let (state, id) = (self.0.clone(), window.id);
+                    Box::new(move || {
+                        let state = state.lock().unwrap();
+                        let window = state.windows.iter().find(|window| window.id == id)?;
+                        window.title.clone()
+                    })
                 },
                 observer: Box::new(Observed(observed, self.0.clone())),
             }

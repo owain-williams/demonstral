@@ -1,7 +1,8 @@
-//! Which of the sampled frames show the moments before and after a click.
+//! Which of the sampled frames show the moments before and after a click, or the moment of a
+//! checkpoint.
 //!
 //! Frames are only ever in memory here. One is handed out for saving only as the evidence of
-//! a click; the others are dropped.
+//! a click or a checkpoint; the others are dropped.
 //!
 //! Times are milliseconds since the recording started. When a frame was taken is known only
 //! as a range, so each rule uses the end of the range that could break it. Two things in the
@@ -12,11 +13,11 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use crate::{Frame, NoImage, Scope, Target, WindowContext};
+use crate::{Frame, HumanLabel, NoImage, Scope, Target, WindowContext};
 
 /// Most frames in memory at once, including one being taken and those not saved yet.
 pub const MOST_FRAMES: usize = 3;
-/// How old an image from before an interaction may be.
+/// How old an image from before an interaction, or of a checkpoint, may be.
 const BEFORE: u64 = 1000;
 /// How long an interaction may take to show its result.
 const SETTLE: u64 = 2000;
@@ -40,6 +41,15 @@ pub struct FinishedClick {
     pub target: Target,
     pub before: Chosen,
     pub after: Chosen,
+}
+
+/// A checkpoint that nothing earlier can still come before.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinishedCheckpoint {
+    pub at_ms: u64,
+    pub label: Option<HumanLabel>,
+    pub window: WindowContext,
+    pub image: Chosen,
 }
 
 /// The button is down.
@@ -69,7 +79,13 @@ pub struct Frames {
     problem: Option<NoImage>,
     pressed: Option<Pressed>,
     awaiting: Option<Awaiting>,
-    /// When interactions were missed. This can be reported before a click that came earlier.
+    /// Checkpoints that an earlier click may still have to come before. While there are any,
+    /// no click is waiting for its image.
+    checkpoints: Vec<FinishedCheckpoint>,
+    /// When the window was last used, as far as that is known.
+    used: Option<u64>,
+    /// When interactions were missed or checkpoints added. This can be reported before a click
+    /// that came earlier.
     missed: Vec<u64>,
 }
 
@@ -105,24 +121,70 @@ impl Frames {
 
     /// The button was pressed. Keeps the last frame from before that.
     pub fn press(&mut self, at_ms: u64, scope: Scope) {
-        let before = self
-            .samples
-            .iter()
-            .rev()
-            .find(|frame| {
-                frame.shot.scope == scope
-                    && frame.taken_until_ms < at_ms
-                    && at_ms - frame.taken_from_ms <= BEFORE
-            })
-            .cloned();
         self.pressed = Some(Pressed {
             at_ms,
             scope,
-            before: before.map_or_else(
-                || Chosen::Unavailable(self.problem.unwrap_or(NoImage::NotInTime)),
-                Chosen::Captured,
-            ),
+            before: self.last_before(at_ms, scope),
         });
+    }
+
+    fn last_before(&self, at_ms: u64, scope: Scope) -> Chosen {
+        let last = self.samples.iter().rev().find(|frame| {
+            frame.shot.scope == scope
+                && frame.taken_until_ms < at_ms
+                && at_ms - frame.taken_from_ms <= BEFORE
+        });
+        last.cloned().map_or_else(
+            || Chosen::Unavailable(self.problem.unwrap_or(NoImage::NotInTime)),
+            Chosen::Captured,
+        )
+    }
+
+    /// The user marked the moment `at_ms`. Keeps the last frame from before that. Returns the
+    /// click that was waiting, which this ends like any other interaction.
+    pub fn checkpoint(
+        &mut self,
+        at_ms: u64,
+        scope: Scope,
+        label: Option<HumanLabel>,
+        window: WindowContext,
+    ) -> Option<FinishedClick> {
+        self.checkpoints.push(FinishedCheckpoint {
+            at_ms,
+            label,
+            window,
+            image: self.last_before(at_ms, scope),
+        });
+        self.missed(at_ms)
+    }
+
+    /// How many checkpoints have not been taken yet.
+    pub fn checkpoints(&self) -> usize {
+        self.checkpoints.len()
+    }
+
+    /// Takes the checkpoints from before `end_ms`, in order. Call this only once every click
+    /// from before that has been passed on, and before passing on a later one.
+    pub fn take_checkpoints(&mut self, end_ms: u64) -> Vec<FinishedCheckpoint> {
+        let mut due: Vec<_> = self
+            .checkpoints
+            .extract_if(.., |checkpoint| checkpoint.at_ms < end_ms)
+            .collect();
+        for checkpoint in &mut due {
+            // It would show the window from before a click that comes earlier in the recording.
+            if let Chosen::Captured(frame) = &checkpoint.image
+                && self.used.is_some_and(|used| frame.taken_from_ms <= used)
+            {
+                checkpoint.image = Chosen::Unavailable(NoImage::NotInTime);
+            }
+        }
+        due
+    }
+
+    /// Takes the checkpoints for which no earlier click can still be reported. Call this only
+    /// if no press is waiting to be.
+    pub fn settle_checkpoints(&mut self, now_ms: u64) -> Vec<FinishedCheckpoint> {
+        self.take_checkpoints((now_ms + 1).saturating_sub(REPORTED))
     }
 
     /// The press turned out not to be a click that is recorded.
@@ -145,6 +207,7 @@ impl Frames {
             debug_assert!(false, "a click without its press");
             return finished;
         };
+        self.used = self.used.max(Some(released_ms));
         self.awaiting = Some(Awaiting {
             pressed,
             released_ms,
@@ -155,14 +218,19 @@ impl Frames {
         self.look_for_settled();
         self.missed.retain(|missed| *missed > at_ms);
         if let Some(missed) = self.missed.iter().min().copied() {
-            finished.extend(self.next_interaction(missed));
+            finished.extend(self.finish_before(missed));
         }
         finished
     }
 
-    /// Something else was done at `at_ms`, so later frames do not show the result of the click
-    /// that is waiting.
+    /// Something else was done in the window at `at_ms`, so later frames do not show the result
+    /// of the click that is waiting.
     pub fn next_interaction(&mut self, at_ms: u64) -> Option<FinishedClick> {
+        self.used = self.used.max(Some(at_ms));
+        self.finish_before(at_ms)
+    }
+
+    fn finish_before(&mut self, at_ms: u64) -> Option<FinishedClick> {
         let awaiting = self.awaiting.take()?;
         let settled = awaiting.settled.clone();
         let after = match settled.filter(|frame| frame.taken_until_ms < at_ms) {
@@ -180,7 +248,7 @@ impl Frames {
         if !self.missed.contains(&from_ms) {
             self.missed.push(from_ms);
         }
-        self.next_interaction(from_ms)
+        self.finish_before(from_ms)
     }
 
     /// Finishes the click that is waiting, if its result is known by now. Call this only if no
@@ -204,8 +272,9 @@ impl Frames {
     }
 
     /// Recording broke off. Forgets every frame, and finishes the click that is waiting with
-    /// `reason` in place of its image.
+    /// `reason` in place of its image. Take the checkpoints first.
     pub fn end(&mut self, reason: NoImage) -> Option<FinishedClick> {
+        debug_assert!(self.checkpoints.is_empty());
         let awaiting = self.awaiting.take();
         *self = Self {
             // They may still be waiting to be saved.
@@ -473,6 +542,59 @@ mod tests {
         frames.make_room();
         assert!(frames.in_memory.is_empty());
         assert_eq!(frames.end(NoImage::Paused), None);
+    }
+
+    fn mark(frames: &mut Frames, at: u64) -> Option<FinishedClick> {
+        frames.checkpoint(at, WINDOW, HumanLabel::new("Here"), window())
+    }
+
+    #[test]
+    fn a_checkpoint_shows_the_last_frame_from_before_it() {
+        for (at, expected) in [
+            (900, Ok(2)),
+            (1600, Ok(2)),
+            (650, Ok(1)),
+            (1601, Err(NoImage::NotInTime)),
+        ] {
+            let mut frames = Frames::default();
+            sample(&mut frames, &[(100, 1), (600, 2)]);
+            assert_eq!(mark(&mut frames, at), None);
+            sample(&mut frames, &[(at + 1, 3)]);
+            assert!(frames.settle_checkpoints(at + REPORTED - 1).is_empty());
+            let taken = frames.settle_checkpoints(at + REPORTED);
+            assert_eq!((taken.len(), taken[0].at_ms), (1, at));
+            assert_eq!(shown(&taken[0].image), expected, "{at}");
+            assert_eq!(frames.checkpoints(), 0);
+        }
+        let mut frames = Frames::default();
+        frames.failed(NoImage::SystemTooOld);
+        mark(&mut frames, 500);
+        let image = &frames.take_checkpoints(501)[0].image;
+        assert_eq!(shown(image), Err(NoImage::SystemTooOld));
+    }
+
+    #[test]
+    fn a_checkpoint_ends_the_click_before_it_and_never_shows_the_time_before_that_click() {
+        let mut frames = Frames::default();
+        sample(&mut frames, &[(500, 1)]);
+        click(&mut frames, 1000, 1050);
+        let finished = mark(&mut frames, 1100).unwrap();
+        assert_eq!(shown(&finished.after), Err(NoImage::NextInteraction));
+        sample(&mut frames, &[(1200, 2)]);
+        mark(&mut frames, 1400);
+        // A click that is reported late.
+        let late = click(&mut frames, 1310, 1320);
+        assert_eq!((late.len(), late[0].at_ms), (1, 1310));
+        mark(&mut frames, 1450);
+        sample(&mut frames, &[(1500, 3)]);
+        mark(&mut frames, 1700);
+        let images: Vec<_> = frames
+            .take_checkpoints(u64::MAX)
+            .iter()
+            .map(|checkpoint| shown(&checkpoint.image))
+            .collect();
+        let none = Err(NoImage::NotInTime);
+        assert_eq!(images, [none, none, none, Ok(3)]);
     }
 
     #[test]

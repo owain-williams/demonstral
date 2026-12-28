@@ -62,11 +62,11 @@ Open a draft in the library. Start the fixture with `./scripts/fixture`. To repe
 
 ## Recorder panel and lifecycle
 
-Open a draft, choose a Fixture window, press Start recording and click in that window. The recording is "Suspended" until you do, because Demonstral's own window is active. Steps counts the clicks that are saved. A session's `journal.jsonl` shows what was kept.
+Open a draft, choose a Fixture window, press Start recording and click in that window. The recording is "Suspended" until you do, because Demonstral's own window is active. Steps counts the clicks and checkpoints that are saved. A session's `journal.jsonl` shows what was kept.
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
-| RP-01 | Start opens the panel at the top right, and it says "Recording" once the chosen window is active, with the chosen app and window title, elapsed time, active time, steps, Pause and Stop. Nothing pulses or blinks | not yet verified | | | | |
+| RP-01 | Start opens the panel at the top right, and it says "Recording" once the chosen window is active, with the chosen app and window title, elapsed time, active time, steps, Pause, Stop and Checkpoint. Nothing pulses or blinks | not yet verified | | | | |
 | RP-02 | The panel stays above other apps while they are active, on other desktops and over a full-screen app, and can be moved by its title bar | not yet verified | | | | |
 | RP-03 | Pressing Pause, Resume or Stop in the panel while another app is active works on the first click and does not bring Demonstral's main window forward | not yet verified | | | | |
 | RP-04 | With the chosen window active, Pause in the panel changes the state to "Paused" at once. Active time stops, elapsed time goes on, and both go on after Resume | not yet verified | | | | |
@@ -135,6 +135,24 @@ Record Fixture Controls as under Clicks, and wait 3 seconds after each click unl
 | SS-08 | Clicking Passcode adds no image of that click, and neither does reaching it with Tab | not yet verified | | | | |
 | SS-09 | On a Retina display, on one at scale 1, and on one left of or above the main one, the scale and origin in `journal.jsonl` match the display, and a target's bounds times the scale give its place in the image | not yet verified | | | | |
 | SS-10 | The mouse and the recorded app stay smooth with a window that fills a large display. Note any image that is unavailable because others were being saved | not yet verified | | | | |
+
+## Pause shortcut and checkpoints
+
+Record Fixture Controls as under Clicks. The shortcut is Control-Option-Command-P.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| SC-01 | With Fixture Controls active, the shortcut changes the panel to "Paused" at once, and pressing it again to "Recording". Demonstral does not come forward, and the fixture does not react to the keys | not yet verified | | | | |
+| SC-02 | Pausing with the shortcut, typing a made-up secret in Note, clearing it and resuming with the shortcut leaves one "paused" and one "resumed" record in `journal.jsonl`, and no text or image of the secret | not yet verified | | | | |
+| SC-03 | With Passcode focused, the shortcut does not resume, and the panel says "Can't resume yet" with the reason. After leaving the field, it resumes | not yet verified | | | | |
+| SC-04 | While suspended by another app, the shortcut changes the panel to "Paused", and returning to Fixture Controls does not resume | not yet verified | | | | |
+| SC-05 | With another app that has the same shortcut exclusively, Start shows "Shortcut unavailable" in the panel and the main window, and Pause and Resume still work there. Note which app was used, and what happens with one that does not claim it exclusively | not yet verified | | | | |
+| SC-06 | Before Start and after Stop, the shortcut does nothing in Demonstral, and other apps can use it | not yet verified | | | | |
+| SC-07 | The shortcut works with every keyboard layout you use. Note any on which another key than P has to be pressed | not yet verified | | | | |
+| SC-08 | Typing a label in the panel works while Fixture Controls stays the active app, does not suspend the recording, and none of it appears in the fixture. Return and the Checkpoint button each raise Steps by one and empty the field | not yet verified | | | | |
+| SC-09 | After Stop, each checkpoint is one step in the right place among the clicks, with the label marked as written by a person, the window title and an image of Fixture Controls at that moment. No step or image shows the click on the panel | not yet verified | | | | |
+| SC-10 | While paused or suspended, Checkpoint is shown as unavailable, and neither it nor Return in the label field adds a step | not yet verified | | | | |
+| SC-11 | The label field, Checkpoint and the shortcut text are readable in light and dark, work using only the keyboard once the panel has focus, and VoiceOver reads them | not yet verified | | | | |
 
 ## Fixture app
 

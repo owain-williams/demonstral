@@ -6,15 +6,18 @@
 //! suspends or resumes it. While the recording is paused, its results are only used to decide
 //! whether Resume is allowed. Screenshots are taken in the background too, see `sampling`.
 
-use std::{sync::Arc, thread, time::Duration};
+use std::{any::Any, sync::Arc, thread, time::Duration};
 
-use demonstral_engine::{InvalidTransition, PauseReason, Scope, SessionState, SuspendReason};
+use demonstral_engine::{
+    HumanLabel, InvalidTransition, PauseReason, Scope, SessionState, SuspendReason, WindowContext,
+};
 use demonstral_platform::AppWindow;
 use demonstral_storage::{LiveRecording, ResumeRefused, SessionId, Status};
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Pixels,
-    SharedString, Size, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, div, point, prelude::*, px, size, text,
+    AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight,
+    KeyBinding, Pixels, SharedString, Size, Subscription, Task, TitlebarOptions, Window,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, actions, div, point, prelude::*, px,
+    size, text,
 };
 
 use crate::{
@@ -22,10 +25,30 @@ use crate::{
     library::recording_availability,
     sampling::sample,
     system::{Check, Observing, System, Watch},
+    text_input::TextInput,
     theme::{self, CurrentAppearance, TOKENS},
     ui,
     workspace::{FocusNext, FocusPrevious},
 };
+
+actions!(
+    recorder,
+    [
+        /// Adds a checkpoint while its label is being written.
+        AddCheckpoint
+    ]
+);
+
+const KEY_CONTEXT: &str = "Recorder";
+
+pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
+    // Only while typing: on a button, Return presses that button.
+    [KeyBinding::new(
+        "enter",
+        AddCheckpoint,
+        Some("Recorder > TextInput"),
+    )]
+}
 
 /// How often the times on screen are brought up to date.
 const TICK: Duration = Duration::from_millis(250);
@@ -34,7 +57,7 @@ const CHECK: Duration = Duration::from_millis(100);
 /// Distance between the panel and the edges of the display.
 const MARGIN: f32 = 24.;
 const PANEL_WIDTH: f32 = 320.;
-const PANEL_HEIGHT: f32 = 360.;
+const PANEL_HEIGHT: f32 = 600.;
 
 pub enum RecorderEvent {
     /// Nothing more will be recorded, and everything that could be saved is.
@@ -45,11 +68,22 @@ pub struct Recorder {
     pub id: SessionId,
     name: SharedString,
     app: SharedString,
+    /// When recording started.
     title: SharedString,
+    scope: Scope,
+    /// Asks for the title it has now.
+    current_title: Box<dyn Fn() -> Option<String>>,
     live: Arc<LiveRecording>,
     status: Status,
     /// Why the last press of Resume did nothing.
     refused: Option<SuspendReason>,
+    /// The last press of Checkpoint added nothing.
+    checkpoint_failed: bool,
+    /// Whether the keyboard shortcut could be registered.
+    has_shortcut: bool,
+    /// Registered until this is dropped. `None` once the recording has ended.
+    shortcut: Option<Box<dyn Any>>,
+    _presses: Task<()>,
     /// Observes clicks. `None` once the recording has ended.
     observer: Option<Box<dyn Observing>>,
     _guard: Task<()>,
@@ -69,15 +103,17 @@ impl Recorder {
         system: &dyn System,
         cx: &mut Context<Self>,
     ) -> Self {
+        let scope = Scope::Window(window.id);
         let mut capture = Capture::new(
             live.clone(),
             window.app.name.clone(),
-            Scope::Window(window.id),
+            scope,
             cx.background_executor().clone(),
         );
         let Watch {
             check,
             camera,
+            title: current_title,
             observer,
         } = system.watch(window, Box::new(move |input| capture.receive(input)));
         let guard = guard(live.clone(), check, cx);
@@ -98,10 +134,24 @@ impl Recorder {
                 }
             }
         });
+        // The press can arrive while GPUI is busy, so it is only passed on.
+        let (press, pressed) = async_channel::unbounded();
+        let shortcut = system.shortcut(Box::new(move || {
+            // Fails only if the recorder is gone.
+            let _ = press.try_send(());
+        }));
+        let presses = cx.spawn(async move |this, cx| {
+            while pressed.recv().await.is_ok() {
+                if this.update(cx, |this, cx| this.toggle(cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let quit = cx.on_app_quit(|this, cx| {
             // Fails only if it was stopped already.
             let _ = this.end(cx);
             this.observer = None;
+            this.shortcut = None;
             // GPUI gives the returned future only a moment, so wait here. Encoding and writing
             // still happen on another thread, as they do everywhere else.
             thread::scope(|scope| {
@@ -114,9 +164,15 @@ impl Recorder {
             name: name.into(),
             app: window.app.name.clone().into(),
             title: ui::window_title(window),
+            scope,
+            current_title,
             status: live.status(cx.background_executor().now()),
             live,
             refused: None,
+            checkpoint_failed: false,
+            has_shortcut: shortcut.is_some(),
+            shortcut,
+            _presses: presses,
             observer: Some(observer),
             _guard: guard,
             _sampling: sampling,
@@ -144,6 +200,39 @@ impl Recorder {
             _ => None,
         };
         self.changed(resumed.is_ok(), cx);
+    }
+
+    /// Does what the button now on screen would do. Going by that, and not by a state that is
+    /// not shown yet, means that a press meant as Pause never resumes.
+    fn toggle(&mut self, cx: &mut Context<Self>) {
+        match self.status.state {
+            state if can_pause(state) => self.pause(cx),
+            SessionState::Paused(_) => self.resume(cx),
+            _ => {}
+        }
+    }
+
+    /// Marks this moment. Returns whether that was accepted.
+    pub fn checkpoint(&mut self, label: &str, cx: &mut Context<Self>) -> bool {
+        let now = cx.background_executor().now();
+        // Before asking for the title: that is none of our business during a pause.
+        let is_recording = self.live.interval().is_some();
+        let added = is_recording && {
+            let window = WindowContext {
+                app: self.app.to_string(),
+                title: (self.current_title)(),
+            };
+            let label = HumanLabel::new(label);
+            self.live.checkpoint(now, self.scope, label, window).is_ok()
+        };
+        self.checkpoint_failed = !added;
+        // Also if it was refused, because that can leave a mark. Saving nothing is harmless.
+        self.changed(true, cx);
+        added
+    }
+
+    fn can_checkpoint(&self) -> bool {
+        self.status.state == SessionState::Recording
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
@@ -190,6 +279,10 @@ impl Recorder {
         }
         if matches!(self.status.state, SessionState::Stopping) || !self.is_active() {
             self.observer = None;
+            self.shortcut = None;
+        }
+        if !self.can_checkpoint() {
+            self.checkpoint_failed = false;
         }
         if was_active && !self.is_active() {
             cx.emit(RecorderEvent::Ended);
@@ -203,7 +296,7 @@ impl Recorder {
         Some(format!("{problem} What was saved before that is kept.").into())
     }
 
-    /// What the user should know about a suspension, or about a refused Resume.
+    /// What the user should know about a suspension, or about a press that did nothing.
     pub fn explanation(&self) -> Option<SharedString> {
         match (self.refused, self.status.state) {
             (Some(reason), SessionState::Paused(_)) => {
@@ -211,6 +304,9 @@ impl Recorder {
             }
             (None, SessionState::Paused(PauseReason::Suspended(reason))) => {
                 Some(ui::suspend_reason(reason).into())
+            }
+            (_, SessionState::Recording) if self.checkpoint_failed => {
+                Some("Checkpoint not added. Try again in a moment.".into())
             }
             _ => None,
         }
@@ -285,6 +381,27 @@ fn state(state: SessionState, cx: &App) -> Div {
 fn explanation(recorder: &Recorder) -> Option<Div> {
     let text = recorder.explanation()?;
     Some(div().child(text!(id = "explanation", text)))
+}
+
+fn shortcut(recorder: &Recorder, cx: &App) -> Div {
+    let (id, text, color) = if recorder.has_shortcut {
+        (
+            "shortcut",
+            "Control-Option-Command-P pauses and resumes from any app.",
+            theme::colors(cx).muted,
+        )
+    } else {
+        (
+            "shortcut-unavailable",
+            "Shortcut unavailable: macOS did not accept Control-Option-Command-P, perhaps \
+             because another app uses it. Use the buttons here to pause and resume.",
+            theme::colors(cx).foreground,
+        )
+    };
+    div()
+        .text_color(color)
+        .debug_selector(|| id.into())
+        .child(text!(id = "shortcut", text))
 }
 
 fn figures(status: &Status, cx: &App) -> Div {
@@ -402,8 +519,10 @@ impl Render for RecordingScreen {
             )
             .child(figures(&recorder.status, cx))
             .child(controls(&self.recorder, &self.toggle_focus, cx))
+            .child(shortcut(recorder, cx).max_w(px(640.)))
             .child(div().max_w(px(640.)).text_color(muted).child(text!(
-                "The recorder panel has the same controls and stays above other apps. Closing \
+                "The recorder panel has the same controls and a Checkpoint button, which marks a \
+                 moment that matters. It stays above other apps. Closing \
                  the panel, closing this window or quitting Demonstral stops the recording and \
                  saves it."
             )))
@@ -414,6 +533,7 @@ impl Render for RecordingScreen {
 /// The small window that stays above other apps during a recording.
 pub struct Panel {
     recorder: Entity<Recorder>,
+    label: Entity<TextInput>,
     focus_handle: FocusHandle,
     toggle_focus: FocusHandle,
 }
@@ -472,9 +592,65 @@ impl Panel {
         window.focus(&focus_handle, cx);
         Self {
             recorder,
+            label: cx.new(|cx| TextInput::new("Checkpoint label (optional)", cx)),
             focus_handle,
             toggle_focus: cx.focus_handle().tab_stop(true),
         }
+    }
+
+    /// Keeps the label if the checkpoint was not accepted.
+    fn add_checkpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.label.read(cx).text().clone();
+        let added = self
+            .recorder
+            .update(cx, |recorder, cx| recorder.checkpoint(&text, cx));
+        if added {
+            self.label.update(cx, |label, cx| label.clear(window, cx));
+        }
+    }
+
+    fn checkpoint(&self, cx: &Context<Self>) -> Div {
+        let muted = theme::colors(cx).muted;
+        let can_checkpoint = self.recorder.read(cx).can_checkpoint();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_color(muted)
+                    .child(text!(id = "label", "Checkpoint label (optional)")),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "checkpoint-label".into())
+                    .child(self.label.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(if can_checkpoint {
+                        ui::secondary_button(
+                            "checkpoint",
+                            "Checkpoint",
+                            cx,
+                            cx.listener(|this, _, window, cx| this.add_checkpoint(window, cx)),
+                        )
+                        .debug_selector(|| "checkpoint".into())
+                    } else {
+                        ui::unavailable_button("no-checkpoint", "Checkpoint", cx)
+                            .debug_selector(|| "no-checkpoint".into())
+                    })
+                    .when(!can_checkpoint, |row| {
+                        row.child(
+                            div()
+                                .text_color(muted)
+                                .child(text!(id = "why", "Only while recording")),
+                        )
+                    }),
+            )
     }
 
     fn content(&self, cx: &Context<Self>) -> AnyElement {
@@ -514,6 +690,8 @@ impl Panel {
             )
             .child(figures(&recorder.status, cx))
             .child(controls(&self.recorder, &self.toggle_focus, cx))
+            .child(shortcut(recorder, cx))
+            .child(self.checkpoint(cx))
             .into_any_element()
     }
 }
@@ -523,7 +701,11 @@ impl Render for Panel {
         let colors = theme::colors(cx);
         div()
             .id("panel")
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &AddCheckpoint, window, cx| {
+                this.add_checkpoint(window, cx);
+            }))
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .size_full()

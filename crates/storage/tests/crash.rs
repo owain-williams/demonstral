@@ -7,7 +7,10 @@ use std::{
     process::{Command, Stdio},
 };
 
-use demonstral_engine::{Action, Interruption, SessionAction, SessionState};
+use demonstral_engine::{
+    Action, Checkpoint, HumanLabel, Image, Interruption, NoImage, SessionAction, SessionState,
+    WindowContext,
+};
 use demonstral_storage::SessionStore;
 
 const ROOT: &str = "DEMONSTRAL_CRASH_TEST_ROOT";
@@ -26,9 +29,14 @@ fn record_until_killed() {
     let mut recording = store.start_recording(id).unwrap();
     let mut stdout = std::io::stdout();
     for at_ms in 0..=u64::MAX {
-        let action = Action::Checkpoint {
-            label: Some(format!("moment {at_ms}")),
-        };
+        let action = Action::Checkpoint(Box::new(Checkpoint {
+            label: HumanLabel::new(&format!("moment {at_ms}")),
+            window: WindowContext {
+                app: "Synthetic".into(),
+                title: None,
+            },
+            image: Image::Unavailable(NoImage::NotInTime),
+        }));
         let event = recording.append(at_ms, action, vec![]).unwrap();
         writeln!(stdout, "\n{SAVED}{event}").unwrap();
         stdout.flush().unwrap();

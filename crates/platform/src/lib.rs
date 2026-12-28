@@ -3,7 +3,8 @@
 //! Clicks are observed only by an [`Observer`], and pixels are read only by a [`Camera`]. The
 //! app creates both when the user starts recording. Everything else here does neither: the
 //! setup screen reads permission status and the window list and draws an outline, and the
-//! guard reports whether the selected window is safely in use.
+//! guard reports whether the selected window is safely in use. A [`Shortcut`] hears of one key
+//! combination and nothing else.
 
 pub mod accessibility;
 mod guard;
@@ -11,6 +12,7 @@ mod mouse;
 mod outline;
 mod permissions;
 mod screenshot;
+mod shortcut;
 mod windows;
 
 pub use guard::{Found, Guard, secure_input};
@@ -18,12 +20,13 @@ pub use mouse::{Handler, Input, Missed, Observer};
 pub use outline::Outline;
 pub use permissions::{Permission, is_granted, request};
 pub use screenshot::{Camera, NoShot};
-pub use windows::{AppWindow, Frame, Window, app_windows, on_screen_windows};
+pub use shortcut::Shortcut;
+pub use windows::{AppWindow, Frame, Window, app_windows, on_screen_windows, window_title};
 
 /// Whether this build can capture what the user does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureSupport {
-    /// Clicks with screenshots, and no other interaction.
+    /// Clicks and checkpoints with screenshots, and no other interaction.
     Clicks,
 }
 

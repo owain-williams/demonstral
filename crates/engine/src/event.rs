@@ -21,7 +21,7 @@ pub struct Event {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Action {
     /// The user marked this moment by hand.
-    Checkpoint { label: Option<String> },
+    Checkpoint(Box<Checkpoint>),
     /// One press and release of the main mouse button, without dragging.
     Click(Box<Click>),
 }
@@ -33,6 +33,40 @@ pub struct Click {
     pub target: Target,
     pub before: Image,
     pub after: Image,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Checkpoint {
+    pub label: Option<HumanLabel>,
+    /// The window being recorded, which the user was not necessarily pointing at.
+    pub window: WindowContext,
+    pub image: Image,
+}
+
+/// Text the user wrote during the recording. Never something that was observed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HumanLabel {
+    pub text: String,
+    pub source: HumanSource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HumanSource {
+    Human,
+}
+
+impl HumanLabel {
+    /// `None` if nothing but spaces was written.
+    pub fn new(text: &str) -> Option<Self> {
+        let text = text.trim();
+        (!text.is_empty()).then(|| Self {
+            text: text.into(),
+            source: HumanSource::Human,
+        })
+    }
 }
 
 /// Where an interaction happened.
@@ -133,11 +167,14 @@ pub enum IncompleteCause {
 }
 
 impl Action {
-    /// A first instruction for the step, made only of what was observed.
+    /// A first instruction for the step, made only of what was observed or, for a checkpoint,
+    /// of the user's own label.
     pub fn instruction(&self) -> String {
         match self {
-            Self::Checkpoint { label: Some(label) } => label.clone(),
-            Self::Checkpoint { label: None } => "Checkpoint".into(),
+            Self::Checkpoint(checkpoint) => match &checkpoint.label {
+                Some(label) => label.text.clone(),
+                None => "Checkpoint".into(),
+            },
             Self::Click(click) => match &click.target {
                 Target::Accessibility {
                     role,
@@ -216,6 +253,37 @@ mod tests {
         });
         assert_eq!(json, expected);
         assert_eq!(serde_json::from_value::<Action>(json).unwrap(), action);
+    }
+
+    #[test]
+    fn a_checkpoint_label_is_marked_as_written_by_a_person() {
+        let checkpoint = |label| {
+            Action::Checkpoint(Box::new(Checkpoint {
+                label: HumanLabel::new(label),
+                window: WindowContext {
+                    app: "Fixture".into(),
+                    title: None,
+                },
+                image: Image::Unavailable(NoImage::NotInTime),
+            }))
+        };
+        let action = checkpoint("  Price shown ");
+        let json = serde_json::to_value(&action).unwrap();
+        let expected = serde_json::json!({
+            "kind": "checkpoint",
+            "label": {"text": "Price shown", "source": "human"},
+            "window": {"app": "Fixture", "title": null},
+            "image": {"unavailable": "notInTime"},
+        });
+        assert_eq!(json, expected);
+        assert_eq!(serde_json::from_value::<Action>(json).unwrap(), action);
+        assert_eq!(action.instruction(), "Price shown");
+        let unlabelled = checkpoint(" ");
+        assert_eq!(
+            serde_json::to_value(&unlabelled).unwrap()["label"],
+            serde_json::Value::Null
+        );
+        assert_eq!(unlabelled.instruction(), "Checkpoint");
     }
 
     #[test]

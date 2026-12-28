@@ -67,6 +67,8 @@ fn nothing_reads_the_clipboard_field_values_keys_or_the_whole_screen() {
         "addGlobalMonitor",
         "addLocalMonitor",
         "AXObserver",
+        "GetEventMonitorTarget",
+        "GetEventDispatcherTarget",
         // Pixels, other than of a single window.
         "initWithDisplay",
         "WindowListCreateImage",
@@ -90,6 +92,14 @@ fn input_is_observed_in_one_place_and_only_once_recording_starts() {
     makers.sort();
     let expected = ["app/src/system.rs", "platform/src/lib.rs"].map(PathBuf::from);
     assert_eq!(makers, expected);
+}
+
+#[test]
+fn the_shortcut_is_the_only_thing_asked_of_the_keyboard() {
+    let shortcut = Path::new("platform/src/shortcut.rs");
+    for name in ["RegisterEventHotKey", "InstallEventHandler"] {
+        assert_eq!(users(name), [shortcut], "{name}");
+    }
 }
 
 #[test]

@@ -222,7 +222,11 @@ mod tests {
     use demonstral_engine::{Mapping, Scope, ScreenPoint};
 
     use super::*;
-    use crate::{SessionStore, journal::Sink, tests::ready_session};
+    use crate::{
+        SessionStore,
+        journal::Sink,
+        tests::{checkpoint, ready_session},
+    };
 
     /// A disk with room for `free` more bytes.
     struct FullDisk {
@@ -250,10 +254,6 @@ mod tests {
         }
     }
 
-    fn checkpoint() -> Action {
-        Action::Checkpoint { label: None }
-    }
-
     #[test]
     fn a_full_disk_stops_the_recording_and_keeps_what_was_saved() {
         for can_truncate in [true, false] {
@@ -271,7 +271,7 @@ mod tests {
 
             let mut saved = Vec::new();
             let error = loop {
-                match recording.append(saved.len() as u64, checkpoint(), vec![]) {
+                match recording.append(saved.len() as u64, checkpoint(""), vec![]) {
                     Ok(event) => saved.push(event),
                     Err(error) => break error,
                 }
@@ -284,7 +284,7 @@ mod tests {
             assert_eq!(recording.state(), SessionState::Interrupted);
             // Nothing more is accepted, even if space has been freed since.
             let stopped = Error::WrongTime(SessionState::Interrupted).to_string();
-            let append = recording.append(99, checkpoint(), vec![]);
+            let append = recording.append(99, checkpoint(""), vec![]);
             assert_eq!(append.unwrap_err().to_string(), stopped);
             assert_eq!(
                 recording.save_image(b"png").unwrap_err().to_string(),
@@ -311,14 +311,14 @@ mod tests {
         let store = SessionStore::new(root.path());
         let id = ready_session(&store);
         let mut recording = store.start_recording(id).unwrap();
-        let event = recording.append(1, checkpoint(), vec![]).unwrap();
+        let event = recording.append(1, checkpoint(""), vec![]).unwrap();
 
         let assets = recording.dir.join(ASSETS_DIR);
         fs::set_permissions(&assets, Permissions::from_mode(0o500)).unwrap();
         assert!(matches!(recording.save_image(b"png"), Err(Error::Io(..))));
         fs::set_permissions(&assets, Permissions::from_mode(0o700)).unwrap();
 
-        assert!(recording.append(2, checkpoint(), vec![]).is_err());
+        assert!(recording.append(2, checkpoint(""), vec![]).is_err());
         drop(recording);
         let session = store.open(id).unwrap();
         assert_eq!(session.journal.events[0].id, event);
@@ -331,12 +331,12 @@ mod tests {
         let store = SessionStore::new(root.path());
         let id = ready_session(&store);
         let mut recording = store.start_recording(id).unwrap();
-        recording.append(1, checkpoint(), vec![]).unwrap();
+        recording.append(1, checkpoint(""), vec![]).unwrap();
 
         let dir = recording.dir.clone();
         fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
         assert!(recording.transition(SessionAction::Pause, 2).is_err());
-        assert!(recording.append(2, checkpoint(), vec![]).is_err());
+        assert!(recording.append(2, checkpoint(""), vec![]).is_err());
         drop(recording);
 
         // Not even the interruption could be written, but it is recognised and the saved

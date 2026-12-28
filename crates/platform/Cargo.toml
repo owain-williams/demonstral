@@ -34,6 +34,11 @@ objc2-core-graphics = "0.3.2"
 objc2-foundation = "0.3.2"
 objc2-screen-capture-kit = "0.3.2"
 
+# Carbon needs the main thread, which the usual harness does not use.
+[[test]]
+name = "shortcut"
+harness = false
+
 # `test` runs the probe's own safety tests, which need no permission.
 [[example]]
 name = "probe"

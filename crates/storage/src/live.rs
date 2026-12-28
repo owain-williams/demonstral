@@ -8,9 +8,10 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Chosen, Click, FinishedClick, Frame, Frames, Gate, Image, Incomplete, IncompleteCause,
-    Interruption, Interval, InvalidTransition, NoImage, NotRecording, PauseReason, Scope,
-    SessionAction, SessionState, Shot, SuspendReason, Target, WindowContext,
+    Action, Checkpoint, Chosen, Click, FinishedCheckpoint, FinishedClick, Frame, Frames, Gate,
+    HumanLabel, Image, Incomplete, IncompleteCause, Interruption, Interval, InvalidTransition,
+    NoImage, NotRecording, PauseReason, Scope, SessionAction, SessionState, Shot, SuspendReason,
+    Target, WindowContext,
 };
 use demonstral_model::AssetId;
 use demonstral_policy::Surroundings;
@@ -75,8 +76,9 @@ pub struct Status {
 /// `expire` from somewhere that keeps running if the checks do not.
 ///
 /// Screenshots are kept in memory until a click needs them. Pausing, suspending or stopping
-/// drops them in the same call. A click is saved once its image from afterwards is known, for
-/// which `settle` has to be called several times a second.
+/// drops them in the same call. A click is saved once its image from afterwards is known, and a
+/// checkpoint once no earlier click can be missing, for which `settle` has to be called several
+/// times a second.
 pub struct LiveRecording {
     started: Instant,
     live: Mutex<Live>,
@@ -103,6 +105,7 @@ enum Entry {
     Change(SessionAction, u64),
     Action(u64, Action),
     Click(Box<FinishedClick>),
+    Checkpoint(Box<FinishedCheckpoint>),
     /// With the index of the stretch it is in.
     Incomplete(usize, Incomplete),
 }
@@ -172,8 +175,31 @@ impl LiveRecording {
     pub fn next_interaction(&self, at: Instant) -> bool {
         let at_ms = self.ms(at);
         let mut live = self.live();
-        let finished = live.frames.next_interaction(at_ms);
-        live.queue_click(finished)
+        live.finish_before(at_ms)
+    }
+
+    /// The user marks this moment. Keeps the last image of the window recorded as `scope`, and
+    /// drops everything if nothing may be observed now. Afterwards there can be something to
+    /// save, also if there was no room for the checkpoint.
+    pub fn checkpoint(
+        &self,
+        now: Instant,
+        scope: Scope,
+        label: Option<HumanLabel>,
+        window: WindowContext,
+    ) -> Result<(), Refused> {
+        let at_ms = self.ms(now);
+        let mut live = self.live();
+        if live.gate.interval().is_none() || live.risk_at(at_ms).is_some() {
+            return Err(Refused::NotRecording);
+        }
+        if live.is_full() {
+            live.mark_incomplete(at_ms, at_ms, IncompleteCause::QueueFull);
+            return Err(Refused::QueueFull);
+        }
+        let finished = live.frames.checkpoint(at_ms, scope, label, window);
+        live.queue_click(finished);
+        Ok(())
     }
 
     /// Asks to take a screenshot, which starts now. `None` if nothing may be captured, or if
@@ -208,14 +234,17 @@ impl LiveRecording {
         }
     }
 
-    /// Completes the click that waits for its image from afterwards, if that is known by now.
+    /// Completes the click that waits for its image from afterwards, if that is known by now,
+    /// or the checkpoints that wait for clicks from before them.
     /// Call this only if every press so far has been passed on. Returns whether there is
     /// something to save.
     pub fn settle(&self, now: Instant) -> bool {
         let now_ms = self.ms(now);
         let mut live = self.live();
         let finished = live.frames.settle(now_ms);
-        live.queue_click(finished)
+        let checkpoints = live.frames.settle_checkpoints(now_ms);
+        let is_finished = live.queue_click(finished);
+        live.queue_checkpoints(checkpoints) || is_finished
     }
 
     /// Suspends or resumes as the surroundings require. Returns whether that changed
@@ -327,7 +356,10 @@ impl LiveRecording {
             let Some(entry) = self.live().queue.pop_front() else {
                 return;
             };
-            let is_step = matches!(entry, Entry::Action(..) | Entry::Click(_));
+            let is_step = matches!(
+                entry,
+                Entry::Action(..) | Entry::Click(_) | Entry::Checkpoint(_)
+            );
             let saved = write(&mut writer, entry);
             let mut live = self.live();
             match saved {
@@ -345,6 +377,7 @@ impl LiveRecording {
                     let interrupted = live.gate.apply(interrupt, 0);
                     debug_assert!(interrupted.is_ok());
                     live.queue.clear();
+                    live.frames.take_checkpoints(u64::MAX);
                     live.frames.end(NoImage::Stopped);
                     live.problem = Some(error.to_string());
                 }
@@ -369,6 +402,8 @@ impl Live {
             if let Some((_, ended)) = self.stretches.last_mut() {
                 ended.get_or_insert(at_ms);
             }
+            let checkpoints = self.frames.take_checkpoints(u64::MAX);
+            self.queue_checkpoints(checkpoints);
             let finished = self.frames.end(match action {
                 SessionAction::Stop => NoImage::Stopped,
                 _ => NoImage::Paused,
@@ -381,19 +416,38 @@ impl Live {
         Ok(())
     }
 
-    /// Whether something observed in `during` can still be accepted. Finishes the click before
+    /// Whether something observed in `during` can still be accepted. Finishes what came before
     /// it, so that everything is saved in order.
     fn admit(&mut self, during: Interval, at_ms: u64) -> Result<(), Refused> {
         self.gate
             .admit(during)
             .map_err(|NotRecording| Refused::NotRecording)?;
-        let finished = self.frames.next_interaction(at_ms);
-        self.queue_click(finished);
-        if self.queue.len() >= QUEUE {
+        self.finish_before(at_ms);
+        if self.is_full() {
             self.mark_incomplete(at_ms, at_ms, IncompleteCause::QueueFull);
             return Err(Refused::QueueFull);
         }
         Ok(())
+    }
+
+    /// The window was used at `at_ms`. Returns whether there is something to save.
+    fn finish_before(&mut self, at_ms: u64) -> bool {
+        let checkpoints = self.frames.take_checkpoints(at_ms);
+        let is_marked = self.queue_checkpoints(checkpoints);
+        let finished = self.frames.next_interaction(at_ms);
+        self.queue_click(finished) || is_marked
+    }
+
+    /// Checkpoints that are not queued yet have a place too.
+    fn is_full(&self) -> bool {
+        self.queue.len() + self.frames.checkpoints() >= QUEUE
+    }
+
+    fn queue_checkpoints(&mut self, checkpoints: Vec<FinishedCheckpoint>) -> bool {
+        let is_finished = !checkpoints.is_empty();
+        let checkpoints = checkpoints.into_iter().map(Box::new);
+        self.queue.extend(checkpoints.map(Entry::Checkpoint));
+        is_finished
     }
 
     /// There is always room, because the click was admitted.
@@ -499,6 +553,19 @@ fn write(writer: &mut Option<Recording>, entry: Entry) -> Result<(), Error> {
             }));
             recording.append(click.at_ms, action, evidence).map(drop)
         }
+        Entry::Checkpoint(checkpoint) => {
+            let image = save_image(recording, checkpoint.image)?;
+            let evidence = image.screenshot().map(|screenshot| screenshot.asset);
+            let action = Action::Checkpoint(Box::new(Checkpoint {
+                label: checkpoint.label,
+                window: checkpoint.window,
+                image,
+            }));
+            let evidence = Vec::from_iter(evidence);
+            recording
+                .append(checkpoint.at_ms, action, evidence)
+                .map(drop)
+        }
     }
 }
 
@@ -558,7 +625,10 @@ mod tests {
     use demonstral_policy::{Focus, WindowOwnership};
 
     use super::*;
-    use crate::{Session, SessionId, SessionStore, tests::ready_session};
+    use crate::{
+        Session, SessionId, SessionStore,
+        tests::{checkpoint, ready_session},
+    };
 
     const SECRET: &str = "synthetic-secret-4929";
     const WINDOW: Scope = Scope::Window(1);
@@ -606,9 +676,7 @@ mod tests {
             self.live.offer(Observation {
                 during,
                 at_ms,
-                action: Action::Checkpoint {
-                    label: Some(text.into()),
-                },
+                action: checkpoint(text),
             })
         }
 
@@ -1242,5 +1310,116 @@ mod tests {
         assert_eq!(journal.events.len(), QUEUE);
         assert!(matches!(journal.events[0].action, Action::Click(_)));
         assert_eq!(journal.incomplete[0].start_ms, 500);
+    }
+
+    impl Fixture {
+        fn mark(&self, at: u64, label: &str) -> Result<(), Refused> {
+            let window = WindowContext {
+                app: "Fixture".into(),
+                title: Some("Fixture Controls".into()),
+            };
+            self.live
+                .checkpoint(self.at(at), WINDOW, HumanLabel::new(label), window)
+        }
+
+        /// Every event as its time and what it is.
+        fn events(&self) -> Vec<(u64, String)> {
+            let events = self.open().journal.events.into_iter();
+            events
+                .map(|event| (event.at_ms, event.action.instruction()))
+                .collect()
+        }
+    }
+
+    const CLICK: &str = "Click a control that could not be identified";
+
+    #[test]
+    fn a_checkpoint_is_saved_with_its_label_window_and_image() {
+        let test = Fixture::new();
+        test.sample(100, 150, 5);
+        test.mark(400, " Price shown ").unwrap();
+        assert!(!test.live.settle(test.at(500)), "a click may be on its way");
+        assert!(test.live.settle(test.at(700)));
+        test.live.save();
+        assert_eq!(test.live.status(test.at(700)).steps, 1);
+        test.live.stop(test.at(2000)).unwrap();
+        test.live.save();
+        let session = test.open();
+        let [event] = &session.journal.events[..] else {
+            panic!("{:?}", session.journal.events);
+        };
+        let Action::Checkpoint(checkpoint) = &event.action else {
+            panic!("{event:?}");
+        };
+        assert_eq!(event.at_ms, 400);
+        assert_eq!(event.evidence, [AssetId(1)]);
+        assert_eq!(checkpoint.label, HumanLabel::new("Price shown"));
+        assert_eq!(checkpoint.window.title.as_deref(), Some("Fixture Controls"));
+        assert!(matches!(&checkpoint.image, Image::Captured(image) if image.taken_until_ms == 150));
+        assert_eq!(test.saved(), [5]);
+        let step = &session.workflow.steps()[0];
+        assert_eq!(step.instruction, "Price shown");
+        assert_eq!(step.source_events, [event.id]);
+    }
+
+    #[test]
+    fn checkpoints_and_clicks_are_saved_in_the_order_in_which_they_were_made() {
+        let test = Fixture::new();
+        test.click(100).unwrap();
+        test.mark(300, "one").unwrap();
+        // Looked up only after the checkpoint, although it was made before.
+        test.click(200).unwrap();
+        test.click(400).unwrap();
+        test.mark(500, "two").unwrap();
+        test.mark(501, "three").unwrap();
+        test.live.stop(test.at(600)).unwrap();
+        test.live.save();
+        let expected = [
+            (100, CLICK),
+            (200, CLICK),
+            (300, "one"),
+            (400, CLICK),
+            (500, "two"),
+            (501, "three"),
+        ];
+        assert_eq!(
+            test.events(),
+            expected.map(|(at, what)| (at, what.to_string()))
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_is_refused_unless_recording_is_going_on_and_safe() {
+        let test = Fixture::new();
+        test.mark(50, "kept").unwrap();
+        test.live.pause(test.at(100)).unwrap();
+        assert_eq!(test.mark(150, SECRET), Err(Refused::NotRecording));
+        test.live.resume(test.at(200)).unwrap();
+        test.live.check(AWAY, test.at(300));
+        assert_eq!(test.mark(350, SECRET), Err(Refused::NotRecording));
+        test.live.check(SAFE, test.at(400));
+        // The checks have stopped, but nobody has noticed yet.
+        let late = 401 + CHECK_LASTS;
+        assert_eq!(test.mark(late, SECRET), Err(Refused::NotRecording));
+        test.live.stop(test.at(late)).unwrap();
+        assert_eq!(test.mark(late, SECRET), Err(Refused::NotRecording));
+        test.live.save();
+        assert_eq!(test.events(), [(50, "kept".to_string())]);
+        assert!(!contains(&test.dir(), SECRET));
+    }
+
+    #[test]
+    fn a_checkpoint_without_room_is_marked_as_incomplete() {
+        let test = Fixture::new();
+        for at in 0..QUEUE as u64 {
+            test.mark(100 + at, "queued").unwrap();
+        }
+        assert_eq!(test.mark(500, SECRET), Err(Refused::QueueFull));
+        test.live.stop(test.at(600)).unwrap();
+        test.live.save();
+        let journal = test.open().journal;
+        assert_eq!(journal.events.len(), QUEUE);
+        assert_eq!(journal.incomplete[0].start_ms, 500);
+        assert!(!contains(&test.dir(), SECRET));
     }
 }

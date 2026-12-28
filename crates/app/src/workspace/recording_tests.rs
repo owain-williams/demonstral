@@ -3,9 +3,9 @@
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 
 use demonstral_engine::{
-    Action, Bounds, Click, Gap, Image, IncompleteCause, Interruption, Label, LabelSource, Mapping,
-    NoImage, PauseReason, Scope, ScreenPoint, Screenshot, SessionAction, SessionState,
-    SuspendReason, Target, WindowContext,
+    Action, Bounds, Checkpoint, Click, Gap, HumanSource, Image, IncompleteCause, Interruption,
+    Label, LabelSource, Mapping, NoImage, PauseReason, Scope, ScreenPoint, Screenshot,
+    SessionAction, SessionState, SuspendReason, Target, WindowContext,
 };
 use demonstral_model::AssetId;
 use demonstral_platform::{Found, Input, Missed, NoShot, Permission};
@@ -469,7 +469,14 @@ fn renders_the_panel_in_light_and_dark() {
         "Notes",
         "A note with a title that is far too long to fit on one line of the panel",
     );
-    for state in ["recording", "paused", "suspended", "refused", "failed"] {
+    for state in [
+        "recording",
+        "no-shortcut",
+        "paused",
+        "suspended",
+        "refused",
+        "failed",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let store = SessionStore::new(root.path());
         let id = store.create("Book a slot", "").unwrap();
@@ -501,6 +508,7 @@ fn renders_the_panel_in_light_and_dark() {
             cx.set_global(CurrentAppearance(WindowAppearance::Light));
             let mac = FakeMac::default();
             mac.state().surroundings = surroundings;
+            mac.state().shortcut_is_taken = state == "no-shortcut";
             let recorder =
                 cx.new(|cx| Recorder::new(id, "Book a slot".into(), &scope, live, &mac, cx));
             if state == "refused" {
@@ -1021,4 +1029,238 @@ fn quitting_waits_until_the_last_click_and_its_image_are_saved(cx: &mut TestAppC
     assert!(matches!(clicks[0].1.before, Image::Captured(_)));
     assert_eq!(clicks[0].1.after, Image::Unavailable(NoImage::Stopped));
     assert_eq!(test.assets(), 1);
+}
+
+impl Test {
+    /// Presses a button of the panel, which the observer sees as well.
+    fn press_in_panel(&self, selector: &'static str) {
+        self.press(Found::Elsewhere);
+        click(&mut self.panel().unwrap(), selector);
+    }
+
+    fn checkpoints(&self) -> Vec<(u64, Checkpoint)> {
+        let events = self.session().journal.events.into_iter();
+        events
+            .filter_map(|event| match event.action {
+                Action::Checkpoint(checkpoint) => Some((event.at_ms, *checkpoint)),
+                Action::Click(_) => None,
+            })
+            .collect()
+    }
+
+    fn press_shortcut(&self) -> bool {
+        let is_registered = self.mac.press_shortcut();
+        self.main.run_until_parked();
+        is_registered
+    }
+}
+
+#[gpui::test]
+fn a_checkpoint_becomes_one_step_with_the_label_typed_in_the_panel(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(1200);
+    // The title has changed since recording started.
+    test.mac.state().windows[0].title = Some("Prices".into());
+    let mut panel = test.panel().unwrap();
+    test.press(Found::Elsewhere);
+    click(&mut panel, "checkpoint-label");
+    panel.simulate_input("Price shown");
+    test.press_in_panel("checkpoint");
+    test.wait(700);
+    assert_eq!(test.status().steps, 1);
+    // The field is empty again, and Return adds one as well.
+    click(&mut panel, "checkpoint-label");
+    press("enter", &mut panel);
+    test.wait(700);
+    assert_eq!(test.status().steps, 2);
+    test.click("stop");
+
+    let checkpoints = test.checkpoints();
+    assert_eq!(checkpoints.len(), 2);
+    let (at_ms, first) = &checkpoints[0];
+    assert_eq!(*at_ms, 1200);
+    let label = first.label.as_ref().unwrap();
+    assert_eq!(
+        (label.text.as_str(), label.source),
+        ("Price shown", HumanSource::Human)
+    );
+    assert_eq!(
+        (first.window.app.as_str(), first.window.title.as_deref()),
+        ("Notes", Some("Prices"))
+    );
+    let Image::Captured(image) = first.image else {
+        panic!("{first:?}");
+    };
+    assert_eq!(
+        (image.scope, image.taken_until_ms),
+        (Scope::Window(1), 1000)
+    );
+    assert_eq!(checkpoints[1].1.label, None);
+
+    let session = test.session();
+    assert_eq!(session.journal.events.len(), 2, "none is a click");
+    assert!(session.journal.incomplete.is_empty());
+    let steps = session.workflow.steps().iter();
+    let instructions: Vec<_> = steps.map(|step| step.instruction.as_str()).collect();
+    assert_eq!(instructions, ["Price shown", "Checkpoint"]);
+    assert!(
+        test.main.debug_bounds("step-1").is_some(),
+        "both are listed"
+    );
+}
+
+#[gpui::test]
+fn a_checkpoint_without_a_screenshot_says_why(cx: &mut TestAppContext) {
+    let mut test = Test::ready(cx);
+    test.mac.state().no_shot = Some(NoShot::SystemTooOld);
+    test.click("start");
+    test.wait(1200);
+    test.press_in_panel("checkpoint");
+    test.click("stop");
+    let image = test.checkpoints()[0].1.image;
+    assert_eq!(image, Image::Unavailable(NoImage::SystemTooOld));
+}
+
+#[gpui::test]
+fn checkpoint_is_unavailable_while_paused_or_suspended(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    let mut panel = test.panel().unwrap();
+    test.wait(1200);
+    let secret = "synthetic-secret-4929";
+    let away = Surroundings {
+        active: WindowOwnership::Unselected,
+        ..Surroundings::SAFE
+    };
+    for is_paused in [true, false] {
+        if is_paused {
+            click(&mut panel, "pause");
+        } else {
+            test.surround(away);
+        }
+        assert!(panel.debug_bounds("checkpoint").is_none());
+        click(&mut panel, "no-checkpoint");
+        click(&mut panel, "checkpoint-label");
+        panel.simulate_input(secret);
+        press("enter", &mut panel);
+        if is_paused {
+            click(&mut panel, "resume");
+        } else {
+            test.surround(Surroundings::SAFE);
+        }
+        test.wait(500);
+        assert_eq!(test.status().steps, 0);
+    }
+    test.click("stop");
+    let session = test.session();
+    assert!(session.journal.events.is_empty() && session.journal.incomplete.is_empty());
+    let journal = fs::read_to_string(test.dir().join("journal.jsonl")).unwrap();
+    assert!(!journal.contains(secret));
+}
+
+#[gpui::test]
+fn a_suspension_that_is_not_shown_yet_refuses_a_checkpoint(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(1200);
+    test.suspend_unseen();
+    let added = test
+        .recorder()
+        .update(&mut test.main, |recorder, cx| recorder.checkpoint("x", cx));
+    assert!(!added);
+    let reason = PauseReason::Suspended(SuspendReason::SecureField);
+    assert_eq!(test.status().state, SessionState::Paused(reason));
+    test.click("stop");
+    assert!(test.checkpoints().is_empty());
+}
+
+#[gpui::test]
+fn the_shortcut_pauses_and_resumes_like_the_button(cx: &mut TestAppContext) {
+    let mut test = Test::ready(cx);
+    assert!(!test.mac.press_shortcut(), "only during a recording");
+    test.click("start");
+    test.wait(1200);
+    test.press(approve());
+    assert!(test.press_shortcut());
+    assert_eq!(
+        test.status().state,
+        SessionState::Paused(PauseReason::Manual)
+    );
+    let shots = test.shots();
+    assert!(!test.press(approve()), "nothing is looked at");
+    test.wait(2000);
+    assert_eq!(test.shots(), shots);
+    assert!(test.press_shortcut());
+    assert_eq!(test.status().state, SessionState::Recording);
+    // Two presses in a row are two changes.
+    test.mac.press_shortcut();
+    test.mac.press_shortcut();
+    test.main.run_until_parked();
+    assert_eq!(test.status().state, SessionState::Recording);
+
+    // While away, it prevents the automatic resume, as Pause does.
+    test.surround(Surroundings {
+        active: WindowOwnership::Unselected,
+        ..Surroundings::SAFE
+    });
+    test.press_shortcut();
+    test.surround(Surroundings::SAFE);
+    assert_eq!(
+        test.status().state,
+        SessionState::Paused(PauseReason::Manual)
+    );
+    test.click("stop");
+    assert!(!test.mac.press_shortcut(), "it is released");
+    let gaps = test.session().journal.gaps();
+    assert_eq!(
+        (gaps[0].start_ms, gaps[0].end_ms, gaps[0].reason),
+        (1200, Some(3200), PauseReason::Manual)
+    );
+    let clicks = test.clicks();
+    assert_eq!(clicks.len(), 1);
+    assert_eq!(clicks[0].1.after, Image::Unavailable(NoImage::Paused));
+}
+
+#[gpui::test]
+fn the_shortcut_cannot_resume_while_something_is_in_the_way(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    let reason = SuspendReason::SecureField;
+    let suspended = SessionState::Paused(PauseReason::Suspended(reason));
+    test.wait(500);
+    // It was meant as Pause, whatever happened since the panel was drawn.
+    test.suspend_unseen();
+    test.press_shortcut();
+    assert_eq!(test.status().state, suspended);
+
+    test.surround(Surroundings {
+        focus: Focus::Secure,
+        ..Surroundings::SAFE
+    });
+    test.press_shortcut();
+    assert_eq!(test.status().state, suspended);
+    let refusal = format!("Can't resume yet. {}", ui::suspend_reason(reason));
+    assert_eq!(test.explanation(), refusal);
+    test.surround(Surroundings::SAFE);
+    assert_eq!(test.status().state, suspended);
+    test.press_shortcut();
+    assert_eq!(test.status().state, SessionState::Recording);
+    test.click("stop");
+}
+
+#[gpui::test]
+fn without_the_shortcut_the_panel_says_so_and_still_works(cx: &mut TestAppContext) {
+    let mut test = Test::ready(cx);
+    test.mac.state().shortcut_is_taken = true;
+    test.click("start");
+    let mut panel = test.panel().unwrap();
+    for cx in [&mut panel, &mut test.main] {
+        assert!(cx.debug_bounds("shortcut-unavailable").is_some());
+    }
+    click(&mut panel, "pause");
+    assert_eq!(
+        test.status().state,
+        SessionState::Paused(PauseReason::Manual)
+    );
+    click(&mut panel, "resume");
+    assert_eq!(test.status().state, SessionState::Recording);
+    click(&mut panel, "stop");
+    assert_eq!(test.session().summary.state, SessionState::Review);
 }

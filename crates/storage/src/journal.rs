@@ -256,7 +256,7 @@ pub fn lock(file: &File) -> Result<()> {
 mod tests {
     use super::*;
 
-    const ONE: &str = r#"{"record":"event","id":"event-001","atMs":5,"action":{"kind":"checkpoint","label":null},"evidence":[]}"#;
+    const ONE: &str = r#"{"record":"event","id":"event-001","atMs":5,"action":{"kind":"checkpoint","label":null,"window":{"app":"Synthetic","title":null},"image":{"unavailable":"failed"}},"evidence":[]}"#;
 
     fn read(text: &str, may_be_cut_short: bool) -> Result<Journal> {
         let dir = tempfile::tempdir().unwrap();

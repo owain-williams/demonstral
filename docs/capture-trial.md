@@ -43,6 +43,7 @@ Bindings are the `objc2` family at 0.3.2 (`objc2` itself at 0.6), which GPUI alr
 | System secure input | `IsSecureEventInputEnabled` (Carbon), polled | One `extern "C"` declaration | None |
 | Menu, sheet and dialog ownership | Find the new window in the window list, hit-test its centre, follow `AXParent` to an `AXWindow` and compare that with the selected one | `objc2-application-services` | Accessibility |
 | Active window | `NSWorkspace.frontmostApplication`, then `AXFocusedWindow` | `objc2-app-kit`, `objc2-application-services` | Accessibility for the window |
+| Pause shortcut | `RegisterEventHotKey` (Carbon) with `kEventHotKeyExclusive`, and a handler for `kEventHotKeyPressed` only | A few `extern "C"` declarations | None |
 | Permission revoked | Poll the three checks above. Also treat a disabled tap, a tap-disabled event, an accessibility `APIDisabled` error and ScreenCaptureKit error -3801 as revocation | As above | None |
 
 `AXValue` and `AXSelectedText` hold what a field contains and must never be read. Static text usually keeps its wording in `AXValue`, so it will have no label.
@@ -79,6 +80,8 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 | 18 | At scale 2, a 540x612 point window gives a 1080x1224 pixel image with the origin from the window list. Taking one took 109 to 123 ms | Real Mac, main display only, now at 3840x2160 shown as 1920x1080 |
 | 19 | Two screenshots of an unchanged window half a second apart are identical, and two of Fixture Motion are not | Real Mac, using a small program that is not in the repository |
 | 20 | Scale and position are right on displays with negative origins | Not yet verified |
+| 21 | Control-Option-Command-P can be registered, a second exclusive registration is refused, and dropping it frees it. A made-up hotkey event reaches the handler, and a made-up key event does not | Real Mac, by `crates/platform/tests/shortcut.rs` |
+| 22 | Pressing the real keys while another app is active reaches the handler | Not yet verified |
 
 ## The guard during a recording
 

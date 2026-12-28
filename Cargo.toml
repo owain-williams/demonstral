@@ -14,6 +14,7 @@ demonstral-model = { path = "crates/model" }
 demonstral-platform = { path = "crates/platform" }
 demonstral-policy = { path = "crates/policy" }
 demonstral-storage = { path = "crates/storage" }
+async-channel = "2"
 # GPUI is pre-1.0 and breaks between releases, so its crates are pinned exactly
 # and must be upgraded together.
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }

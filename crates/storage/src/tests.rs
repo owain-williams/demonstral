@@ -1,6 +1,8 @@
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, thread, time::Duration};
 
-use demonstral_engine::{Action, PauseReason, SuspendReason};
+use demonstral_engine::{
+    Action, Checkpoint, HumanLabel, Image, NoImage, PauseReason, SuspendReason, WindowContext,
+};
 use demonstral_model::{AssetId, EventId};
 
 use super::*;
@@ -11,10 +13,15 @@ pub fn ready_session(store: &SessionStore) -> SessionId {
     id
 }
 
-fn checkpoint(label: &str) -> Action {
-    Action::Checkpoint {
-        label: Some(label.into()),
-    }
+pub fn checkpoint(label: &str) -> Action {
+    Action::Checkpoint(Box::new(Checkpoint {
+        label: HumanLabel::new(label),
+        window: WindowContext {
+            app: "Synthetic".into(),
+            title: None,
+        },
+        image: Image::Unavailable(NoImage::NotInTime),
+    }))
 }
 
 /// Every file in a directory, with its content.
@@ -387,7 +394,7 @@ fn unreadable_sessions_are_explained_and_left_unchanged() {
         id
     };
     let newer = r#""schemaVersion": 99"#;
-    let session = r#""schemaVersion": 4"#;
+    let session = r#""schemaVersion": 5"#;
     let workflow = r#""schemaVersion": 1"#;
     let cases = [
         (damage("session.json", "{", ""), "session.json", true),

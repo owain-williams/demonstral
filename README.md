@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step. **Recording has only been tested with a stand-in for macOS. Other interactions, editing steps and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and checkpoints that you add, and turns each into a step. **Recording has only been tested with a stand-in for macOS. Other interactions, editing steps and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -74,7 +74,7 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
 | `crates/exporter` | Deterministic, portable workflow bundles |
-| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
+| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the observer that captures clicks, the pause shortcut, and the camera that takes screenshots. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
 
@@ -90,11 +90,17 @@ Password managers and macOS security prompts are always excluded. They are recog
 
 ## Recording
 
-Start recording opens a small panel that stays above other apps. It shows the state, the chosen window, elapsed time, active time (without pauses) and the number of steps, with Pause or Resume and Stop. The main window has the same controls. Times come from a clock that stands still while the Mac is asleep.
+Start recording opens a small panel that stays above other apps. It shows the state, the chosen window, elapsed time, active time (without pauses) and the number of steps, with Pause or Resume, Stop and Checkpoint. The main window has the same controls, except Checkpoint. Times come from a clock that stands still while the Mac is asleep.
 
 Pause and stop take effect in memory at once, and are then saved in the background. Anything observed before a pause or stop but delivered after it is dropped, even if recording has resumed by then. All that is kept of a pause is when it started and ended, and a generic reason.
 
 Closing the panel, closing the main window or quitting stops the recording and saves it for review. If saving fails, the recording ends as interrupted, the panel says why, and what was already saved can still be opened.
+
+### Pause shortcut
+
+During a recording, **Control-Option-Command-P** pauses and resumes from any app. It does exactly what the Pause or Resume button in the panel would do at that moment, so it is refused with the same reasons. On a keyboard layout that moves P, use the key in the place of P on a US keyboard.
+
+macOS is asked for this one combination through its hotkey service (`RegisterEventHotKey`), and tells Demonstral only that it was pressed. No other key is observed. If macOS refuses, for example because another app has the same shortcut, the panel says so and its buttons still work.
 
 ### Automatic suspension
 
@@ -131,15 +137,23 @@ If the window is certain but no control can be identified, it saves the point wi
 
 Stopping gives each saved click a step, with a first instruction such as "Click “Approve” (button)".
 
+### Checkpoints
+
+Checkpoint in the panel marks a moment that matters, such as something that only shows while you point at it. You can write a label first; Return in the label field adds the checkpoint too. It becomes a step with the time, the app, the window title, your label and an image of the chosen window, or the reason why there is none. The label is stored as written by a person, never as something observed.
+
+- **The image** is the last screenshot that was finished before you pressed Checkpoint, and begun no more than 1 second before that. One from before the last click does not count.
+- **Order:** a checkpoint ends the wait for the image from after a click, as another click does. It is saved about a quarter of a second later, so that a click made just before it comes first.
+- **Unavailable** while paused or suspended. Pressing Checkpoint is not itself recorded as a click.
+
 ### Screenshots
 
-While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window about twice a second. It shows that window alone, without other windows, menus, sheets, the pointer or the recorder panel. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of a click is written to disk.
+While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window about twice a second. It shows that window alone, without other windows, menus, sheets, the pointer or the recorder panel. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of a click or a checkpoint is written to disk.
 
 - **Before:** the last one that was finished before the button went down, and begun no more than 1 second before that.
 - **After:** the first one, up to 2 seconds after the release, that is identical to the one before it. If there is none, or the window is clicked again first, the last one in that time is kept and labelled "did not settle". A blinking text cursor or an animation is enough for that.
 - **Unavailable:** if no screenshot qualifies, the step says why.
 
-Clicks and drags end the wait. Right-clicks, scrolling and typing are not observed, so an image from after a click can also show their effect.
+Clicks, drags and checkpoints end the wait. Right-clicks, scrolling and typing are not observed, so an image from after a click can also show their effect.
 
 Pausing, suspending or stopping drops every screenshot that is not evidence, and one being taken. A click that was still waiting is saved without its image from after. After each screenshot Demonstral also checks again whether the window is safely in use, and if not, drops it and suspends.
 

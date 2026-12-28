@@ -96,6 +96,16 @@ impl TextInput {
         &self.content
     }
 
+    /// Empties the field, also of text that is still being composed.
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.content = SharedString::default();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
         let to = if self.selected_range.is_empty() {
             self.previous_boundary(self.cursor_offset())

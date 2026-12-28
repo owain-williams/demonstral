@@ -32,8 +32,8 @@ const WORKFLOW: [(&str, &str); 3] = [
 pub fn recording_availability() -> &'static str {
     match capture_support() {
         CaptureSupport::Clicks => {
-            "This build records single clicks with the main mouse button, with screenshots of \
-             the chosen window. It cannot record scrolling, dragging or text entry yet."
+            "This build records single clicks with the main mouse button and checkpoints that \
+             you add, with screenshots of the chosen window. It cannot record scrolling, dragging or text entry yet."
         }
     }
 }

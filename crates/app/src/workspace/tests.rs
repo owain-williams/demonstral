@@ -1,9 +1,9 @@
 use std::{fs, path::Path, sync::Arc};
 
 use demonstral_engine::{
-    Action, Bounds, Click, Image, Incomplete, IncompleteCause, Label, LabelSource, Mapping,
-    NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction, SessionState,
-    Target, WindowContext,
+    Action, Bounds, Checkpoint, Click, HumanLabel, Image, Incomplete, IncompleteCause, Label,
+    LabelSource, Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck,
+    SessionAction, SessionState, Target, WindowContext,
 };
 use demonstral_model::Workflow;
 use demonstral_platform::Permission;
@@ -239,7 +239,14 @@ fn renders_in_light_and_dark() {
     store.save_workflow(reviewed, &workflow).unwrap();
     let (interrupted, mut recording) = recorded("Book a dog park");
     let image = recording.save_image(b"png").unwrap();
-    let action = Action::Checkpoint { label: None };
+    let action = Action::Checkpoint(Box::new(Checkpoint {
+        label: HumanLabel::new("The price is **shown** and the button is enabled"),
+        window: WindowContext {
+            app: "Fixture".into(),
+            title: Some("Fixture Controls".into()),
+        },
+        image: Image::Unavailable(NoImage::NotInTime),
+    }));
     recording.append(10, action, vec![image]).unwrap();
     let label = Label {
         text: "Approve **bold** <b>tag</b> with a label that is far too long to fit on one line \
