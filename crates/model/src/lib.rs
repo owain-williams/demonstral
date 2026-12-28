@@ -4,11 +4,13 @@
 //! Must not depend on GPUI or macOS capture code (enforced by `demonstral-boundaries`).
 #![forbid(unsafe_code)]
 
+mod history;
 mod id;
 mod step;
 
 use serde::{Deserialize, Serialize};
 
+pub use history::{History, Kind};
 pub use id::{AssetId, EventId, InvalidId, StepId};
 pub use step::{ApprovalGate, Authored, Decision, Missing, Step};
 
@@ -49,6 +51,16 @@ impl Requirement {
         Self::IncludedStep,
         Self::Confirmation,
     ];
+}
+
+/// Why two steps cannot be combined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CannotCombine {
+    /// The second does not directly follow the first.
+    NotAdjacent,
+    /// One was recorded and a person added the other. Together, what the person added would look
+    /// as if it had been recorded.
+    OnlyOneRecorded,
 }
 
 impl Workflow {
@@ -175,17 +187,99 @@ impl Workflow {
         instruction: impl Into<String>,
         source_events: Vec<EventId>,
     ) -> StepId {
-        self.last_step += 1;
-        let id = StepId(self.last_step);
+        let id = self.new_id();
         self.steps
             .push(Step::new(id, instruction.into(), source_events));
         self.count(true);
         id
     }
 
+    fn new_id(&mut self) -> StepId {
+        self.last_step += 1;
+        StepId(self.last_step)
+    }
+
+    fn index_of(&self, id: StepId) -> Option<usize> {
+        self.steps.iter().position(|step| step.id == id)
+    }
+
+    /// Adds an empty step for which nothing was recorded, and returns its ID.
+    pub fn insert_step_after(&mut self, id: StepId) -> Option<StepId> {
+        let index = self.index_of(id)?;
+        let new = self.new_id();
+        self.steps
+            .insert(index + 1, Step::new(new, String::new(), Vec::new()));
+        self.count(true);
+        Some(new)
+    }
+
+    /// Whether `second` directly follows `first` and they can be made one step.
+    pub fn can_combine(&self, first: StepId, second: StepId) -> Result<(), CannotCombine> {
+        let pair = self.index_of(first).and_then(|index| {
+            let next = self.steps.get(index + 1)?;
+            (next.id == second).then_some((&self.steps[index], next))
+        });
+        let (first, second) = pair.ok_or(CannotCombine::NotAdjacent)?;
+        if first.is_human_authored() == second.is_human_authored() {
+            Ok(())
+        } else {
+            Err(CannotCombine::OnlyOneRecorded)
+        }
+    }
+
+    /// Makes one step of two adjacent ones. It has the ID of the first, the events of both in the
+    /// order they happened, and what was written about either. It needs review.
+    pub fn combine(&mut self, first: StepId, second: StepId) -> Result<(), CannotCombine> {
+        self.can_combine(first, second)?;
+        let index = self.index_of(first).ok_or(CannotCombine::NotAdjacent)?;
+        let next = self.steps.remove(index + 1);
+        self.steps[index].absorb(next);
+        self.count(true);
+        Ok(())
+    }
+
+    /// Makes two steps of one. The second begins at one of its events, but not the first of them,
+    /// and starts with this instruction. Both get new IDs and need review.
+    pub fn split(
+        &mut self,
+        id: StepId,
+        at: EventId,
+        instruction: impl Into<String>,
+    ) -> Option<[StepId; 2]> {
+        let index = self.index_of(id)?;
+        let events = &self.steps[index].source_events;
+        let at = events.iter().position(|event| *event == at)?;
+        if at == 0 {
+            return None;
+        }
+        let ids = [self.new_id(), self.new_id()];
+        let step = self.steps.remove(index);
+        self.steps
+            .splice(index..index, step.split(at, ids, instruction.into()));
+        self.count(true);
+        Some(ids)
+    }
+
+    /// Moves a step to another index. Changes nothing about when it was recorded. If it was
+    /// reviewed, it needs review again; an excluded one stays excluded. Returns whether it moved.
+    pub fn move_step(&mut self, id: StepId, to: usize) -> bool {
+        let Some(from) = self.index_of(id) else {
+            return false;
+        };
+        if from == to || to >= self.steps.len() {
+            return false;
+        }
+        let mut step = self.steps.remove(from);
+        if step.decision() == Decision::Reviewed {
+            step.reopen();
+        }
+        self.steps.insert(to, step);
+        self.count(true)
+    }
+
     /// Removes a step and returns it. Its ID is never issued again.
     pub fn remove_step(&mut self, id: StepId) -> Option<Step> {
-        let index = self.steps.iter().position(|step| step.id == id)?;
+        let index = self.index_of(id)?;
         self.count(true);
         Some(self.steps.remove(index))
     }

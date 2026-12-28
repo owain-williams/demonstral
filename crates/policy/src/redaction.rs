@@ -82,6 +82,17 @@ impl TextRedaction {
         find(text, &self.original) == Some((0, text.len()))
     }
 
+    /// Whether a text has at least half of the original in one piece, but never less than three
+    /// characters of it. Such a text can be a version from while the original was being typed.
+    pub fn is_partly_in(&self, text: &str) -> bool {
+        let original: Vec<char> = self.original.chars().collect();
+        let length = original.len().div_ceil(2).max(SHORT);
+        original.windows(length).any(|part| {
+            let part: String = part.iter().collect();
+            find_anywhere(text, &part, false).is_some()
+        })
+    }
+
     /// The text without the original, or `None` if it does not contain it. An original of up to
     /// three characters is found only as a word of its own: "OK" is not part of "BOOK".
     pub fn apply(&self, text: &str) -> Option<String> {
@@ -116,8 +127,11 @@ fn replace(text: &str, original: &str, by: &str) -> String {
 /// Where a text occurs first, as start and end. All white space counts as the same, because text
 /// fields turn line breaks into spaces.
 fn find(text: &str, wanted: &str) -> Option<(usize, usize)> {
+    find_anywhere(text, wanted, wanted.chars().count() <= SHORT)
+}
+
+fn find_anywhere(text: &str, wanted: &str, must_be_word: bool) -> Option<(usize, usize)> {
     let is_same = |a: char, b: char| a == b || a.is_whitespace() && b.is_whitespace();
-    let must_be_word = wanted.chars().count() <= SHORT;
     text.char_indices().find_map(|(start, _)| {
         let mut found = text[start..].char_indices();
         for wanted in wanted.chars() {
@@ -208,6 +222,21 @@ mod tests {
             TextRedaction::new(" \n", "x").err(),
             Some(RedactionRefused::Nothing)
         );
+    }
+
+    #[test]
+    fn a_text_that_was_being_typed_has_part_of_the_original() {
+        let is_part = |original: &str, text: &str| {
+            let Ok(redaction) = TextRedaction::new(original, "") else {
+                panic!("refused");
+            };
+            redaction.is_partly_in(text)
+        };
+        for text in ["For Jane", "ne\nDoe is here", "Jane Doe"] {
+            assert!(is_part("Jane Doe", text), "{text}");
+        }
+        assert!(!is_part("Jane Doe", "Jan is here") && !is_part("Jane Doe", ""));
+        assert!(!is_part("OK", "O") && !is_part("abcd", "ab") && is_part("abcd", "abc"));
     }
 
     #[test]

@@ -14,7 +14,7 @@ mod state;
 pub use demonstral_policy::SuspendReason;
 pub use event::{
     Action, Bounds, CapturedText, Click, Event, EventSequence, Incomplete, IncompleteCause, Label,
-    LabelSource, Point, SecureFieldCheck, Target, WindowContext, role_name,
+    LabelSource, Point, SecureFieldCheck, Target, WindowContext, before_and_after, role_name,
 };
 pub use frames::{Chosen, FinishedClick, Frames, MOST_FRAMES};
 pub use gate::{Gate, Interval, NotRecording};

@@ -1144,3 +1144,262 @@ fn exporting_works_from_the_keyboard(cx: &mut TestAppContext) {
     let is_library = |workspace: &Workspace| matches!(workspace.screen, Screen::Library(_));
     assert!(workspace.read_with(cx, |workspace, _| is_library(workspace)));
 }
+
+/// The IDs of the steps and of the events of each.
+fn outline(fixture: &Fixture) -> Vec<(u32, Vec<u64>)> {
+    let workflow = fixture.workflow();
+    let steps = workflow.steps().iter();
+    let events = |step: &Step| step.source_events.iter().map(|event| event.0).collect();
+    steps.map(|step| (step.id.0, events(step))).collect()
+}
+
+#[gpui::test]
+fn adjacent_steps_are_combined_and_split_and_both_survive_a_restart(cx: &mut TestAppContext) {
+    use Decision::{NeedsReview, Reviewed};
+    let fixture = sharing_clicks();
+    let journal = fixture.journal();
+    let (_, window) = fixture.open(cx);
+    ready_to_export(&fixture, window);
+    assert!(is_shown("export-to", window));
+    press("escape", window);
+    click("step-0", window);
+    // One event cannot be split, and there is nothing before the first step.
+    assert!(is_shown("no-split", window) && !is_shown("combine-previous", window));
+
+    click("combine-next", window);
+    wait_for_save(window);
+    assert_eq!(outline(&fixture), [(1, vec![1, 2]), (3, vec![3])]);
+    assert_eq!(fixture.decisions(), [NeedsReview, Reviewed]);
+    let instruction = fixture.step(0).authored().instruction.clone();
+    assert_eq!(
+        instruction,
+        "Click “Approve” (button). Click “Approve” (button)"
+    );
+    assert!(is_shown("image-before", window) && is_shown("image-after", window));
+    click("open-export", window);
+    assert_eq!(to_do(window), ["todo-decisions", "todo-confirmation"]);
+
+    let mut restarted = cx.new_app();
+    let (_, window) = fixture.open(&mut restarted);
+    assert!(!is_shown("undo", window), "undo ends with the session");
+    click("split-1", window);
+    wait_for_save(window);
+    let split = [(4, vec![1]), (5, vec![2]), (3, vec![3])];
+    assert_eq!(outline(&fixture), split);
+    assert_eq!(fixture.decisions(), [NeedsReview, NeedsReview, Reviewed]);
+    let instruction = fixture.step(1).authored().instruction.clone();
+    assert_eq!(instruction, "Click “Approve” (button)");
+
+    // IDs that were undone are not used again either.
+    press("cmd-z", window);
+    wait_for_save(window);
+    assert_eq!(outline(&fixture), [(1, vec![1, 2]), (3, vec![3])]);
+    let mut restarted = cx.new_app();
+    let (_, window) = fixture.open(&mut restarted);
+    click("split-1", window);
+    wait_for_save(window);
+    let split = [(6, vec![1]), (7, vec![2]), (3, vec![3])];
+    assert_eq!(outline(&fixture), split);
+    assert_eq!(fixture.journal(), journal);
+}
+
+#[gpui::test]
+fn a_combined_step_shows_its_first_and_last_image(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(|recording| {
+        let origin = ScreenPoint { x: 0., y: 0. };
+        let none = Image::Unavailable(NoImage::NotInTime);
+        let [first, middle, last] = [(900, 10), (1500, 20), (2500, 30)]
+            .map(|(at_ms, shows)| screenshot(recording, at_ms, origin, 1., shows))
+            .map(Image::Captured);
+        record_click(recording, 1000, button(), first, none);
+        record_click(recording, 2000, button(), middle, last);
+        record_click(recording, 3000, button(), none, none);
+    });
+    let (workspace, cx) = fixture.open(cx);
+    click("combine-next", cx);
+    let images = |cx: &VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            let Screen::Session(view) = &workspace.screen else {
+                panic!("not opened");
+            };
+            view.read(cx).review().unwrap().read(cx).loaded_images()
+        })
+    };
+    assert_eq!(images(cx), [1, 3]);
+    // With a third step whose image is missing, that is said, and no other takes its place.
+    click("combine-next", cx);
+    assert_eq!(images(cx), [1]);
+    assert!(is_shown("image-before", cx) && is_shown("no-image-after", cx));
+    // Every event has its own boundary.
+    assert!(is_shown("split-1", cx) && is_shown("split-2", cx));
+}
+
+#[gpui::test]
+fn steps_are_moved_and_keep_their_recorded_position(cx: &mut TestAppContext) {
+    use Decision::{NeedsReview, Reviewed};
+    let fixture = Fixture::three_clicks();
+    let journal = fixture.journal();
+    let (_, cx) = fixture.open(cx);
+    ready_to_export(&fixture, cx);
+    press("escape", cx);
+    click("step-2", cx);
+    assert!(is_shown("no-move-down", cx));
+    click("move-up", cx);
+    wait_for_save(cx);
+    let moved = [(1, vec![1]), (3, vec![3]), (2, vec![2])];
+    assert_eq!(outline(&fixture), moved);
+    assert_eq!(fixture.decisions(), [Reviewed, NeedsReview, Reviewed]);
+
+    // From the keyboard, which stops at either end.
+    click("step-1", cx);
+    for _ in 0..3 {
+        press("alt-up", cx);
+    }
+    assert!(is_shown("no-move-up", cx));
+    wait_for_save(cx);
+    let moved = [(3, vec![3]), (1, vec![1]), (2, vec![2])];
+    assert_eq!(outline(&fixture), moved);
+    assert_eq!(
+        crate::review::origin(&fixture.step(0)),
+        "Recorded position 3"
+    );
+    assert_eq!(fixture.journal(), journal);
+
+    press("cmd-z", cx);
+    press("cmd-z", cx);
+    wait_for_save(cx);
+    assert_eq!(
+        outline(&fixture),
+        [(1, vec![1]), (2, vec![2]), (3, vec![3])]
+    );
+}
+
+#[gpui::test]
+fn an_added_step_is_human_authored_and_stays_apart(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let (_, cx) = fixture.open(cx);
+    click("add-step", cx);
+    assert!(is_shown("human-authored", cx) && !is_shown("facts", cx));
+    assert!(!is_shown("mark-reviewed", cx), "it says nothing yet");
+    // The instruction has the focus.
+    cx.simulate_input("Press Return");
+    click("mark-reviewed", cx);
+    wait_for_save(cx);
+    let step = fixture.step(1);
+    assert_eq!((step.id.0, step.source_events.len()), (4, 0));
+    assert_eq!(step.authored().instruction, "Press Return");
+    assert!(step.is_human_authored());
+    assert_eq!(crate::review::origin(&step), "Human-authored");
+
+    // It cannot be made to look as if it had been recorded.
+    assert!(is_shown("mixed", cx) && is_shown("no-split", cx));
+    assert!(is_shown("no-combine-previous", cx) && is_shown("no-combine-next", cx));
+    click("add-step", cx);
+    cx.simulate_input("Wait");
+    click("combine-previous", cx);
+    assert!(is_shown("human-authored", cx));
+    wait_for_save(cx);
+    assert_eq!(fixture.step(1).authored().instruction, "Press Return. Wait");
+}
+
+#[gpui::test]
+fn everything_but_the_permanent_changes_can_be_undone(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let (_, cx) = fixture.open(cx);
+    let original = fixture.workflow();
+    assert!(!is_shown("undo", cx));
+
+    write("field-goal", "A slot is booked", cx);
+    write("field-title", "First", cx);
+    wait_for_save(cx);
+    cx.simulate_input(" and more");
+    wait_for_save(cx);
+    click("exclude", cx);
+    click("combine-next", cx);
+    click("split-1", cx);
+    click("move-down", cx);
+    click("add-step", cx);
+    for _ in 0..4 {
+        press("cmd-z", cx);
+    }
+    wait_for_save(cx);
+    assert_eq!(
+        outline(&fixture),
+        [(1, vec![1]), (2, vec![2]), (3, vec![3])]
+    );
+    assert_eq!(fixture.decisions()[0], Decision::Excluded);
+    click("undo", cx);
+    assert!(is_shown("exclude", cx));
+
+    // The focus stays in the field, which shows the earlier text and can be typed in again.
+    click("field-title", cx);
+    press("cmd-z", cx);
+    cx.simulate_input("!");
+    wait_for_save(cx);
+    let title = |fixture: &Fixture| fixture.step(0).authored().title.clone();
+    assert_eq!(title(&fixture).as_deref(), Some("First!"));
+    for _ in 0..3 {
+        click("undo", cx);
+    }
+    assert!(!is_shown("undo", cx));
+    // There is nothing left, which does no harm.
+    press("cmd-z", cx);
+    wait_for_save(cx);
+    let workflow = fixture.workflow();
+    assert_eq!(workflow.steps(), original.steps());
+    assert_eq!(workflow.goal, None);
+}
+
+#[gpui::test]
+fn undo_brings_back_nothing_that_was_redacted_or_deleted(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let has = |text: &str| {
+        let stored = everything_stored(&fixture);
+        stored
+            .windows(text.len())
+            .any(|part| part == text.as_bytes())
+    };
+    let (_, cx) = fixture.open(cx);
+    write("field-rationale", "Due", cx);
+    write("field-title", "Appro", cx);
+    wait_for_save(cx);
+    cx.simulate_input("ve");
+    click("combine-next", cx);
+
+    click("redact-before", cx);
+    click("add-area", cx);
+    assert!(is_shown("structure-later", cx) && !is_shown("undo", cx));
+    press("cmd-z", cx);
+    assert!(is_shown("area-0", cx), "the marked areas stay");
+    click("apply-redaction", cx);
+    cx.simulate_prompt_answer("Apply redaction");
+    cx.run_until_parked();
+    let left = assets(&fixture);
+    assert!(!left.contains(&"asset-001.png".into()));
+
+    click("step-1", cx);
+    click("redact-text-label", cx);
+    cx.simulate_input("Submit");
+    click("apply-text", cx);
+    cx.simulate_prompt_answer("Replace text");
+    cx.run_until_parked();
+    click("delete-step", cx);
+    cx.simulate_prompt_answer("Delete step");
+    cx.run_until_parked();
+
+    let mut count = 0;
+    while is_shown("undo", cx) {
+        click("undo", cx);
+        wait_for_save(cx);
+        assert!(!has("Appro") && !has("event-003"));
+        assert_eq!(assets(&fixture), left);
+        count += 1;
+    }
+    // The combination, the title and the rationale.
+    assert_eq!(count, 3);
+    assert_eq!(outline(&fixture), [(1, vec![1]), (2, vec![2])]);
+    let step = fixture.step(0);
+    assert_eq!(step.authored().rationale, None);
+    assert_eq!(step.authored().instruction, "Click “Submit” (button)");
+    assert_eq!(fixture.decisions(), [Decision::NeedsReview; 2]);
+}

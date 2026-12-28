@@ -31,7 +31,7 @@ use std::{
 };
 
 use demonstral_engine::{CapturedText, Interruption, SessionAction, SessionState};
-use demonstral_model::{AssetId, EventId, StepId, Workflow};
+use demonstral_model::{AssetId, EventId, History, StepId, Workflow};
 use demonstral_policy::{MaskedArea, RedactionRefused, TextRedaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -129,6 +129,8 @@ pub struct Session {
     pub modified: SystemTime,
     pub size: u64,
     pub workflow: Workflow,
+    /// What can be undone. Never saved, and never has anything that was deleted or redacted here.
+    pub history: History,
     pub journal: Journal,
     pub missing_assets: Vec<MissingAsset>,
     /// Something that was deleted or redacted could not be removed from storage yet, and why.
@@ -145,6 +147,7 @@ impl Session {
         let Some(step) = self.workflow.remove_step(id) else {
             return Removal::default();
         };
+        self.history.forget_step(id, &self.workflow);
         let mut events = step.source_events;
         events.retain(|event| {
             let mut others = self.workflow.steps().iter();
@@ -176,6 +179,8 @@ impl Session {
             .map(|event| event.id)
             .collect();
         self.workflow.redact(&affected, |_| None);
+        self.history
+            .redact(&self.workflow, &affected, |_| None, |_| false);
         let removal = self.remove(Removal {
             redacted_images: vec![RedactedImage { old, new, areas }],
             ..Removal::default()
@@ -221,6 +226,12 @@ impl Session {
         let affected: Vec<_> = redacted_texts.iter().map(|text| text.event).collect();
         self.workflow
             .redact(&affected, |text| redaction.apply(text));
+        self.history.redact(
+            &self.workflow,
+            &affected,
+            |text| redaction.apply(text),
+            |text| redaction.is_partly_in(text),
+        );
         let name = redaction.apply(&self.summary.name);
         if let Some(name) = &name {
             self.summary.name.clone_from(name);
@@ -367,6 +378,7 @@ impl SessionStore {
             modified: from_ms(record.modified_at_ms),
             size: self.size(id)?,
             workflow,
+            history: History::default(),
             missing_assets: journal.missing_assets(&dir),
             journal,
             unfinished_removal,

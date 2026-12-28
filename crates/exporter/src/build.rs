@@ -78,7 +78,7 @@ pub fn write(
         },
         excluded_steps: counts.excluded_steps,
         steps,
-        limitations: limitations(session),
+        limitations: limitations(session, &included),
     };
     staging.add("workflow.json", &json(&workflow)?)?;
     staging.add(
@@ -123,15 +123,9 @@ fn step(
         events.push(event.ok_or(Error::MissingEvent(step.id, *id))?);
     }
     // What the user saw and reviewed: the first image and the last.
-    let before = events.first().map(|event| (event, Moment::Before));
-    let after = events.last().map(|event| (event, Moment::After));
-    let [before, after] = [before, after].map(|image| {
-        image.map(|(event, moment)| match (&event.action, moment) {
-            (engine::Action::Click(click), Moment::Before) => (Some(click.before), moment),
-            (engine::Action::Click(click), Moment::After) => (Some(click.after), moment),
-            (engine::Action::Checkpoint { .. }, _) => (None, moment),
-        })
-    });
+    let (before, after) = engine::before_and_after(&events).unzip();
+    let [before, after] = [(before, Moment::Before), (after, Moment::After)]
+        .map(|image| (!events.is_empty()).then_some(image));
     let evidence = Evidence {
         before: pictures.image(step.id, before, staging)?,
         after: pictures.image(step.id, after, staging)?,
@@ -139,7 +133,9 @@ fn step(
 
     let mut limitations = Vec::new();
     if events.is_empty() {
-        limitations.push("A person added this step. Nothing was recorded for it.".into());
+        limitations.push(
+            "Human-authored: a person added this step, and no evidence was captured for it.".into(),
+        );
     }
     let is_fallback = |event: &&engine::Event| match &event.action {
         engine::Action::Click(click) => matches!(click.target, engine::Target::Fallback { .. }),
@@ -168,17 +164,13 @@ fn step(
     Ok(Step {
         id: step.id,
         position,
-        kind: if events.is_empty() {
-            "added-by-person"
-        } else {
-            "recorded"
-        },
+        kind: if events.is_empty() { HUMAN } else { "recorded" },
         source_event_ids: step.source_events.clone(),
         title: statement(&authored.title, HUMAN),
         // It starts as a description of the event, and may still be that.
         instruction: Statement {
             text: authored.instruction.clone(),
-            source: REVIEWED,
+            source: if events.is_empty() { HUMAN } else { REVIEWED },
         },
         rationale: statement(&authored.rationale, HUMAN),
         approval_required: gate.is_some(),
@@ -367,8 +359,13 @@ fn events(session: &Session, included: &[&model::Step]) -> Result<Vec<u8>> {
 }
 
 fn recording(session: &Session, workflow: &Workflow) -> Recording {
+    let steps = workflow.steps.iter();
+    let mut actions: Vec<_> = steps
+        .flat_map(|step| step.source_event_ids.iter().zip(&step.actions))
+        .collect();
+    actions.sort_by_key(|(event, _)| **event);
     let mut apps = Vec::new();
-    for action in workflow.steps.iter().flat_map(|step| &step.actions) {
+    for (_, action) in actions {
         if let Action::Click { app, .. } = action
             && let Some(app) = &app.text
             && !apps.contains(app)
@@ -399,8 +396,18 @@ fn recording(session: &Session, workflow: &Workflow) -> Recording {
     }
 }
 
-fn limitations(session: &Session) -> Vec<String> {
+fn limitations(session: &Session, included: &[&model::Step]) -> Vec<String> {
     let mut limitations: Vec<String> = ALWAYS.map(String::from).into();
+    let recorded = included
+        .iter()
+        .filter_map(|step| step.source_events.first());
+    if !recorded.is_sorted() {
+        limitations.push(
+            "A person changed the order of the steps, so it is not the order in which they were \
+             recorded. The source events and times of each step show when it was recorded."
+                .into(),
+        );
+    }
     if session.summary.interruption.is_some() {
         limitations
             .push("The recording ended unexpectedly, so the last actions can be missing.".into());

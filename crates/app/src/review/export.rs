@@ -53,6 +53,10 @@ impl Export {
         self.is_open
     }
 
+    pub fn focus(&self) -> &FocusHandle {
+        &self.focus
+    }
+
     fn is_working(&self) -> bool {
         matches!(self.status, Status::Working(_))
     }
@@ -164,14 +168,15 @@ impl Review {
 
     /// The apps that the exported events name, in the order they were used.
     fn exported_apps(&self) -> Vec<&str> {
+        let steps = self.session.workflow.included();
+        let mut events: Vec<_> = steps.flat_map(|step| self.events(step)).collect();
+        events.sort_by_key(|event| event.id);
         let mut apps = Vec::new();
-        for step in self.session.workflow.included() {
-            for event in self.events(step) {
-                if let Some(app) = event.text(CapturedText::App)
-                    && !apps.contains(&app)
-                {
-                    apps.push(app);
-                }
+        for event in events {
+            if let Some(app) = event.text(CapturedText::App)
+                && !apps.contains(&app)
+            {
+                apps.push(app);
             }
         }
         apps
@@ -211,7 +216,7 @@ impl Review {
         ];
         parts.extend(self.export_result(cx).map(|result| (None, result)));
         let scroll = self.export.scroll.clone();
-        self.follow_focus(&parts, &scroll, window);
+        self.follow_focus(&parts, &scroll, window, cx);
         div()
             .size_full()
             .track_focus(&self.export.focus)

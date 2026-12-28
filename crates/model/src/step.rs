@@ -96,6 +96,51 @@ impl Step {
         self.decision
     }
 
+    /// Whether a person added it, so that nothing was ever recorded for it.
+    pub fn is_human_authored(&self) -> bool {
+        self.source_events.is_empty()
+    }
+
+    /// Whether it says the same about the same events, whatever was decided about it.
+    pub(crate) fn has_content_of(&self, other: &Self) -> bool {
+        self.authored == other.authored && self.source_events == other.source_events
+    }
+
+    pub(crate) fn with_decision(mut self, decision: Decision) -> Self {
+        self.decision = decision;
+        self
+    }
+
+    /// Makes this and the step after it one, which needs review.
+    pub(crate) fn absorb(&mut self, next: Self) {
+        self.authored = std::mem::take(&mut self.authored).and_then(next.authored);
+        self.source_events.extend(next.source_events);
+        // The authored order of the two says nothing about when their events happened.
+        self.source_events.sort();
+        self.source_events.dedup();
+        self.reopen();
+    }
+
+    /// Makes two steps of it, both of which need review. The second begins at the event with this
+    /// index. What is to be done, and a gate before it, stay with the first, and what comes out of
+    /// it goes to the second.
+    pub(crate) fn split(
+        self,
+        at: usize,
+        [first, second]: [StepId; 2],
+        instruction: String,
+    ) -> [Self; 2] {
+        let mut events = self.source_events;
+        let later = events.split_off(at);
+        let mut authored = self.authored;
+        let mut end = Self::new(second, instruction, later);
+        end.authored.expected_outcome = authored.expected_outcome.take();
+        end.authored.observed_outcome = authored.observed_outcome.take();
+        let mut start = Self::new(first, String::new(), events);
+        start.authored = authored;
+        [start, end]
+    }
+
     /// What to call the step where there is room for one line.
     pub fn heading(&self) -> &str {
         let authored = &self.authored;
@@ -139,20 +184,32 @@ impl Step {
     /// whether there was one.
     pub(crate) fn rewrite(&mut self, rewrite: &impl Fn(&str) -> Option<String>) -> bool {
         self.edit(|authored| {
-            let gate = authored.approval_gate.as_mut();
-            let gate = gate
-                .into_iter()
-                .flat_map(|gate| [&mut gate.name, &mut gate.instruction]);
-            let optional = [
-                &mut authored.title,
-                &mut authored.rationale,
-                &mut authored.expected_outcome,
-                &mut authored.observed_outcome,
-            ];
-            let texts = optional.into_iter().flatten().chain(gate);
-            for text in texts.chain([&mut authored.instruction]) {
+            for text in authored.texts_mut().into_iter().flatten() {
                 if let Some(new) = rewrite(text) {
                     *text = new;
+                }
+            }
+        })
+    }
+
+    /// Does the same to an earlier version. A text in which `is_part` finds part of what is
+    /// removed, such as one saved while it was being typed, becomes that of the `later` version.
+    pub(crate) fn rewrite_earlier(
+        &mut self,
+        rewrite: &impl Fn(&str) -> Option<String>,
+        is_part: &impl Fn(&str) -> bool,
+        later: Option<&Self>,
+    ) -> bool {
+        let later = later.map(|step| step.authored.clone()).unwrap_or_default();
+        self.edit(|authored| {
+            for (text, later) in authored.texts_mut().into_iter().zip(later.texts()) {
+                let Some(text) = text else {
+                    continue;
+                };
+                if let Some(new) = rewrite(text) {
+                    *text = new;
+                } else if is_part(text) {
+                    *text = later.cloned().unwrap_or_default();
                 }
             }
         })
@@ -176,6 +233,64 @@ impl Step {
 }
 
 impl Authored {
+    /// Every text, each always at the same place.
+    fn texts(&self) -> [Option<&String>; 7] {
+        let gate = self.approval_gate.as_ref();
+        [
+            self.title.as_ref(),
+            Some(&self.instruction),
+            self.rationale.as_ref(),
+            self.expected_outcome.as_ref(),
+            self.observed_outcome.as_ref(),
+            gate.map(|gate| &gate.name),
+            gate.map(|gate| &gate.instruction),
+        ]
+    }
+
+    /// The same, in the same order.
+    fn texts_mut(&mut self) -> [Option<&mut String>; 7] {
+        let (name, instruction) = self
+            .approval_gate
+            .as_mut()
+            .map(|gate| (&mut gate.name, &mut gate.instruction))
+            .unzip();
+        [
+            self.title.as_mut(),
+            Some(&mut self.instruction),
+            self.rationale.as_mut(),
+            self.expected_outcome.as_mut(),
+            self.observed_outcome.as_mut(),
+            name,
+            instruction,
+        ]
+    }
+
+    /// Everything both say, in this order. No approval gate is lost: one from either is a gate
+    /// before both.
+    fn and_then(self, next: Self) -> Self {
+        let either = |first: Option<String>, second: Option<String>| match (first, second) {
+            (Some(first), Some(second)) if first != second => Some(join(&first, &second)),
+            (first, second) => first.or(second),
+        };
+        let both =
+            |first: String, second: String| either(text(&first), text(&second)).unwrap_or_default();
+        Self {
+            title: either(self.title, next.title),
+            // Also if they are the same: then it was done twice.
+            instruction: join(&self.instruction, &next.instruction),
+            rationale: either(self.rationale, next.rationale),
+            expected_outcome: either(self.expected_outcome, next.expected_outcome),
+            observed_outcome: either(self.observed_outcome, next.observed_outcome),
+            approval_gate: match (self.approval_gate, next.approval_gate) {
+                (Some(first), Some(second)) => Some(ApprovalGate {
+                    name: both(first.name, second.name),
+                    instruction: both(first.instruction, second.instruction),
+                }),
+                (first, second) => first.or(second),
+            },
+        }
+    }
+
     /// Drops space around every text. A blank optional text counts as none.
     fn tidy(&mut self) {
         for optional in [
@@ -192,6 +307,15 @@ impl Authored {
             gate.instruction = gate.instruction.trim().into();
         }
     }
+}
+
+/// Two texts as sentences after each other.
+fn join(first: &str, second: &str) -> String {
+    if first.is_empty() || second.is_empty() {
+        return format!("{first}{second}");
+    }
+    let is_ended = first.ends_with(['.', '!', '?', ':', ';', '…', '。']);
+    format!("{first}{} {second}", if is_ended { "" } else { "." })
 }
 
 pub(crate) fn text(text: &str) -> Option<String> {

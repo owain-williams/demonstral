@@ -109,6 +109,19 @@ impl Event {
     }
 }
 
+/// The first image from before and the last from after, of events in the order they happened. The
+/// two can be of different events. Passes over checkpoints, which change nothing and never have
+/// images. `None` if there is nothing else.
+pub fn before_and_after(events: &[&Event]) -> Option<(Image, Image)> {
+    let mut clicks = events.iter().filter_map(|event| match &event.action {
+        Action::Click(click) => Some(click),
+        Action::Checkpoint { .. } => None,
+    });
+    let first = clicks.next()?;
+    let last = clicks.next_back().unwrap_or(first);
+    Some((first.before, last.after))
+}
+
 /// What the user did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]

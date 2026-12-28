@@ -99,7 +99,8 @@ fn step(step: &Step, lines: &mut Lines) {
         None => missing.into(),
     };
     lines.add(format!(
-        "- **Instruction (human-reviewed):** {}",
+        "- **Instruction ({}):** {}",
+        step.instruction.source,
         escape(&step.instruction.text)
     ));
     lines.add(format!(
@@ -118,7 +119,7 @@ fn step(step: &Step, lines: &mut Lines) {
         lines.add(format!("- **Recorded ({event}):** {}", describe(action)));
     }
     if step.actions.is_empty() {
-        lines.add("- **Recorded:** Nothing.");
+        lines.add("- **Recorded:** Nothing. This step is human-authored.");
     }
     if let Some(timing) = &step.timing {
         let (start, end) = (timing.start_ms, timing.end_ms);

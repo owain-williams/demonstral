@@ -184,6 +184,9 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and rev
 | RV-17 | "Apply redaction…" says that it is permanent. Return and Escape do not apply it. Afterwards the areas are solid black in the app and in the file in `assets`, in every step that used the image, and the old file is gone | not yet verified | | | | |
 | RV-18 | After redacting the label Approve, in turn with and without a replacement, searching the session's folder for "Approve" finds nothing, the step shows "human-provided" or "Removed by you", and every step that had it needs review | not yet verified | | | | |
 | RV-19 | Force-quitting straight after confirming a redaction leaves a recording that opens with either the original image and text, or the redacted ones and no original in the folder | not yet verified | | | | |
+| RV-20 | Steps can be combined, split, moved and added with the buttons under "Order and grouping", and moved with Option-Up and Option-Down in the list. Each keeps showing its recorded position, and an added one says "Human-authored". The same holds after reopening the app, and `journal.jsonl` has not changed | not yet verified | | | | |
+| RV-21 | Command-Z, Edit > Undo and the Undo button reverse typing, combining, splitting, moving, adding and excluding, one after the other. In a text field, the focus stays there and typing goes on | not yet verified | | | | |
+| RV-22 | After redacting a text and deleting a step, undoing as far as possible brings back neither. Searching the session's folder for the text finds nothing | not yet verified | | | | |
 
 ## Export
 
@@ -200,6 +203,7 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and pre
 | EX-07 | The session is "Completed" after an export, and "In review" after an edit | not yet verified | | | | |
 | EX-08 | Exporting to an external disk, such as one formatted as exFAT, and to a network folder works or fails with a clear message | not yet verified | | | | |
 | EX-09 | The export screen works using only the keyboard with visible focus, and VoiceOver reads each requirement with its state | not yet verified | | | | |
+| EX-10 | After moving, combining and adding steps, `workflow.md` has them in the order of the guide, names the recorded events of each, and marks the added one as human-authored | not yet verified | | | | |
 
 ## Fixture app
 

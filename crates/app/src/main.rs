@@ -57,6 +57,7 @@ fn main() {
             cx.set_menus([
                 Menu::new("Demonstral").items([MenuItem::action("Quit Demonstral", Quit)]),
                 Menu::new("File").items([MenuItem::action("New Demonstration", workspace::New)]),
+                Menu::new("Edit").items([MenuItem::action("Undo", workspace::Undo)]),
             ]);
 
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);

@@ -463,9 +463,10 @@
           "minimum": 1
         },
         "kind": {
+          "description": "A human-authored step was added by a person. It has no source events and no captured evidence.",
           "enum": [
             "recorded",
-            "added-by-person"
+            "human-authored"
           ]
         },
         "sourceEventIds": {
@@ -486,7 +487,15 @@
           ]
         },
         "instruction": {
-          "$ref": "#/$defs/humanReviewed"
+          "description": "Human-authored if a person added the step. Otherwise it began as a description of what was recorded.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/humanReviewed"
+            },
+            {
+              "$ref": "#/$defs/humanAuthored"
+            }
+          ]
         },
         "rationale": {
           "anyOf": [

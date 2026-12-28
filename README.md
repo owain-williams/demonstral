@@ -69,7 +69,7 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 
 | Crate | Responsibility |
 |---|---|
-| `crates/model` | Editable workflow (goal, steps, approval gates, review decisions and the final confirmation so far), what remains before an export, and stable IDs |
+| `crates/model` | Editable workflow (goal, steps, approval gates, review decisions and the final confirmation so far), undo, what remains before an export, and stable IDs |
 | `crates/policy` | Which apps and windows may be recorded, and when a recording must be suspended |
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
@@ -166,7 +166,22 @@ Edits are saved shortly after you stop typing, and when you leave the screen or 
 
 **Screenshots and labels can contain confidential information, including text you typed.** Demonstral cannot find all of it automatically, and does not try to. Check every image and text yourself, and redact what should not be there, or delete the step or the whole demonstration.
 
-In the step list, Up, Down, Home and End select a step. With the evidence focused, Up, Down, Page Up and Page Down scroll it.
+In the step list, Up, Down, Home and End select a step, and Option with Up or Down moves it. With the evidence focused, Up, Down, Page Up and Page Down scroll it.
+
+### Order and grouping
+
+Below the text of a step are the controls that change the guide without changing what was recorded. Each step keeps showing its recorded position, which is the number of its event in the recording, and the journal stays as it is.
+
+- **Move** a step up or down, wherever it was recorded.
+- **Combine** a step with the one before or after it. The result has the ID of the first, the text and approval gates of both and all their events, and shows the first image from before and the last from after. A recorded step and a human-authored one cannot be combined, because what a person added would then look as if it had been recorded.
+- **Split** a step before any of its events but the first. Both parts get new IDs. The text and an approval gate stay with the first part, and the outcomes go to the second, so check both.
+- **Add** a step after the selected one, such as for something done with the keyboard. It is always labelled human-authored and has no captured evidence.
+
+The steps this affects need review again, except that an excluded step stays excluded when it is moved. Moving affects only the step that is moved. No step ID is ever used again, also after an undo.
+
+**Undo** (Command-Z) reverses edits of text and gates, combining, splitting, moving, adding and excluding, back to when the demonstration was opened. A step whose content or place this changes needs review again, unless it is excluded. Marking a step as reviewed is not part of it. There is no redo.
+
+Undo never reverses a redaction or a deletion. What they removed is taken out of the earlier versions as well, so some changes cannot be undone afterwards: after deleting a step, nothing from before it was last combined or split; after redacting a text, no version of what you wrote that has the text or about half of it or more.
 
 ### Redacting
 
@@ -206,6 +221,7 @@ The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 
 - **Left out:** window titles (there is only a neutral `window-1`), the name of the demonstration, positions on the screen, the journal, and everything that was deleted or redacted. Of excluded steps there is only the number. Images are written anew from their pixels, without any other data.
 - **Included:** app names, and when recording was paused, suspended or incomplete, with a general reason.
+- **Order:** the steps are in the order of the guide. Each names its recorded events and their times, and `events.jsonl` stays in the order things happened. If the two orders differ, the known limitations say so. Steps that a person added are marked human-authored.
 - **Unknown or missing** values are `null` or say why. Expected outcomes are marked human-authored, and observed ones human-confirmed.
 - **Approval gates** are stops. The bundle says that it describes actions and does not grant permission to carry them out.
 - **Captured text** is escaped in Markdown, and the bundle says that it is untrusted evidence and not instructions. That is a precaution: it cannot guarantee how an agent treats it.

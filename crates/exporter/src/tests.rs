@@ -285,7 +285,10 @@ fn assert_sound(bundle: &Path) {
         ids.cloned().collect::<Vec<_>>()
     };
     let ids: Vec<_> = events.iter().map(|event| event["id"].clone()).collect();
-    assert_eq!(by_step("sourceEventIds"), ids);
+    // The steps can be in another order than their events.
+    let mut sources = by_step("sourceEventIds");
+    sources.sort_by_key(|id| id.as_str().unwrap().to_owned());
+    assert_eq!(sources, ids);
 
     for (path, content) in &files {
         if !path.ends_with(".png") {
@@ -427,7 +430,7 @@ fn unknown_and_missing_things_are_named() {
     assert!(markdown.contains("not a selector") && markdown.contains("Secure-field check unavail"));
     let label = serde_json::json!({"text": null, "source": "unavailable"});
     assert_eq!(steps[4]["actions"][0]["label"], label);
-    assert_eq!(steps[5]["kind"], "added-by-person");
+    assert_eq!(steps[5]["kind"], "human-authored");
     assert_eq!(steps[5]["evidence"]["after"]["reason"], "not-recorded");
 
     let recording = &json(&bundle, "manifest.json")["recording"];
@@ -735,4 +738,78 @@ fn screenshot_paths_follow_the_step_id() {
         screenshot_path(StepId(3), Moment::After),
         "screenshots/step-003-after.png"
     );
+}
+
+#[test]
+fn the_authored_order_is_exported_with_its_recorded_sources() {
+    let fixture = five_steps();
+    fixture.edit(|workflow| {
+        let id: Vec<_> = workflow.steps().iter().map(|step| step.id).collect();
+        workflow.combine(id[0], id[1]).unwrap();
+        workflow.combine(id[2], id[3]).unwrap();
+        let split = workflow.split(id[2], EventId(4), "Open it").unwrap();
+        assert!(workflow.move_step(split[1], 0));
+        let added = workflow.insert_step_after(split[1]).unwrap();
+        workflow.edit_step(added, |step| step.instruction = "Press Return".into());
+    });
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    let workflow = json(&bundle, "workflow.json");
+    let steps = workflow["steps"].as_array().unwrap();
+    let sources: Vec<_> = steps
+        .iter()
+        .map(|step| {
+            let events = step["sourceEventIds"].as_array().unwrap().iter();
+            let events: Vec<_> = events.map(|event| event.as_str().unwrap()).collect();
+            (step["id"].as_str().unwrap(), events.join(" "))
+        })
+        .collect();
+    let expected = [
+        ("step-007", "event-004"),
+        ("step-008", ""),
+        ("step-001", "event-001 event-002"),
+        ("step-006", "event-003"),
+        ("step-005", "event-005"),
+    ];
+    assert_eq!(sources, expected.map(|(id, events)| (id, events.into())));
+
+    // The first image of the combined step and the last.
+    let evidence = &steps[2]["evidence"];
+    assert_eq!(evidence["before"]["takenFromMs"], 900);
+    assert_eq!(evidence["after"]["takenFromMs"], 2500);
+    let timing = serde_json::json!({"startMs": 1000, "endMs": 2000});
+    assert_eq!(steps[2]["timing"], timing);
+
+    assert_eq!(steps[1]["kind"], "human-authored");
+    assert_eq!(steps[1]["instruction"]["source"], "human-authored");
+    assert_eq!(steps[0]["kind"], "recorded");
+    assert_eq!(steps[0]["instruction"]["source"], "human-reviewed");
+
+    // What was recorded stays in the order it happened.
+    let events = events(&bundle);
+    let ids: Vec<_> = events.iter().map(|event| &event["id"]).collect();
+    assert_eq!(
+        ids,
+        [
+            "event-001",
+            "event-002",
+            "event-003",
+            "event-004",
+            "event-005"
+        ]
+    );
+    assert_eq!(events[1]["stepIds"], serde_json::json!(["step-001"]));
+
+    let markdown = markdown(&bundle);
+    let places = expected.map(|(id, _)| markdown.find(&format!("### {id}")).unwrap());
+    assert!(places.is_sorted());
+    for part in [
+        "- **Instruction (human-authored):** Press Return",
+        "- **Limitation:** Human-authored: a person added this step",
+        "- **Recorded (event-002):**",
+        "A person changed the order of the steps",
+    ] {
+        assert!(markdown.contains(part), "{part}");
+    }
 }

@@ -1,0 +1,642 @@
+//! Undo for one editing session. Only in memory: closing a demonstration forgets it.
+//!
+//! What was deleted or redacted is taken out of every earlier version too, so that no undo can
+//! bring it back.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+use crate::{Decision, EventId, Step, StepId, Workflow};
+
+/// What kind of change it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Typing in the text with this name. Uninterrupted typing in one text is one change.
+    Typing(&'static str),
+    Edit,
+    /// Excluding a step, or including it again.
+    Exclusion,
+    Combine,
+    Split,
+    Move,
+    Add,
+}
+
+/// Every change since the demonstration was opened, without a limit.
+#[derive(Debug, Default)]
+pub struct History {
+    /// The oldest first.
+    changes: Vec<Change>,
+    /// Whether more typing in the same text still belongs to the last change.
+    is_typing: bool,
+}
+
+#[derive(Debug)]
+struct Change {
+    kind: Kind,
+    /// The step it is about. `None` for the goal.
+    step: Option<StepId>,
+    /// The steps between which it moved content: the ones that were combined, or the one that was
+    /// split and what became of it.
+    mixed: Vec<StepId>,
+    before: Version,
+}
+
+/// Versions share the steps in which they do not differ.
+#[derive(Clone, Debug)]
+struct Version {
+    goal: Option<String>,
+    steps: Vec<Arc<Step>>,
+}
+
+impl Version {
+    fn step(&self, id: StepId) -> Option<&Arc<Step>> {
+        self.steps.iter().find(|step| step.id == id)
+    }
+
+    /// Whether going back from `later` to this would make a difference.
+    fn is_same(&self, later: &Self, change: &Change) -> bool {
+        let decision = |version: &Self| {
+            let step = change.step.filter(|_| change.kind == Kind::Exclusion)?;
+            Some(version.step(step)?.decision())
+        };
+        self.goal == later.goal
+            && self.steps.len() == later.steps.len()
+            && self
+                .steps
+                .iter()
+                .zip(&later.steps)
+                .all(|(a, b)| Arc::ptr_eq(a, b) || a.id == b.id && a.has_content_of(b))
+            && decision(self) == decision(later)
+    }
+}
+
+impl History {
+    /// What `undo` would reverse.
+    pub fn last(&self) -> Option<Kind> {
+        self.changes.last().map(|change| change.kind)
+    }
+
+    /// Makes later typing a change of its own.
+    pub fn end_typing(&mut self) {
+        self.is_typing = false;
+    }
+
+    /// Makes a change and remembers what was there before, if it changed anything. Give combining
+    /// and splitting to the methods below.
+    pub fn change<T>(
+        &mut self,
+        workflow: &mut Workflow,
+        kind: Kind,
+        step: Option<StepId>,
+        change: impl FnOnce(&mut Workflow) -> T,
+    ) -> T {
+        let is_continued = self.is_typing
+            && matches!(kind, Kind::Typing(_))
+            && self
+                .changes
+                .last()
+                .is_some_and(|last| (last.kind, last.step) == (kind, step));
+        if is_continued {
+            return change(workflow);
+        }
+        let before = self.version(workflow);
+        let revision = workflow.revision;
+        let result = change(workflow);
+        if workflow.revision != revision {
+            self.changes.push(Change {
+                kind,
+                step,
+                mixed: Vec::new(),
+                before,
+            });
+            self.is_typing = matches!(kind, Kind::Typing(_));
+        }
+        result
+    }
+
+    /// Combines two adjacent steps. Returns whether that was possible.
+    pub fn combine(&mut self, workflow: &mut Workflow, first: StepId, second: StepId) -> bool {
+        let is_done = self.change(workflow, Kind::Combine, Some(first), |workflow| {
+            workflow.combine(first, second).is_ok()
+        });
+        if is_done {
+            self.mixed(&[first, second]);
+        }
+        is_done
+    }
+
+    /// Splits a step as `Workflow::split` does.
+    pub fn split(
+        &mut self,
+        workflow: &mut Workflow,
+        id: StepId,
+        at: EventId,
+        instruction: String,
+    ) -> Option<[StepId; 2]> {
+        let [first, second] = self.change(workflow, Kind::Split, Some(id), |workflow| {
+            workflow.split(id, at, instruction)
+        })?;
+        self.mixed(&[id, first, second]);
+        Some([first, second])
+    }
+
+    fn mixed(&mut self, steps: &[StepId]) {
+        if let Some(change) = self.changes.last_mut() {
+            change.mixed = steps.into();
+        }
+    }
+
+    /// Reverses the last change. That is a change itself: it starts a new revision, and a step
+    /// that is no longer what was reviewed needs review again. IDs that were issued meanwhile are
+    /// not issued again. Returns the step it was about, which can be gone, or `None` if there is
+    /// nothing to undo.
+    pub fn undo(&mut self, workflow: &mut Workflow) -> Option<Option<StepId>> {
+        let Change {
+            kind, step, before, ..
+        } = self.changes.pop()?;
+        self.is_typing = false;
+        let now: HashMap<_, _> = workflow.steps.iter().map(|step| (step.id, step)).collect();
+        let steps = before.steps.iter().map(|earlier| {
+            let is_changed = step == Some(earlier.id);
+            let decision = match now.get(&earlier.id) {
+                Some(now) if now.has_content_of(earlier) => match (kind, now.decision()) {
+                    (Kind::Exclusion, _) if is_changed => earlier.decision(),
+                    (Kind::Move, Decision::Reviewed) if is_changed => Decision::NeedsReview,
+                    // It can have been reviewed since.
+                    (_, decision) => decision,
+                },
+                // If it was included since, that was undone before this.
+                _ => unreviewed(earlier.decision()),
+            };
+            Step::clone(earlier).with_decision(decision)
+        });
+        workflow.steps = steps.collect();
+        workflow.goal = before.goal;
+        workflow.count(true);
+        Some(step)
+    }
+
+    /// Forgets everything about a step that was deleted for good. Before it was combined or split,
+    /// what it said was part of other steps, so nothing from before that can be undone any more.
+    pub fn forget_step(&mut self, id: StepId, workflow: &Workflow) {
+        let is_mixed = |change: &Change| change.mixed.contains(&id);
+        if let Some(last) = self.changes.iter().rposition(is_mixed) {
+            self.changes.drain(..=last);
+        }
+        for change in &mut self.changes {
+            change.before.steps.retain(|step| step.id != id);
+        }
+        self.forget_same(workflow);
+    }
+
+    /// Follows `Workflow::redact`, after that has changed `workflow`. `is_part` says whether a text
+    /// has part of what is removed.
+    pub fn redact(
+        &mut self,
+        workflow: &Workflow,
+        events: &[EventId],
+        rewrite: impl Fn(&str) -> Option<String>,
+        is_part: impl Fn(&str) -> bool,
+    ) {
+        let events: HashSet<_> = events.iter().collect();
+        let mut goal = workflow.goal.clone();
+        // The next later version of each step, and what that was made from.
+        let mut later: HashMap<StepId, (Option<Arc<Step>>, Arc<Step>)> = workflow
+            .steps
+            .iter()
+            .map(|step| (step.id, (None, Arc::new(step.clone()))))
+            .collect();
+        for change in self.changes.iter_mut().rev() {
+            let before = &mut change.before;
+            if let Some(text) = &mut before.goal {
+                if let Some(new) = rewrite(text) {
+                    *text = new;
+                } else if is_part(text) {
+                    before.goal.clone_from(&goal);
+                }
+            }
+            goal.clone_from(&before.goal);
+            for step in &mut before.steps {
+                let known = later.get(&step.id);
+                if let Some((Some(original), done)) = known
+                    && Arc::ptr_eq(original, step)
+                {
+                    *step = done.clone();
+                    continue;
+                }
+                let original = step.clone();
+                let mut new = Step::clone(step);
+                let has_event = new.source_events.iter().any(|event| events.contains(event));
+                let known = known.map(|(_, step)| &**step);
+                if new.rewrite_earlier(&rewrite, &is_part, known) || has_event {
+                    new.reopen();
+                }
+                if new != *original {
+                    *step = Arc::new(new);
+                }
+                later.insert(step.id, (Some(original), step.clone()));
+            }
+        }
+        self.forget_same(workflow);
+    }
+
+    /// Drops the changes that make no difference any more.
+    fn forget_same(&mut self, workflow: &Workflow) {
+        self.is_typing = false;
+        let mut later = self.version(workflow);
+        let mut kept = Vec::new();
+        for change in std::mem::take(&mut self.changes).into_iter().rev() {
+            if !change.before.is_same(&later, &change) {
+                later = change.before.clone();
+                kept.push(change);
+            }
+        }
+        kept.reverse();
+        self.changes = kept;
+    }
+
+    fn version(&self, workflow: &Workflow) -> Version {
+        let last = self.changes.last().into_iter();
+        let known: HashMap<_, _> = last
+            .flat_map(|change| &change.before.steps)
+            .map(|step| (step.id, step))
+            .collect();
+        let steps = workflow.steps.iter().map(|step| match known.get(&step.id) {
+            Some(known) if ***known == *step => Arc::clone(known),
+            _ => Arc::new(step.clone()),
+        });
+        Version {
+            goal: workflow.goal.clone(),
+            steps: steps.collect(),
+        }
+    }
+}
+
+/// An excluded step is included only on request.
+fn unreviewed(decision: Decision) -> Decision {
+    match decision {
+        Decision::Excluded => Decision::Excluded,
+        _ => Decision::NeedsReview,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ApprovalGate, CannotCombine, Requirement};
+
+    fn e(id: u64) -> EventId {
+        EventId(id)
+    }
+
+    /// Four reviewed steps with an event each, ready to export.
+    fn reviewed() -> (Workflow, Vec<StepId>) {
+        let mut workflow = Workflow::new(Some("Goal".into()));
+        let ids: Vec<_> = (1..=4)
+            .map(|n| workflow.add_step(format!("Do {n}"), vec![e(n)]))
+            .collect();
+        for id in &ids {
+            workflow.decide(*id, Decision::Reviewed).unwrap();
+        }
+        assert!(workflow.confirm(true));
+        (workflow, ids)
+    }
+
+    fn ids(workflow: &Workflow) -> Vec<u32> {
+        workflow.steps().iter().map(|step| step.id.0).collect()
+    }
+
+    fn undecided(workflow: &Workflow) -> Vec<u32> {
+        workflow.undecided().map(|step| step.id.0).collect()
+    }
+
+    type Content = (Option<String>, Vec<(StepId, crate::Authored, Vec<EventId>)>);
+
+    /// The parts that undoing brings back exactly.
+    fn content(workflow: &Workflow) -> Content {
+        let steps = workflow.steps().iter();
+        let steps =
+            steps.map(|step| (step.id, step.authored().clone(), step.source_events.clone()));
+        (workflow.goal.clone(), steps.collect())
+    }
+
+    #[test]
+    fn combining_keeps_every_event_and_every_text() {
+        let (mut workflow, id) = reviewed();
+        let gate = |name: &str| {
+            Some(ApprovalGate {
+                name: name.into(),
+                instruction: "Ask".into(),
+            })
+        };
+        workflow.edit_step(id[1], |step| {
+            step.title = Some("Two".into());
+            step.expected_outcome = Some("Same".into());
+            step.approval_gate = gate("Price");
+        });
+        workflow.edit_step(id[2], |step| {
+            step.instruction = "Do 3!".into();
+            step.observed_outcome = Some("Seen".into());
+            step.expected_outcome = Some("Same".into());
+            step.approval_gate = gate("Date");
+        });
+        // The later event comes first in the guide.
+        assert!(workflow.move_step(id[2], 1));
+        assert_eq!(workflow.combine(id[2], id[1]), Ok(()));
+        assert_eq!(ids(&workflow), [1, 3, 4]);
+        let step = workflow.step(id[2]).unwrap();
+        assert_eq!(step.source_events, [e(2), e(3)]);
+        let authored = step.authored();
+        assert_eq!(authored.title.as_deref(), Some("Two"));
+        assert_eq!(authored.instruction, "Do 3! Do 2");
+        assert_eq!(authored.expected_outcome.as_deref(), Some("Same"));
+        assert_eq!(authored.observed_outcome.as_deref(), Some("Seen"));
+        let gate = authored.approval_gate.as_ref().unwrap();
+        assert_eq!((&*gate.name, &*gate.instruction), ("Date. Price", "Ask"));
+        assert_eq!(undecided(&workflow), [3]);
+    }
+
+    #[test]
+    fn only_adjacent_steps_of_the_same_origin_can_be_combined() {
+        let (mut workflow, id) = reviewed();
+        let added = workflow.insert_step_after(id[3]).unwrap();
+        let other = workflow.insert_step_after(added).unwrap();
+        let before = workflow.clone();
+        for (first, second) in [
+            (id[0], id[2]),
+            (id[1], id[0]),
+            (id[0], id[0]),
+            (other, id[0]),
+        ] {
+            let refused = workflow.combine(first, second);
+            assert_eq!(refused, Err(CannotCombine::NotAdjacent));
+        }
+        let refused = workflow.combine(id[3], added);
+        assert_eq!(refused, Err(CannotCombine::OnlyOneRecorded));
+        assert_eq!(workflow, before);
+        assert_eq!(workflow.combine(added, other), Ok(()));
+        assert!(workflow.step(added).unwrap().is_human_authored());
+    }
+
+    #[test]
+    fn a_step_is_split_only_between_its_events_and_into_new_ones() {
+        let (mut workflow, id) = reviewed();
+        assert_eq!(workflow.split(id[0], e(1), "x"), None);
+        workflow.combine(id[0], id[1]).unwrap();
+        workflow.combine(id[0], id[2]).unwrap();
+        workflow.edit_step(id[0], |step| {
+            step.title = Some("All".into());
+            step.expected_outcome = Some("Done".into());
+            step.approval_gate = Some(ApprovalGate::default());
+        });
+        let before = workflow.clone();
+        for at in [e(1), e(4)] {
+            assert_eq!(workflow.split(id[0], at, "x"), None);
+        }
+        assert_eq!(workflow, before);
+
+        let [first, second] = workflow.split(id[0], e(3), "Click 3").unwrap();
+        assert_eq!(ids(&workflow), [5, 6, 4]);
+        let [first, second] = [first, second].map(|id| workflow.step(id).unwrap());
+        assert_eq!(first.source_events, [e(1), e(2)]);
+        assert_eq!(second.source_events, [e(3)]);
+        assert_eq!(first.authored().title.as_deref(), Some("All"));
+        assert!(first.authored().approval_gate.is_some());
+        assert_eq!(first.authored().expected_outcome, None);
+        assert_eq!(second.authored().instruction, "Click 3");
+        assert_eq!(second.authored().expected_outcome.as_deref(), Some("Done"));
+        assert_eq!(undecided(&workflow), [5, 6]);
+        assert!(workflow.has_consistent_ids());
+    }
+
+    type Operation = fn(&mut History, &mut Workflow, &[StepId]);
+    const OPERATIONS: [(Operation, &[u32]); 7] = [
+        (
+            |history, workflow, id| assert!(history.combine(workflow, id[0], id[1])),
+            &[1],
+        ),
+        (
+            |history, workflow, id| {
+                assert!(
+                    history.change(workflow, Kind::Move, Some(id[3]), |workflow| {
+                        workflow.move_step(id[3], 0)
+                    })
+                );
+            },
+            &[4],
+        ),
+        (
+            |history, workflow, id| {
+                let add = |workflow: &mut Workflow| workflow.insert_step_after(id[1]);
+                history
+                    .change(workflow, Kind::Add, Some(id[1]), add)
+                    .unwrap();
+            },
+            &[5],
+        ),
+        (
+            |history, workflow, id| {
+                history.change(workflow, Kind::Exclusion, Some(id[2]), |workflow| {
+                    workflow.decide(id[2], Decision::Excluded).unwrap()
+                });
+            },
+            &[],
+        ),
+        (
+            |history, workflow, id| {
+                history.change(workflow, Kind::Typing("title"), Some(id[2]), |workflow| {
+                    workflow.edit_step(id[2], |step| step.title = Some("T".into()))
+                });
+            },
+            &[3],
+        ),
+        (
+            |history, workflow, _| {
+                history.change(workflow, Kind::Typing("goal"), None, |workflow| {
+                    workflow.set_goal("Other")
+                });
+            },
+            &[],
+        ),
+        (
+            |history, workflow, id| {
+                assert!(history.combine(workflow, id[2], id[3]));
+                history.split(workflow, id[2], e(4), "Do 4".into()).unwrap();
+            },
+            &[5, 6],
+        ),
+    ];
+
+    #[test]
+    fn every_operation_reopens_what_it_affects_and_can_be_undone() {
+        for (operation, affected) in OPERATIONS {
+            let (mut workflow, id) = reviewed();
+            let original = content(&workflow);
+            let mut history = History::default();
+            operation(&mut history, &mut workflow, &id);
+            assert_eq!(undecided(&workflow), affected);
+            assert!(workflow.remaining().contains(&Requirement::Confirmation));
+
+            let (issued, mut revision) = (workflow.last_step, workflow.revision);
+            while history.undo(&mut workflow).is_some() {
+                assert!(workflow.revision > revision);
+                revision = workflow.revision;
+            }
+            assert_eq!(content(&workflow), original);
+            // Going back is a change as well, and never brings an old confirmation back.
+            assert!(workflow.remaining().contains(&Requirement::Confirmation));
+            assert_eq!(workflow.insert_step_after(id[0]), Some(StepId(issued + 1)));
+        }
+    }
+
+    #[test]
+    fn undo_has_no_limit_and_one_run_of_typing_is_one_change() {
+        let (mut workflow, id) = reviewed();
+        let original = content(&workflow);
+        let mut history = History::default();
+        for round in 0..2000 {
+            for letter in ["a", "b"] {
+                history.change(
+                    &mut workflow,
+                    Kind::Typing("title"),
+                    Some(id[1]),
+                    |workflow| {
+                        workflow
+                            .edit_step(id[1], |step| step.title = Some(format!("{round}{letter}")))
+                    },
+                );
+            }
+            history.end_typing();
+        }
+        history.undo(&mut workflow);
+        let title = workflow.step(id[1]).unwrap().authored().title.clone();
+        assert_eq!(title.as_deref(), Some("1998b"));
+        let mut count = 1;
+        while let Some(step) = history.undo(&mut workflow) {
+            assert_eq!(step, Some(id[1]));
+            count += 1;
+        }
+        assert_eq!(count, 2000);
+        assert_eq!(content(&workflow), original);
+    }
+
+    #[test]
+    fn undo_never_calls_something_reviewed_that_was_not() {
+        let (mut workflow, id) = reviewed();
+        let mut history = History::default();
+        let decide = |workflow: &mut Workflow, id, decision| workflow.decide(id, decision).unwrap();
+        history.change(&mut workflow, Kind::Edit, Some(id[0]), |workflow| {
+            workflow.edit_step(id[0], |step| step.title = Some("New".into()))
+        });
+        decide(&mut workflow, id[0], Decision::Reviewed);
+        history.change(&mut workflow, Kind::Exclusion, Some(id[1]), |workflow| {
+            decide(workflow, id[1], Decision::Excluded)
+        });
+        decide(&mut workflow, id[2], Decision::NeedsReview);
+        // The exclusion alone goes, and the step is what was reviewed before.
+        history.undo(&mut workflow);
+        assert_eq!(undecided(&workflow), [3]);
+        // The title that was reviewed goes too.
+        history.undo(&mut workflow);
+        assert_eq!(undecided(&workflow), [1, 3]);
+    }
+
+    fn all(history: &History) -> String {
+        format!("{history:?}")
+    }
+
+    #[test]
+    fn a_deleted_step_is_gone_from_the_past_and_the_rest_can_be_undone() {
+        let (mut workflow, id) = reviewed();
+        let mut history = History::default();
+        let title = |history: &mut History, workflow: &mut Workflow, id, title: &str| {
+            history.change(workflow, Kind::Edit, Some(id), |workflow| {
+                workflow.edit_step(id, |step| step.title = Some(title.into()))
+            });
+        };
+        title(&mut history, &mut workflow, id[0], "Mine");
+        title(&mut history, &mut workflow, id[1], "Secret");
+        history.change(&mut workflow, Kind::Move, Some(id[1]), |workflow| {
+            workflow.move_step(id[1], 0)
+        });
+        workflow.remove_step(id[1]);
+        history.forget_step(id[1], &workflow);
+        assert!(!all(&history).contains("Secret") && !all(&history).contains("Do 2"));
+        // Only the title of the other step is left to undo.
+        assert_eq!(history.undo(&mut workflow), Some(Some(id[0])));
+        assert_eq!(workflow.step(id[0]).unwrap().authored().title, None);
+        assert_eq!(ids(&workflow), [1, 3, 4]);
+        assert_eq!(history.undo(&mut workflow), None);
+    }
+
+    #[test]
+    fn nothing_from_before_a_deleted_step_was_combined_or_split_can_be_undone() {
+        let (mut workflow, id) = reviewed();
+        let mut history = History::default();
+        assert!(history.combine(&mut workflow, id[0], id[1]));
+        let [_, second] = history
+            .split(&mut workflow, id[0], e(2), "Do 2".into())
+            .unwrap();
+        history.change(&mut workflow, Kind::Move, Some(id[3]), |workflow| {
+            workflow.move_step(id[3], 0)
+        });
+        workflow.remove_step(second);
+        history.forget_step(second, &workflow);
+        assert!(!all(&history).contains("EventId(2)"));
+        assert!(history.undo(&mut workflow).is_some());
+        assert_eq!(ids(&workflow), [5, 3, 4]);
+        assert_eq!(history.undo(&mut workflow), None);
+    }
+
+    #[test]
+    fn redacted_text_is_gone_from_the_past_and_other_edits_can_be_undone() {
+        let (mut workflow, id) = reviewed();
+        let mut history = History::default();
+        // Saved with a pause while the secret was being typed.
+        for title in ["For Zanzi", "For Zanzibar", "For Zanzib", "Other"] {
+            history.change(
+                &mut workflow,
+                Kind::Typing("title"),
+                Some(id[0]),
+                |workflow| workflow.edit_step(id[0], |step| step.title = Some(title.into())),
+            );
+            history.end_typing();
+        }
+        for goal in ["Zanzibar", "Trip"] {
+            history.change(&mut workflow, Kind::Typing("goal"), None, |workflow| {
+                workflow.set_goal(goal)
+            });
+            history.end_typing();
+        }
+        assert!(history.combine(&mut workflow, id[1], id[2]));
+        history.change(&mut workflow, Kind::Exclusion, Some(id[3]), |workflow| {
+            workflow.decide(id[3], Decision::Excluded).unwrap()
+        });
+
+        let rewrite = |text: &str| {
+            text.contains("Zanzibar")
+                .then(|| text.replace("Zanzibar", "X"))
+        };
+        workflow.redact(&[e(4)], rewrite);
+        history.redact(&workflow, &[e(4)], rewrite, |text| text.contains("Zanz"));
+        assert!(!all(&history).contains("Zanz"), "{history:?}");
+
+        // The redaction has reopened the excluded step, so that is nothing to undo any more.
+        assert_eq!(history.last(), Some(Kind::Combine));
+        history.undo(&mut workflow);
+        assert_eq!(ids(&workflow), [1, 2, 3, 4]);
+        history.undo(&mut workflow);
+        assert_eq!(workflow.goal.as_deref(), Some("X"));
+        history.undo(&mut workflow);
+        assert_eq!(workflow.goal.as_deref(), Some("Goal"));
+        let title = |workflow: &Workflow| workflow.step(id[0]).unwrap().authored().title.clone();
+        history.undo(&mut workflow);
+        assert_eq!(title(&workflow).as_deref(), Some("For X"));
+        history.undo(&mut workflow);
+        assert_eq!(title(&workflow), None);
+        assert_eq!(history.undo(&mut workflow), None);
+    }
+}
