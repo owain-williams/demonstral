@@ -11,7 +11,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -59,13 +59,22 @@ pub enum Input<'a> {
         look: &'a mut dyn FnMut() -> Found,
     },
     /// The button was released. `is_click` is false after a drag.
-    Up { is_click: bool },
-    /// Clicks between these times may be missing.
-    Missed {
-        from: Instant,
-        until: Instant,
-        cause: IncompleteCause,
+    Up {
+        /// When it was pressed. Tells which press this belongs to, because others may have
+        /// been missed in between.
+        pressed_at: Instant,
+        is_click: bool,
     },
+    /// Can come before input that is older, which is then not affected.
+    Missed(Missed),
+}
+
+/// Clicks between these times may be missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Missed {
+    pub from: Instant,
+    pub until: Instant,
+    pub cause: IncompleteCause,
 }
 
 /// Receives input in order, on a thread of its own.
@@ -80,8 +89,18 @@ enum Press {
         window: Option<u32>,
     },
     Up {
+        pressed_at: Instant,
         is_click: bool,
     },
+}
+
+/// The button being held down.
+#[derive(Clone, Copy)]
+struct Held {
+    at: Instant,
+    point: CGPoint,
+    /// It has moved too far to be a click.
+    is_drag: bool,
 }
 
 /// A stretch of time that the callback can extend without waiting for anyone.
@@ -101,10 +120,11 @@ impl Span {
         }
     }
 
-    fn include(&self, at: Instant) {
-        let since = at.saturating_duration_since(self.base).as_nanos() as u64;
-        self.until.fetch_max(since, Ordering::SeqCst);
-        self.from.fetch_min(since, Ordering::SeqCst);
+    fn include(&self, from: Instant, until: Instant) {
+        self.until
+            .fetch_max(nanos(self.base, until), Ordering::SeqCst);
+        self.from
+            .fetch_min(nanos(self.base, from), Ordering::SeqCst);
     }
 
     /// Empties it.
@@ -119,6 +139,61 @@ impl Span {
     }
 }
 
+fn nanos(base: Instant, at: Instant) -> u64 {
+    at.saturating_duration_since(base).as_nanos() as u64
+}
+
+/// Which presses have been queued but not dealt with, readable without waiting for anyone.
+struct Waiting {
+    base: Instant,
+    /// Nanoseconds from `base` to the press being looked at. `u64::MAX` if there is none.
+    current: AtomicU64,
+    /// The same for the press that was queued last.
+    latest: AtomicU64,
+    queued: AtomicU64,
+    taken: AtomicU64,
+}
+
+impl Waiting {
+    fn new(base: Instant) -> Self {
+        Self {
+            base,
+            current: AtomicU64::new(u64::MAX),
+            latest: AtomicU64::new(0),
+            queued: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+        }
+    }
+
+    fn queue(&self, at: Instant) {
+        self.latest.store(nanos(self.base, at), Ordering::SeqCst);
+        self.queued.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn take(&self, at: Instant) {
+        self.current.store(nanos(self.base, at), Ordering::SeqCst);
+        self.taken.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The queue was found empty.
+    fn clear(&self) {
+        self.current.store(u64::MAX, Ordering::SeqCst);
+    }
+
+    /// The time of the oldest press that is not dealt with.
+    fn oldest(&self) -> Option<Instant> {
+        let mut since = self.current.load(Ordering::SeqCst);
+        if since == u64::MAX {
+            // `current` is kept until the queue is empty, so this one has only just come in.
+            if self.queued.load(Ordering::SeqCst) <= self.taken.load(Ordering::SeqCst) {
+                return None;
+            }
+            since = self.latest.load(Ordering::SeqCst);
+        }
+        Some(self.base + Duration::from_nanos(since))
+    }
+}
+
 /// What the two threads and the owner share.
 struct Shared {
     is_stopped: AtomicBool,
@@ -128,6 +203,7 @@ struct Shared {
     overflow: Span,
     /// When macOS delivered nothing.
     outage: Span,
+    waiting: Waiting,
 }
 
 impl Shared {
@@ -138,7 +214,21 @@ impl Shared {
             is_working: AtomicBool::new(true),
             overflow: Span::new(now),
             outage: Span::new(now),
+            waiting: Waiting::new(now),
         }
+    }
+
+    /// What was missed since this was last asked.
+    fn take_missed(&self) -> impl Iterator<Item = Missed> {
+        [
+            (&self.overflow, IncompleteCause::QueueFull),
+            (&self.outage, IncompleteCause::ObserverStopped),
+        ]
+        .into_iter()
+        .filter_map(|(span, cause)| {
+            let (from, until) = span.take()?;
+            Some(Missed { from, until, cause })
+        })
     }
 
     fn is_stopped(&self) -> bool {
@@ -150,35 +240,60 @@ impl Shared {
 struct Callback {
     shared: Arc<Shared>,
     queue: SyncSender<Press>,
-    /// Where the button went down, while it is down and has not moved far.
-    pressed: Cell<Option<CGPoint>>,
+    /// The press under way, if it was queued.
+    held: Cell<Option<Held>>,
 }
 
 impl Callback {
-    fn send(&self, press: Press, now: Instant) {
-        if self.queue.try_send(press).is_err() {
-            self.shared.overflow.include(now);
+    /// Returns whether there was room.
+    fn send(&self, press: Press) -> bool {
+        self.queue.try_send(press).is_ok()
+    }
+
+    fn down(&self, point: CGPoint, window: Option<u32>, at: Instant) {
+        // The release of a press that was dropped must never be queued, because nothing could
+        // tell what it belongs to.
+        self.held.set(None);
+        if self.send(Press::Down { at, point, window }) {
+            self.shared.waiting.queue(at);
+            self.held.set(Some(Held {
+                at,
+                point,
+                is_drag: false,
+            }));
+        } else {
+            self.shared.overflow.include(at, at);
         }
     }
 
-    fn down(&self, point: CGPoint, window: Option<u32>, now: Instant) {
-        self.pressed.set(Some(point));
-        let at = now;
-        self.send(Press::Down { at, point, window }, now);
-    }
-
     fn moved(&self, to: CGPoint) {
-        if let Some(from) = self.pressed.get()
-            && (to.x - from.x).hypot(to.y - from.y) >= DRAG
-        {
-            self.pressed.set(None);
+        if let Some(mut held) = self.held.get() {
+            held.is_drag |= (to.x - held.point.x).hypot(to.y - held.point.y) >= DRAG;
+            self.held.set(Some(held));
         }
     }
 
     fn up(&self, point: CGPoint, now: Instant) {
         self.moved(point);
-        let is_click = self.pressed.take().is_some();
-        self.send(Press::Up { is_click }, now);
+        let Some(held) = self.held.take() else {
+            return;
+        };
+        let release = Press::Up {
+            pressed_at: held.at,
+            is_click: !held.is_drag,
+        };
+        if !self.send(release) {
+            // Without its release, the press is lost as well.
+            self.shared.overflow.include(held.at, now);
+        }
+    }
+
+    /// macOS stopped delivering events some time after `last_working`.
+    fn interrupted(&self, last_working: Instant, now: Instant) {
+        // The release of a press under way may be missing.
+        let held = self.held.take().map(|held| held.at);
+        let from = held.map_or(last_working, |at| at.min(last_working));
+        self.shared.outage.include(from, now);
     }
 }
 
@@ -283,8 +398,7 @@ fn tap(callback: &Callback) {
         let tap = unsafe { Tap::create(callback) };
         let now = Instant::now();
         if !shared.is_working.swap(tap.is_some(), Ordering::SeqCst) || tap.is_none() {
-            shared.outage.include(last_working);
-            shared.outage.include(now);
+            shared.outage.include(last_working, now);
         }
         last_working = now;
         let Some(tap) = tap else {
@@ -296,11 +410,8 @@ fn tap(callback: &Callback) {
             let mode = unsafe { kCFRunLoopDefaultMode };
             CFRunLoop::run_in_mode(mode, WAKE.as_secs_f64(), false);
             if !tap.is_enabled() {
-                // The end of a press may be missing.
-                callback.pressed.set(None);
                 shared.is_working.store(false, Ordering::SeqCst);
-                shared.outage.include(last_working);
-                shared.outage.include(Instant::now());
+                callback.interrupted(last_working, Instant::now());
                 break;
             }
             last_working = Instant::now();
@@ -316,25 +427,35 @@ fn work(
     mut handler: impl FnMut(Input),
 ) {
     loop {
-        let next = queue.recv_timeout(WAKE);
-        // Comes before the press, because what was dropped may be the other half of a click.
-        for (span, cause) in [
-            (&shared.overflow, IncompleteCause::QueueFull),
-            (&shared.outage, IncompleteCause::ObserverStopped),
-        ] {
-            if let Some((from, until)) = span.take() {
-                handler(Input::Missed { from, until, cause });
+        let next = match queue.try_recv() {
+            Ok(press) => Ok(press),
+            Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+            Err(TryRecvError::Empty) => {
+                shared.waiting.clear();
+                queue.recv_timeout(WAKE)
             }
+        };
+        for missed in shared.take_missed() {
+            handler(Input::Missed(missed));
         }
         if shared.is_stopped() {
             return;
         }
         match next {
-            Ok(Press::Down { at, point, window }) => handler(Input::Down {
-                at,
-                look: &mut || look(point, window),
+            Ok(Press::Down { at, point, window }) => {
+                shared.waiting.take(at);
+                handler(Input::Down {
+                    at,
+                    look: &mut || look(point, window),
+                });
+            }
+            Ok(Press::Up {
+                pressed_at,
+                is_click,
+            }) => handler(Input::Up {
+                pressed_at,
+                is_click,
             }),
-            Ok(Press::Up { is_click }) => handler(Input::Up { is_click }),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -354,7 +475,7 @@ impl Observer {
             tap(&Callback {
                 shared: callback_shared,
                 queue: sender,
-                pressed: Cell::new(None),
+                held: Cell::new(None),
             });
         });
         let worker_shared = shared.clone();
@@ -374,6 +495,17 @@ impl Observer {
     pub fn status(&self) -> impl Fn() -> bool + Send + 'static {
         let shared = self.0.clone();
         move || shared.is_working.load(Ordering::SeqCst)
+    }
+
+    /// What would be lost if observing ended now: what was missed but not passed on yet, and
+    /// presses that are still waiting to be looked at. Never waits.
+    pub fn unfinished(&self) -> Vec<Missed> {
+        let waiting = self.0.waiting.oldest().map(|from| Missed {
+            from,
+            until: Instant::now().max(from),
+            cause: IncompleteCause::NotInTime,
+        });
+        self.0.take_missed().chain(waiting).collect()
     }
 }
 
@@ -412,7 +544,7 @@ mod tests {
         let callback = Callback {
             shared: Arc::new(Shared::new()),
             queue,
-            pressed: Cell::new(None),
+            held: Cell::new(None),
         };
         (callback, receiver)
     }
@@ -432,7 +564,8 @@ mod tests {
             // Back where it began.
             (vec![point(0.0, 10.0), start], false),
         ] {
-            callback.down(start, Some(3), Instant::now());
+            let pressed_at = Instant::now();
+            callback.down(start, Some(3), pressed_at);
             let end = path.last().copied().unwrap_or(start);
             for to in path {
                 callback.moved(to);
@@ -441,13 +574,16 @@ mod tests {
             assert!(matches!(queue.recv(), Ok(Press::Down { .. })));
             assert_eq!(
                 queue.recv(),
-                Ok(Press::Up { is_click: expected }),
+                Ok(Press::Up {
+                    pressed_at,
+                    is_click: expected
+                }),
                 "{end:?}"
             );
         }
         // Released without a press that was seen.
         callback.up(start, Instant::now());
-        assert_eq!(queue.recv(), Ok(Press::Up { is_click: false }));
+        assert!(queue.try_recv().is_err());
     }
 
     /// Runs the worker until the queue is empty and closed.
@@ -460,14 +596,17 @@ mod tests {
             |input| {
                 seen.push(match input {
                     Input::Down { .. } => "down",
-                    Input::Up { is_click: true } => "click",
-                    Input::Up { is_click: false } => "drag",
-                    Input::Missed {
-                        from,
-                        until,
-                        cause: IncompleteCause::QueueFull,
-                    } if from <= until => "overflow",
-                    Input::Missed { .. } => "outage",
+                    Input::Up { is_click: true, .. } => "click",
+                    Input::Up {
+                        is_click: false, ..
+                    } => "drag",
+                    Input::Missed(missed) => {
+                        assert!(missed.from <= missed.until);
+                        match missed.cause {
+                            IncompleteCause::QueueFull => "overflow",
+                            _ => "outage",
+                        }
+                    }
                 });
             },
         );
@@ -487,6 +626,126 @@ mod tests {
         assert_eq!(shared.overflow.take(), None);
     }
 
+    /// The queue fills up behind a press that is being looked at, then has room again.
+    #[test]
+    fn a_release_is_never_paired_with_another_press_after_an_overflow() {
+        let (callback, queue) = callback(2);
+        let shared = callback.shared.clone();
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let here = point(1.0, 1.0);
+        callback.down(here, None, at(1));
+        callback.up(here, at(2));
+        let callback = Cell::new(Some(callback));
+        let with = |act: &dyn Fn(&Callback)| {
+            let taken = callback.take().unwrap();
+            act(&taken);
+            callback.set(Some(taken));
+        };
+        let mut seen = Vec::new();
+        work(
+            &shared,
+            &queue,
+            |_, _| Found::Elsewhere,
+            |input| match input {
+                Input::Down { at: pressed, .. } if pressed == at(1) => {
+                    seen.push(("down", at(1), at(1)));
+                    with(&|callback| {
+                        // Takes the last place, so that the end of the drag does not fit, and
+                        // neither does the next press.
+                        callback.down(here, None, at(3));
+                        callback.up(point(90.0, 1.0), at(4));
+                        callback.down(here, None, at(5));
+                    });
+                }
+                Input::Down { at: pressed, .. } => {
+                    seen.push(("down", pressed, pressed));
+                    // Ends the loop once the queue is empty.
+                    drop(callback.take());
+                }
+                Input::Up {
+                    pressed_at,
+                    is_click,
+                } => {
+                    assert!(is_click);
+                    seen.push(("click", pressed_at, pressed_at));
+                    // There is room for this one, but not for the press it belongs to.
+                    with(&|callback| callback.up(here, at(6)));
+                }
+                Input::Missed(missed) => seen.push(("missed", missed.from, missed.until)),
+            },
+        );
+        assert_eq!(
+            seen,
+            [
+                ("down", at(1), at(1)),
+                // Includes the press that lost its release.
+                ("missed", at(3), at(5)),
+                ("click", at(1), at(1)),
+                ("down", at(3), at(3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_press_cut_off_by_an_outage_counts_as_missed() {
+        let (callback, queue) = callback(5);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        callback.down(point(1.0, 1.0), None, at(10));
+        callback.interrupted(at(50), at(90));
+        assert_eq!(callback.shared.outage.take(), Some((at(10), at(90))));
+        // Its release, if it comes after all.
+        callback.up(point(1.0, 1.0), at(95));
+        assert!(matches!(queue.try_recv(), Ok(Press::Down { .. })));
+        assert!(queue.try_recv().is_err());
+    }
+
+    #[test]
+    fn presses_not_dealt_with_are_known_at_any_moment() {
+        let (callback, queue) = callback(5);
+        let shared = callback.shared.clone();
+        let observer = Observer(shared.clone());
+        assert_eq!(observer.unfinished(), []);
+        let first = Instant::now();
+        callback.down(point(1.0, 1.0), None, first);
+        let since_first = || {
+            let unfinished = observer.unfinished();
+            assert!(
+                matches!(unfinished[..], [Missed { from, cause: IncompleteCause::NotInTime, .. }]
+                    if from == first),
+                "{unfinished:?}"
+            );
+        };
+        since_first();
+        callback.down(point(1.0, 1.0), None, first + Duration::from_millis(1));
+        let callback = Cell::new(Some(callback));
+        let mut looked = 0;
+        work(
+            &shared,
+            &queue,
+            |_, _| Found::Elsewhere,
+            |input| {
+                if let Input::Down { at, .. } = input {
+                    looked += 1;
+                    if at == first {
+                        since_first();
+                    } else {
+                        let unfinished = observer.unfinished();
+                        assert_eq!(unfinished[0].from, at);
+                    }
+                }
+                if looked == 2 {
+                    drop(callback.take());
+                }
+            },
+        );
+        shared.waiting.clear();
+        assert_eq!(observer.unfinished(), []);
+        shared.overflow.include(first, first);
+        assert_eq!(observer.unfinished()[0].cause, IncompleteCause::QueueFull);
+    }
+
     #[test]
     fn nothing_is_passed_on_after_a_stop() {
         let (callback, queue) = callback(5);
@@ -503,11 +762,11 @@ mod tests {
         let span = Span::new(base);
         assert_eq!(span.take(), None);
         for ms in [20, 10, 30] {
-            span.include(at(ms));
+            span.include(at(ms), at(ms));
         }
         assert_eq!(span.take(), Some((at(10), at(30))));
         assert_eq!(span.take(), None);
-        span.include(at(40));
+        span.include(at(40), at(40));
         assert_eq!(span.take(), Some((at(40), at(40))));
     }
 }

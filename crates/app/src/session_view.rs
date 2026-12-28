@@ -289,6 +289,7 @@ fn describe_incomplete(part: &Incomplete) -> String {
     let cause = match part.cause {
         IncompleteCause::QueueFull => "too much happened at once",
         IncompleteCause::ObserverStopped => "macOS stopped reporting mouse clicks",
+        IncompleteCause::NotInTime => "recording paused or stopped before a click could be checked",
         IncompleteCause::CheckFailed => {
             "Demonstral could not check that a click was safe to record"
         }

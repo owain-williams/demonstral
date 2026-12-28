@@ -6,9 +6,9 @@
 //! suspends or resumes it. While the recording is paused, its results are only used to decide
 //! whether Resume is allowed.
 
-use std::{any::Any, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
-use demonstral_engine::{PauseReason, SessionState, SuspendReason};
+use demonstral_engine::{InvalidTransition, PauseReason, SessionState, SuspendReason};
 use demonstral_platform::AppWindow;
 use demonstral_storage::{LiveRecording, ResumeRefused, SessionId, Status};
 use gpui::{
@@ -20,7 +20,7 @@ use gpui::{
 use crate::{
     capture::Capture,
     library::recording_availability,
-    system::{Check, System, Watch},
+    system::{Check, Observing, System, Watch},
     theme::{self, CurrentAppearance, TOKENS},
     ui,
     workspace::{FocusNext, FocusPrevious},
@@ -50,7 +50,7 @@ pub struct Recorder {
     /// Why the last press of Resume did nothing.
     refused: Option<SuspendReason>,
     /// Observes clicks. `None` once the recording has ended.
-    observer: Option<Box<dyn Any>>,
+    observer: Option<Box<dyn Observing>>,
     _guard: Task<()>,
     _tick: Task<()>,
     _quit: Subscription,
@@ -93,7 +93,7 @@ impl Recorder {
         });
         let quit = cx.on_app_quit(|this, cx| {
             // Fails only if it was stopped already.
-            let _ = this.live.stop(cx.background_executor().now());
+            let _ = this.end(cx);
             this.observer = None;
             // GPUI gives the returned future only a moment, so wait for the disk here.
             this.live.save();
@@ -136,8 +136,21 @@ impl Recorder {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        let stopped = self.live.stop(cx.background_executor().now());
+        let stopped = self.end(cx);
         self.changed(stopped.is_ok(), cx);
+    }
+
+    /// Stops, after marking the clicks that will now never be looked at.
+    fn end(&self, cx: &App) -> Result<(), InvalidTransition> {
+        for missed in self
+            .observer
+            .iter()
+            .flat_map(|observer| observer.unfinished())
+        {
+            self.live
+                .mark_incomplete(missed.from, missed.until, missed.cause);
+        }
+        self.live.stop(cx.background_executor().now())
     }
 
     /// `changed` is false if the recording ended after the button was drawn.

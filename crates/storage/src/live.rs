@@ -71,10 +71,9 @@ struct Live {
     /// What the last check found, and when that was.
     risk: Option<SuspendReason>,
     checked_at: u64,
-    /// When the checks last went from finding a risk to finding none.
-    safe_since: u64,
-    /// The start of the latest stretch of recording, and its end if it has ended.
-    stretch: (u64, Option<u64>),
+    /// The start of each stretch in which interactions could be observed, and its end if it
+    /// has ended.
+    stretches: Vec<(u64, Option<u64>)>,
     queue: VecDeque<Entry>,
     steps: usize,
     problem: Option<String>,
@@ -84,7 +83,8 @@ enum Entry {
     /// Made by the user or by a check, so there are few of these.
     Change(SessionAction, u64),
     Observation(Observation),
-    Incomplete(Incomplete),
+    /// With the index of the stretch it is in.
+    Incomplete(usize, Incomplete),
 }
 
 impl LiveRecording {
@@ -97,8 +97,7 @@ impl LiveRecording {
                 // Nothing has been checked yet.
                 risk: Some(SuspendReason::PolicyUnavailable),
                 checked_at: 0,
-                safe_since: 0,
-                stretch: (0, None),
+                stretches: Vec::new(),
                 queue: VecDeque::new(),
                 steps: 0,
                 problem: None,
@@ -133,8 +132,9 @@ impl LiveRecording {
         let at_ms = self.ms(at);
         let live = self.live();
         let interval = live.gate.interval().filter(|_| live.risk.is_none())?;
+        let began = live.open_stretch()?;
         // In the same millisecond, the order is unknown.
-        (at_ms > live.stretch.0.max(live.safe_since)).then_some((interval, at_ms))
+        (at_ms > began).then_some((interval, at_ms))
     }
 
     /// Suspends or resumes as the surroundings require. Returns whether that changed
@@ -142,13 +142,14 @@ impl LiveRecording {
     pub fn check(&self, surroundings: Surroundings, now: Instant) -> bool {
         let at_ms = self.ms(now);
         let mut live = self.live();
-        let risk = surroundings.risk();
-        if live.risk.is_some() && risk.is_none() {
-            live.safe_since = at_ms;
-        }
-        live.risk = risk;
+        live.risk = surroundings.risk();
         live.checked_at = at_ms;
-        live.respond(at_ms)
+        let changed = live.respond(at_ms);
+        // The first check of a recording changes no state, but only now is it safe.
+        if live.risk.is_none() && live.gate.interval().is_some() && live.open_stretch().is_none() {
+            live.stretches.push((at_ms, None));
+        }
+        changed
     }
 
     /// Suspends if the checks have stopped coming. Returns the same as `check`.
@@ -194,8 +195,8 @@ impl LiveRecording {
         self.live().change(action, self.ms(now))
     }
 
-    /// Remembers that interactions between these times may be missing. Only the part in the
-    /// latest stretch of recording counts. Returns whether there is something to save.
+    /// Remembers that interactions between these times may be missing. Only what
+    /// falls within a stretch of recording counts, also if that stretch has ended. Returns whether there is something to save.
     pub fn mark_incomplete(&self, from: Instant, until: Instant, cause: IncompleteCause) -> bool {
         let (from, until) = (self.ms(from), self.ms(until));
         self.live().mark_incomplete(from, until, cause)
@@ -266,40 +267,60 @@ impl LiveRecording {
 impl Live {
     fn change(&mut self, action: SessionAction, at_ms: u64) -> Result<(), InvalidTransition> {
         let at_ms = self.gate.apply(action, at_ms)?;
-        if self.gate.interval().is_some() {
-            self.stretch = (at_ms, None);
-        } else {
-            self.stretch.1.get_or_insert(at_ms);
+        if self.gate.interval().is_none() {
+            if let Some((_, ended)) = self.stretches.last_mut() {
+                ended.get_or_insert(at_ms);
+            }
+        } else if self.risk.is_none() {
+            self.stretches.push((at_ms, None));
         }
         self.queue.push_back(Entry::Change(action, at_ms));
         Ok(())
     }
 
+    /// When the stretch that is still going on began.
+    fn open_stretch(&self) -> Option<u64> {
+        let (began, ended) = *self.stretches.last()?;
+        ended.is_none().then_some(began)
+    }
+
     fn mark_incomplete(&mut self, from_ms: u64, until_ms: u64, cause: IncompleteCause) -> bool {
-        let (began, ended) = self.stretch;
-        let start_ms = from_ms.max(began);
-        let end_ms = until_ms.min(ended.unwrap_or(u64::MAX));
         let can_save = matches!(
             self.gate.state(),
             SessionState::Recording | SessionState::Paused(_)
         );
-        if !can_save || start_ms > end_ms {
+        if !can_save {
             return false;
         }
-        // Keeps the queue short however much is missed.
-        if let Some(Entry::Incomplete(last)) = self.queue.back_mut()
-            && last.cause == cause
-        {
-            last.start_ms = last.start_ms.min(start_ms);
-            last.end_ms = last.end_ms.max(end_ms);
-        } else {
-            self.queue.push_back(Entry::Incomplete(Incomplete {
-                start_ms,
-                end_ms,
-                cause,
-            }));
+        let mut is_marked = false;
+        for (index, &(began, ended)) in self.stretches.iter().enumerate() {
+            let start_ms = from_ms.max(began);
+            let end_ms = until_ms.min(ended.unwrap_or(u64::MAX));
+            // What happened in the millisecond in which a stretch began is not part of it.
+            if start_ms > end_ms || end_ms == began {
+                continue;
+            }
+            is_marked = true;
+            // Keeps the queue short however much is missed, without ever covering a pause.
+            let waiting = self.queue.iter_mut().find_map(|entry| match entry {
+                Entry::Incomplete(stretch, part) if *stretch == index && part.cause == cause => {
+                    Some(part)
+                }
+                _ => None,
+            });
+            if let Some(part) = waiting {
+                part.start_ms = part.start_ms.min(start_ms);
+                part.end_ms = part.end_ms.max(end_ms);
+            } else {
+                let part = Incomplete {
+                    start_ms,
+                    end_ms,
+                    cause,
+                };
+                self.queue.push_back(Entry::Incomplete(index, part));
+            }
         }
-        true
+        is_marked
     }
 
     fn is_stale(&self, now_ms: u64) -> bool {
@@ -334,7 +355,7 @@ fn write(writer: &mut Option<Recording>, entry: Entry) -> Result<(), Error> {
     };
     match entry {
         Entry::Change(action, at_ms) => recording.transition(action, at_ms),
-        Entry::Incomplete(incomplete) => recording.mark_incomplete(incomplete),
+        Entry::Incomplete(_, incomplete) => recording.mark_incomplete(incomplete),
         Entry::Observation(observation) => {
             let images = observation.images.iter();
             let evidence = images
@@ -666,6 +687,27 @@ mod tests {
             .map(|part| (part.start_ms, part.end_ms))
             .collect();
         assert_eq!(marked, [(50, 100), (200, 250)]);
+    }
+
+    #[test]
+    fn a_mark_can_reach_back_over_a_pause_but_never_covers_it() {
+        let test = Fixture::new();
+        test.live.pause(test.at(100)).unwrap();
+        test.live.resume(test.at(200)).unwrap();
+        let cause = IncompleteCause::NotInTime;
+        // Noticed only after recording went on: a moment before the pause, and one in it.
+        assert!(test.live.mark_incomplete(test.at(90), test.at(90), cause));
+        assert!(!test.live.mark_incomplete(test.at(150), test.at(150), cause));
+        assert!(test.live.mark_incomplete(test.at(95), test.at(210), cause));
+        test.live.stop(test.at(300)).unwrap();
+        test.live.save();
+        let journal = test.open().journal;
+        let marked: Vec<_> = journal
+            .incomplete
+            .iter()
+            .map(|part| (part.start_ms, part.end_ms))
+            .collect();
+        assert_eq!(marked, [(90, 100), (200, 210)]);
     }
 
     fn suspended(reason: SuspendReason) -> SessionState {

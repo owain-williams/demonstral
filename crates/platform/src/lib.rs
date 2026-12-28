@@ -13,7 +13,7 @@ mod permissions;
 mod windows;
 
 pub use guard::{Found, Guard, secure_input};
-pub use mouse::{Handler, Input, Observer};
+pub use mouse::{Handler, Input, Missed, Observer};
 pub use outline::Outline;
 pub use permissions::{Permission, is_granted, request};
 pub use windows::{AppWindow, Frame, Window, app_windows, on_screen_windows};

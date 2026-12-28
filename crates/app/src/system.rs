@@ -2,7 +2,9 @@
 
 use std::{any::Any, sync::Arc};
 
-use demonstral_platform::{AppWindow, Frame, Guard, Handler, Observer, Outline, Permission};
+use demonstral_platform::{
+    AppWindow, Frame, Guard, Handler, Missed, Observer, Outline, Permission,
+};
 use demonstral_policy::Surroundings;
 use demonstral_storage::{BlockedAppsStore, SessionStore};
 
@@ -20,7 +22,18 @@ pub type Check = Box<dyn FnMut() -> Surroundings + Send>;
 pub struct Watch {
     pub check: Check,
     /// Clicks are observed until this is dropped.
-    pub observer: Box<dyn Any>,
+    pub observer: Box<dyn Observing>,
+}
+
+pub trait Observing {
+    /// Clicks that would be lost if observing ended now. Never waits.
+    fn unfinished(&self) -> Vec<Missed>;
+}
+
+impl Observing for Observer {
+    fn unfinished(&self) -> Vec<Missed> {
+        Observer::unfinished(self)
+    }
 }
 
 /// What setting up and making a recording needs from macOS. Only `watch` observes input, and
@@ -101,6 +114,8 @@ pub mod fake {
         pub surroundings: Surroundings,
         /// Present only while clicks are observed.
         handler: Arc<Mutex<Option<Handler>>>,
+        /// Clicks that have not been dealt with.
+        pub unfinished: Vec<Missed>,
     }
 
     impl Default for State {
@@ -112,6 +127,7 @@ pub mod fake {
                 outlines: Arc::default(),
                 surroundings: Surroundings::SAFE,
                 handler: Arc::default(),
+                unfinished: Vec::new(),
             }
         }
     }
@@ -144,7 +160,10 @@ pub mod fake {
                 at,
                 look: &mut look,
             });
-            self.input(Input::Up { is_click: true });
+            self.input(Input::Up {
+                pressed_at: at,
+                is_click: true,
+            });
             was_seen
         }
 
@@ -182,8 +201,13 @@ pub mod fake {
         }
 
         fn watch(&self, _: &AppWindow, handler: Handler) -> Watch {
-            struct Observing(Arc<Mutex<Option<Handler>>>);
-            impl Drop for Observing {
+            struct Observed(Arc<Mutex<Option<Handler>>>, Arc<Mutex<State>>);
+            impl Observing for Observed {
+                fn unfinished(&self) -> Vec<Missed> {
+                    self.1.lock().unwrap().unfinished.clone()
+                }
+            }
+            impl Drop for Observed {
                 fn drop(&mut self) {
                     *self.0.lock().unwrap() = None;
                 }
@@ -193,7 +217,7 @@ pub mod fake {
             let state = self.0.clone();
             Watch {
                 check: Box::new(move || state.lock().unwrap().surroundings),
-                observer: Box::new(Observing(observed)),
+                observer: Box::new(Observed(observed, self.0.clone())),
             }
         }
     }

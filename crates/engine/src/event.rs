@@ -140,6 +140,8 @@ pub enum IncompleteCause {
     ObserverStopped,
     /// It could not be established that an interaction was safe to record.
     CheckFailed,
+    /// Recording paused or stopped before an interaction had been checked and accepted.
+    NotInTime,
 }
 
 impl Action {

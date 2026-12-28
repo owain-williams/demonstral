@@ -126,7 +126,7 @@ If the window is certain but no control can be identified, it saves the point wi
 
 - **Not looked up:** a click in another window, on the recorder panel, or while paused or suspended.
 - **Secure fields:** the check comes first. A click in one suspends the recording, and nothing about the click is kept.
-- **Not certain to be safe:** if the app does not answer, the click is left out and that moment is marked incomplete. The same happens if clicks arrive faster than they can be handled, or macOS stops reporting them. The session then says when clicks may be missing.
+- **Not certain to be safe:** if the app does not answer, the click is left out and that moment is marked incomplete. The same happens if clicks arrive faster than they can be handled, macOS stops reporting them, or recording pauses or stops before a click has been checked. The session then says when clicks may be missing.
 - **Not recorded yet:** right-clicks, Control-clicks and drags of 4 points or more. A double-click is saved as two clicks. A click that opens a menu is usually lost, because the menu suspends the recording before the button is released.
 
 Stopping gives each saved click a step, with a first instruction such as "Click “Approve” (button)".

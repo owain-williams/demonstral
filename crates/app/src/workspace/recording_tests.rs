@@ -6,7 +6,7 @@ use demonstral_engine::{
     Action, Bounds, Click, Gap, Image, IncompleteCause, Interruption, Label, LabelSource, NoImage,
     PauseReason, SessionAction, SessionState, SuspendReason, Target, WindowContext,
 };
-use demonstral_platform::{Found, Input, Permission};
+use demonstral_platform::{Found, Input, Missed, Permission};
 use demonstral_policy::{Focus, Surroundings, WindowOwnership};
 use demonstral_storage::{Session, SessionId, SessionStore, Status};
 use gpui::{
@@ -563,6 +563,14 @@ impl Test {
         was_seen
     }
 
+    /// Where clicks may be missing.
+    fn marked(&self) -> Vec<(u64, u64, IncompleteCause)> {
+        let incomplete = self.session().journal.incomplete.into_iter();
+        incomplete
+            .map(|part| (part.start_ms, part.end_ms, part.cause))
+            .collect()
+    }
+
     fn clicks(&self) -> Vec<(u64, Click)> {
         let events = self.session().journal.events.into_iter();
         events
@@ -651,6 +659,7 @@ fn a_target_found_after_a_pause_is_discarded(cx: &mut TestAppContext) {
     let recorder = test.recorder();
     let live = recorder.read_with(&test.main, |recorder, _| recorder.shared_live());
     // The pause comes during the lookup, and is over before the button is released.
+    let pressed_at = test.now();
     test.mac.input(Input::Down {
         at: test.now(),
         look: &mut || {
@@ -660,11 +669,16 @@ fn a_target_found_after_a_pause_is_discarded(cx: &mut TestAppContext) {
     });
     live.resume(test.now()).unwrap();
     test.wait(100);
-    test.mac.input(Input::Up { is_click: true });
+    test.mac.input(Input::Up {
+        pressed_at,
+        is_click: true,
+    });
     test.wait(500);
     assert_eq!(test.status().steps, 0);
     test.click("stop");
     assert!(test.clicks().is_empty());
+    // That there was a click is all that is kept.
+    assert_eq!(test.marked(), [(100, 100, IncompleteCause::NotInTime)]);
 }
 
 #[gpui::test]
@@ -690,39 +704,112 @@ fn what_was_missed_is_marked_and_nothing_takes_its_place(cx: &mut TestAppContext
     let mut test = Test::started(cx);
     test.wait(1000);
     test.press(Found::Unchecked);
-    // A drag, and a press whose release was dropped.
+    // A drag, and a press whose release was dropped, followed by the release of another.
     let mut look = approve;
+    let release = |pressed_at, is_click| Input::Up {
+        pressed_at,
+        is_click,
+    };
+    let dragged = test.now();
     test.mac.input(Input::Down {
-        at: test.now(),
+        at: dragged,
         look: &mut look,
     });
-    test.mac.input(Input::Up { is_click: false });
-    test.mac.input(Input::Down {
-        at: test.now(),
-        look: &mut look,
-    });
+    test.mac.input(release(dragged, false));
     let from = test.now();
-    test.wait(500);
-    test.mac.input(Input::Missed {
-        from,
-        until: test.now(),
-        cause: IncompleteCause::QueueFull,
+    test.mac.input(Input::Down {
+        at: from,
+        look: &mut look,
     });
-    test.mac.input(Input::Up { is_click: true });
+    test.wait(500);
+    let until = test.now();
+    let cause = IncompleteCause::QueueFull;
+    test.mac.input(Input::Missed(Missed { from, until, cause }));
+    test.mac.input(release(until, true));
     test.click("stop");
     let session = test.session();
     assert!(session.journal.events.is_empty());
-    let marked: Vec<_> = session
-        .journal
-        .incomplete
-        .iter()
-        .map(|part| (part.start_ms, part.end_ms, part.cause))
-        .collect();
     assert_eq!(
-        marked,
+        test.marked(),
         [
             (1000, 1000, IncompleteCause::CheckFailed),
             (1000, 1500, IncompleteCause::QueueFull),
         ]
     );
+}
+
+#[gpui::test]
+fn a_click_whose_release_was_queued_survives_an_overflow_after_it(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(1000);
+    let pressed_at = test.now();
+    let mut look = approve;
+    test.mac.input(Input::Down {
+        at: pressed_at,
+        look: &mut look,
+    });
+    test.wait(500);
+    // Reported before the release, although it happened later.
+    test.mac.input(Input::Missed(Missed {
+        from: test.now(),
+        until: test.now(),
+        cause: IncompleteCause::QueueFull,
+    }));
+    test.mac.input(Input::Up {
+        pressed_at,
+        is_click: true,
+    });
+    test.click("stop");
+    assert_eq!(test.clicks().len(), 1);
+    assert_eq!(test.marked(), [(1500, 1500, IncompleteCause::QueueFull)]);
+}
+
+#[gpui::test]
+fn a_click_still_waiting_when_recording_suspends_is_marked(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(1000);
+    let waiting = test.now();
+    test.wait(10);
+    let away = Surroundings {
+        active: WindowOwnership::Unselected,
+        ..Surroundings::SAFE
+    };
+    test.surround(away);
+    assert!(!test.mac.click(waiting, approve()));
+    // Made during the suspension.
+    assert!(!test.press(approve()));
+    // Recording may even have resumed before the next one is reached.
+    test.surround(Surroundings::SAFE);
+    assert!(!test.mac.click(waiting, approve()));
+    test.click("stop");
+    assert!(test.clicks().is_empty());
+    let marked = test.marked();
+    assert!(!marked.is_empty());
+    for part in marked {
+        assert_eq!(part, (1000, 1000, IncompleteCause::NotInTime));
+    }
+}
+
+#[gpui::test]
+fn clicks_still_waiting_at_the_end_are_marked(cx: &mut TestAppContext) {
+    for quits in [false, true] {
+        let mut cx = cx.new_app();
+        let mut test = Test::started(&mut cx);
+        test.wait(1000);
+        let from = test.now();
+        test.wait(200);
+        test.mac.state().unfinished = vec![Missed {
+            from,
+            until: test.now(),
+            cause: IncompleteCause::NotInTime,
+        }];
+        if quits {
+            cx.quit();
+        } else {
+            test.click("stop");
+        }
+        assert!(test.clicks().is_empty());
+        assert_eq!(test.marked(), [(1000, 1200, IncompleteCause::NotInTime)]);
+        assert_eq!(test.session().summary.state, SessionState::Review);
+    }
 }
