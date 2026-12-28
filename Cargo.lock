@@ -1035,6 +1035,7 @@ dependencies = [
  "demonstral-engine",
  "demonstral-model",
  "demonstral-platform",
+ "demonstral-policy",
  "demonstral-storage",
  "gpui",
  "gpui_platform",
@@ -1081,6 +1082,7 @@ name = "demonstral-platform"
 version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
+ "demonstral-policy",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-application-services",
@@ -1093,6 +1095,9 @@ dependencies = [
 [[package]]
 name = "demonstral-policy"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "demonstral-storage"
@@ -1100,6 +1105,7 @@ version = "0.1.0"
 dependencies = [
  "demonstral-engine",
  "demonstral-model",
+ "demonstral-policy",
  "serde",
  "serde_json",
  "tempfile",

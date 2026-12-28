@@ -1,7 +1,10 @@
 use std::{fs, path::Path, sync::Arc};
 
-use demonstral_engine::{Action, SessionAction};
+use demonstral_engine::{Action, SessionAction, SessionState};
 use demonstral_model::Workflow;
+use demonstral_platform::Permission;
+use demonstral_policy::BlockedApp;
+use demonstral_storage::SessionStore;
 use gpui::{
     HeadlessAppContext, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Rgba, TestAppContext,
     VisualTestContext, WindowAppearance, size,
@@ -9,7 +12,10 @@ use gpui::{
 use gpui_platform_apple::AppleTextSystem;
 
 use super::*;
-use crate::assets::{BrandAssets, fonts};
+use crate::{
+    assets::{BrandAssets, fonts},
+    system::fake::{FakeMac, services, window},
+};
 
 /// Opens the app's window on the given sessions folder, as starting the app does.
 fn start<'a>(
@@ -19,8 +25,8 @@ fn start<'a>(
     // Sessions are read and written on real files.
     cx.executor().allow_parking();
     cx.update(crate::bind_keys);
-    let store = SessionStore::new(root);
-    let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(store, window, cx));
+    let services = services(root, Arc::default());
+    let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(services, window, cx));
     cx.run_until_parked();
     (workspace, cx)
 }
@@ -173,6 +179,30 @@ fn a_damaged_session_does_not_block_the_others(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn leaving_setup_makes_a_ready_session_a_draft_again(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = store.create("Draft", "").unwrap();
+    let mac = Arc::new(FakeMac::default());
+    mac.state().granted = Permission::ALL.to_vec();
+    mac.state().windows = vec![window(1, "com.apple.Notes", "Notes", "Shopping")];
+    cx.executor().allow_parking();
+    let services = services(root.path(), mac.clone());
+    let (_, cx) = cx.add_window_view(|window, cx| Workspace::new(services, window, cx));
+    cx.simulate_resize(size(px(960.), px(3000.)));
+    cx.run_until_parked();
+    let state = || store.open(id).unwrap().summary.state;
+
+    click("open-0", cx);
+    click("window-1", cx);
+    assert_eq!(state(), SessionState::Ready);
+    assert_eq!(mac.outlines().len(), 1);
+    click("back", cx);
+    assert_eq!(state(), SessionState::Draft);
+    assert!(mac.outlines().is_empty());
+}
+
 /// Renders every screen off screen in both appearances. Needs a Metal device but no
 /// macOS permission. Set `DEMONSTRAL_RENDER_DIR` to keep the images.
 #[test]
@@ -210,6 +240,28 @@ fn renders_in_light_and_dark() {
     let assets = root.path().join(interrupted.to_string()).join("assets");
     fs::remove_file(assets.join("asset-001.png")).unwrap();
 
+    let mac = Arc::new(FakeMac::default());
+    mac.state().windows = vec![
+        window(1, "com.apple.Notes", "Notes", "Shopping"),
+        window(
+            2,
+            "com.apple.Notes",
+            "Notes",
+            "A note with a title that is far too long to fit on one line of this window, whatever its size",
+        ),
+        window(3, "com.apple.Safari", "Safari", "Book a dog park"),
+        window(4, "com.bitwarden.desktop", "Bitwarden", "Vault"),
+        window(5, "com.example.Chat", "Chat", "General"),
+    ];
+    let blocked = BlockedApp {
+        bundle_id: "com.example.Chat".into(),
+        name: "Chat".into(),
+    };
+    services(root.path(), mac.clone())
+        .blocked_apps
+        .block(blocked)
+        .unwrap();
+
     let mut cx = HeadlessAppContext::with_platform(
         Arc::new(AppleTextSystem::new()),
         Arc::new(BrandAssets),
@@ -219,26 +271,39 @@ fn renders_in_light_and_dark() {
 
     type Show = fn(&mut Workspace, SessionId, &mut Window, &mut Context<Workspace>);
     let session: Show = |workspace, id, window, cx| workspace.show_session(id, window, cx);
-    let screens: [(&str, &Path, SessionId, Show); 7] = [
+    let screens: [(&str, &Path, SessionId, Show); 8] = [
         ("empty", empty.path(), draft, |_, _, _, _| {}),
         ("library", root.path(), draft, |_, _, _, _| {}),
         ("new", root.path(), draft, |workspace, _, window, cx| {
             workspace.show_new(window, cx);
         }),
         ("draft", root.path(), draft, session),
+        ("setup", root.path(), draft, session),
         ("reviewed", root.path(), reviewed, session),
         ("interrupted", root.path(), interrupted, session),
         ("damaged", root.path(), damaged, session),
     ];
     for (name, root, id, show) in screens {
+        // "draft" shows setup without permissions, "setup" with them and a window chosen.
+        let is_setup = name == "setup";
+        mac.state().granted = if is_setup {
+            Permission::ALL.to_vec()
+        } else {
+            Vec::new()
+        };
+        let height = if name == "draft" || is_setup {
+            1700.
+        } else {
+            640.
+        };
         for (suffix, appearance) in [
             ("light", WindowAppearance::Light),
             ("dark", WindowAppearance::Dark),
         ] {
             let window = cx
-                .open_window(size(px(960.), px(640.)), |window, cx| {
+                .open_window(size(px(960.), px(height)), |window, cx| {
                     cx.new(|cx| {
-                        let mut workspace = Workspace::new(SessionStore::new(root), window, cx);
+                        let mut workspace = Workspace::new(services(root, mac.clone()), window, cx);
                         show(&mut workspace, id, window, cx);
                         workspace
                     })
@@ -246,6 +311,18 @@ fn renders_in_light_and_dark() {
                 .unwrap();
             // The logo and sessions load in the background, then draw on the next frame.
             cx.run_until_parked();
+            if is_setup {
+                cx.update_window(window.into(), |workspace, _, cx| {
+                    let workspace = workspace.downcast::<Workspace>().unwrap();
+                    let Screen::Session(view) = &workspace.read(cx).screen else {
+                        panic!("not opened");
+                    };
+                    let setup = view.read(cx).setup().unwrap().clone();
+                    setup.update(cx, |setup, cx| setup.select(1, cx));
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
             cx.update_window(window.into(), |_, window, cx| {
                 cx.set_global(CurrentAppearance(appearance));
                 window.refresh();

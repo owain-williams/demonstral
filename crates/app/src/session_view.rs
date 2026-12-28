@@ -1,11 +1,14 @@
 //! One opened demonstration.
 
 use demonstral_engine::{Interruption, SessionState};
-use demonstral_storage::{MissingAsset, Result, Session, SessionId, SessionStore};
-use gpui::{AnyElement, Context, Div, EventEmitter, Role, Task, Window, div, prelude::*, px, text};
+use demonstral_storage::{MissingAsset, Result, Session, SessionId};
+use gpui::{
+    AnyElement, Context, Div, Entity, EventEmitter, Role, Task, Window, div, prelude::*, px, text,
+};
 
 use crate::{
-    library::recording_availability,
+    setup::Setup,
+    system::Services,
     theme::{self, TOKENS},
     ui,
 };
@@ -17,19 +20,33 @@ pub enum SessionViewEvent {
 pub struct SessionView {
     /// `None` until loading finishes.
     session: Option<Result<Session>>,
+    /// Present until recording starts.
+    setup: Option<Entity<Setup>>,
     _load: Task<()>,
 }
 
 impl EventEmitter<SessionViewEvent> for SessionView {}
 
 impl SessionView {
-    pub fn new(store: SessionStore, id: SessionId, cx: &mut Context<Self>) -> Self {
+    pub fn new(services: Services, id: SessionId, cx: &mut Context<Self>) -> Self {
+        let store = services.store.clone();
         let load = cx.background_spawn(async move { store.open(id) });
         Self {
             session: None,
+            setup: None,
             _load: cx.spawn(async move |this, cx| {
                 let session = load.await;
                 this.update(cx, |this, cx| {
+                    if let Ok(session) = &session
+                        && let state @ (SessionState::Draft | SessionState::Ready) =
+                            session.summary.state
+                    {
+                        let is_ready = state == SessionState::Ready;
+                        let setup = cx.new(|cx| Setup::new(services, id, is_ready, cx));
+                        // The state is shown above it.
+                        cx.observe(&setup, |_, _, cx| cx.notify()).detach();
+                        this.setup = Some(setup);
+                    }
                     this.session = Some(session);
                     cx.notify();
                 })
@@ -46,6 +63,11 @@ impl SessionView {
             ui::format_size(session.size)
         );
         let goal = session.workflow.goal.clone();
+        let state = match &self.setup {
+            Some(setup) if setup.read(cx).is_ready() => SessionState::Ready,
+            Some(_) => SessionState::Draft,
+            None => session.summary.state,
+        };
         div()
             .flex()
             .flex_col()
@@ -61,7 +83,7 @@ impl SessionView {
                             .flex()
                             .flex_wrap()
                             .gap_x(px(12.))
-                            .child(text!(ui::state_label(session.summary.state)))
+                            .child(text!(ui::state_label(state)))
                             .child(
                                 div()
                                     .font_family(TOKENS.font.mono.family.clone())
@@ -91,14 +113,16 @@ impl SessionView {
                             .child(text!("Not specified yet.")),
                     }),
             )
-            .child(
-                div()
+            .child(match &self.setup {
+                Some(setup) => setup.clone().into_any_element(),
+                None => div()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
                     .child(ui::heading("steps", 2, "Steps"))
-                    .child(steps(session, cx)),
-            )
+                    .child(steps(session, cx))
+                    .into_any_element(),
+            })
     }
 }
 
@@ -112,7 +136,7 @@ fn steps(session: &Session, cx: &Context<SessionView>) -> AnyElement {
             .flex_col()
             .gap(px(8.))
             .children(
-                no_steps(session.summary.state, session.journal.events.len())
+                no_steps(session.journal.events.len())
                     .into_iter()
                     .enumerate()
                     .map(|(index, line)| {
@@ -154,7 +178,7 @@ fn steps(session: &Session, cx: &Context<SessionView>) -> AnyElement {
 }
 
 /// What to say when there are no steps, and what to do about it.
-fn no_steps(state: SessionState, events: usize) -> [String; 2] {
+fn no_steps(events: usize) -> [String; 2] {
     if events > 0 {
         return [
             "No steps yet.".into(),
@@ -164,18 +188,12 @@ fn no_steps(state: SessionState, events: usize) -> [String; 2] {
             ),
         ];
     }
-    match state {
-        SessionState::Draft | SessionState::Ready => [
-            "No steps yet. They appear here once you record the task.".into(),
-            recording_availability().into(),
-        ],
-        _ => [
-            "This recording has no steps.".into(),
-            "Nothing was recorded, so there is nothing to review or export. Create a new \
-             demonstration to try again."
-                .into(),
-        ],
-    }
+    [
+        "This recording has no steps.".into(),
+        "Nothing was recorded, so there is nothing to review or export. Create a new \
+         demonstration to try again."
+            .into(),
+    ]
 }
 
 /// Everything about the recording that is incomplete, as a heading and an explanation.
@@ -260,5 +278,10 @@ impl SessionView {
     /// Whether the session could be opened, once loading has finished.
     pub fn opened(&self) -> Option<bool> {
         self.session.as_ref().map(|session| session.is_ok())
+    }
+
+    /// The setup part of the screen, if recording has not started.
+    pub fn setup(&self) -> Option<&Entity<Setup>> {
+        self.setup.as_ref()
     }
 }

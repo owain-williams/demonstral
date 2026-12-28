@@ -23,7 +23,7 @@ Build with `./scripts/bundle`, then open `target/release/Demonstral.app` from Fi
 | SH-04 | Switching between light and dark in System Settings while the app is open updates it at once | not yet verified | | | | |
 | SH-05 | At the smallest window size, text wraps and the content scrolls | not yet verified | | | | |
 | SH-06 | Command-Q quits, and so does closing the window | not yet verified | | | | |
-| SH-07 | macOS asks for no permissions when the app is opened and used | not yet verified | | | | |
+| SH-07 | macOS asks for no permissions when the app is opened and used, until Open Settings is pressed | not yet verified | | | | |
 | SH-08 | VoiceOver reads the logo, headings and text in order | not yet verified | | | | |
 | SH-09 | The app opens on macOS 14, the declared minimum | not yet verified | | | | |
 
@@ -40,6 +40,25 @@ Sessions are kept in `~/Library/Application Support/Demonstral/Sessions`.
 | LB-05 | Text fields accept accents, emoji, dictation and an input method such as Japanese, and long text scrolls | not yet verified | | | | |
 | LB-06 | After putting `{` in one session's `session.json`, that session is explained and the others still open | not yet verified | | | | |
 | LB-07 | VoiceOver reads the list, buttons, text fields and the delete prompt | not yet verified | | | | |
+
+## Recording setup
+
+Open a draft in the library. Start the fixture with `./scripts/fixture`. To repeat the permission items from the start, run `tccutil reset All io.github.owain-williams.demonstral`, which removes only Demonstral's permissions.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| RS-01 | With all three permissions off, opening a draft names each as "Not allowed" with a reason, lists each under "Before you can start", and Start recording is unavailable. Opening the draft shows no macOS prompt | not yet verified | | | | |
+| RS-02 | Open Settings for each permission opens that permission's page in System Settings, and Demonstral is in its list. Note any prompt macOS shows first | not yet verified | | | | |
+| RS-03 | Turning on Accessibility changes it to "Allowed" within about a second, without reopening the app | not yet verified | | | | |
+| RS-04 | Turning on Screen Recording and Input Monitoring changes each to "Allowed", at once or after following the quit and reopen instruction. Note which needed it | not yet verified | | | | |
+| RS-05 | With all three on, open windows are listed by app and title with no thumbnail, and there is no choice of a whole app or display. Demonstral's own window is not listed | not yet verified | | | | |
+| RS-06 | Choosing a Fixture window outlines exactly that window. The outline follows it when moved, lets clicks through, and goes when the window is minimised or closed, or on Back to library | not yet verified | | | | |
+| RS-07 | The outline is in the right place on a Retina display, and on a display left of or above the main one | not yet verified | | | | |
+| RS-08 | With all three on and a window chosen, the state is "Ready to record". Turning a permission off returns it to "Draft" and names the permission | not yet verified | | | | |
+| RS-09 | Passwords, Keychain Access and any other installed password manager are never offered while open, and are named as excluded. Note which ones were tried | not yet verified | | | | |
+| RS-10 | Block app removes that app's windows from the list, still does after quitting and reopening, and Unblock brings them back | not yet verified | | | | |
+| RS-11 | The macOS screen recording indicator never appears while this screen is open | not yet verified | | | | |
+| RS-12 | Everything works using only the keyboard, with visible focus, and VoiceOver reads permission status, windows, the selected window and why Start is unavailable | not yet verified | | | | |
 
 ## Fixture app
 
