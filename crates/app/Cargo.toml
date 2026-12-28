@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 demonstral-engine.workspace = true
 demonstral-platform.workspace = true
+demonstral-policy.workspace = true
 demonstral-storage.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true

@@ -1,4 +1,4 @@
-//! The two editable JSON documents in a session folder: `session.json` and
+//! Versioned JSON documents, and the two in a session folder: `session.json` and
 //! `workflow.json`. Each starts with its own schema version.
 
 use std::{
@@ -97,7 +97,7 @@ struct Versioned<T> {
     content: T,
 }
 
-fn read<T: DeserializeOwned>(dir: &Path, name: &str, supported: u32) -> Result<T> {
+pub fn read<T: DeserializeOwned>(dir: &Path, name: &str, supported: u32) -> Result<T> {
     let bytes = match fs::read(dir.join(name)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Err(Error::Damaged(format!("{name} is missing")));
@@ -126,7 +126,7 @@ fn read<T: DeserializeOwned>(dir: &Path, name: &str, supported: u32) -> Result<T
     Ok(document.content)
 }
 
-fn write<T: Serialize>(dir: &Path, name: &str, version: u32, content: &T) -> io::Result<()> {
+pub fn write<T: Serialize>(dir: &Path, name: &str, version: u32, content: &T) -> io::Result<()> {
     let mut json = serde_json::to_vec_pretty(&Versioned {
         schema_version: version,
         content,

@@ -11,6 +11,7 @@
 //! Must not depend on GPUI or macOS capture code (enforced by `demonstral-boundaries`).
 #![forbid(unsafe_code)]
 
+mod blocked_apps;
 mod document;
 mod error;
 mod files;
@@ -35,6 +36,7 @@ use document::{SessionRecord, from_ms, to_ms};
 use error::While;
 use journal::JOURNAL_FILE;
 
+pub use blocked_apps::BlockedAppsStore;
 pub use error::{Error, Result};
 pub use journal::{Asset, Journal, MissingAsset};
 pub use recording::Recording;
@@ -45,6 +47,11 @@ const ASSETS_DIR: &str = "assets";
 /// This only names the location; it does not create it.
 pub fn sessions_dir(home: &Path) -> PathBuf {
     home.join("Library/Application Support/Demonstral/Sessions")
+}
+
+/// Directory for what applies to every session, given the user's home directory.
+pub fn settings_dir(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Demonstral")
 }
 
 /// Stable identity of a session, and the name of its folder.

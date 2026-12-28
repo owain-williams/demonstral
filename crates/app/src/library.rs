@@ -1,5 +1,6 @@
 //! The library: the first screen, listing saved demonstrations.
 
+use demonstral_engine::{SessionAction, SessionState};
 use demonstral_platform::{CaptureSupport, capture_support};
 use demonstral_storage::{Result, SessionEntry, SessionId, SessionStore};
 use gpui::{
@@ -36,6 +37,22 @@ pub fn recording_availability() -> &'static str {
     }
 }
 
+/// Lists the sessions. A session is ready only while its setup screen is open, because the
+/// chosen window is not saved, so one that was left ready is a draft again.
+fn load(store: &SessionStore) -> Result<Vec<SessionEntry>> {
+    let sessions = store.list()?;
+    let mut changed = false;
+    for session in &sessions {
+        if matches!(&session.summary, Ok(summary) if summary.state == SessionState::Ready) {
+            // If this fails, setup corrects it when the session is opened.
+            changed |= store
+                .transition(session.id, SessionAction::BackToDraft)
+                .is_ok();
+        }
+    }
+    if changed { store.list() } else { Ok(sessions) }
+}
+
 pub enum LibraryEvent {
     New,
     Open(SessionId),
@@ -66,7 +83,7 @@ impl Library {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         let store = self.store.clone();
-        let load = cx.background_spawn(async move { store.list() });
+        let load = cx.background_spawn(async move { load(&store) });
         self._load = cx.spawn(async move |this, cx| {
             let sessions = load.await;
             this.update(cx, |this, cx| {

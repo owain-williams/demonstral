@@ -11,7 +11,7 @@ web
 - **App:** native macOS-first desktop app in Rust with GPUI. The `web` value above is the closest one the schema allows (`web`, `ios`, `android`, `adaptive`); it does not mean the app has a browser interface. iOS and Android guidance does not apply.
 - **App tokens:** `brand/design/tokens.json`.
 - **Web surfaces (marketing site and similar):** `brand/design/tokens.css`. Framework and host are undecided.
-- **Status:** the library creates, lists, opens and deletes named drafts, which are stored locally. Durable storage and crash recovery are tested with synthetic events only; recording, review and export are not implemented. A developer probe has tried part of the macOS capture approach; `docs/capture-trial.md` lists what is still unverified. See `README.md`.
+- **Status:** the library creates, lists, opens and deletes named drafts, which are stored locally. Opening a draft shows permission status, lets the user choose one window and manages blocked apps; this has not been checked by a person on a real Mac. Durable storage and crash recovery are tested with synthetic events only; recording, review and export are not implemented. A developer probe has tried part of the macOS capture approach; `docs/capture-trial.md` lists what is still unverified. See `README.md`.
 
 ## Users
 

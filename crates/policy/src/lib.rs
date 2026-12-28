@@ -4,6 +4,10 @@
 //! Must not depend on GPUI or macOS capture code (enforced by `demonstral-boundaries`).
 #![forbid(unsafe_code)]
 
+mod exclusion;
+
+pub use exclusion::{App, BUILT_IN, BlockedApp, BlockedApps, BuiltIn, Exclusion};
+
 /// Who a window belongs to, relative to the source scope the user selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowOwnership {

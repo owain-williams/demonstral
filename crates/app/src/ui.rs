@@ -35,6 +35,31 @@ pub fn secondary_button(
     button(id, label, cx, on_click).border_color(theme::colors(cx).muted)
 }
 
+/// Stands in for an action that is not possible now. Say why next to it.
+pub fn unavailable_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let colors = theme::colors(cx);
+    let label = label.into();
+    div()
+        .id(id)
+        .role(Role::Button)
+        // GPUI cannot mark a control as disabled for VoiceOver.
+        .aria_label(format!("{label}, unavailable"))
+        .flex_none()
+        .px(px(16.))
+        .py(px(8.))
+        .border_1()
+        .border_dashed()
+        .border_color(colors.muted)
+        .rounded(px(TOKENS.radius.control))
+        .text_color(colors.muted)
+        .cursor_not_allowed()
+        .child(label)
+}
+
 fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

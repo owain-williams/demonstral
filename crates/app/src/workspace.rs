@@ -1,6 +1,6 @@
 //! The app window: shows one screen at a time and moves between them.
 
-use demonstral_storage::{SessionId, SessionStore};
+use demonstral_storage::SessionId;
 use gpui::{
     AnyView, App, Context, Entity, FocusHandle, Focusable, KeyBinding, Role, Subscription, Window,
     actions, div, img, prelude::*, px,
@@ -11,6 +11,7 @@ use crate::{
     library::{Library, LibraryEvent},
     new_demonstration::{NewDemonstration, NewDemonstrationEvent},
     session_view::{SessionView, SessionViewEvent},
+    system::Services,
     theme::{self, CurrentAppearance, TOKENS},
 };
 
@@ -43,14 +44,14 @@ enum Screen {
 }
 
 pub struct Workspace {
-    store: SessionStore,
+    services: Services,
     screen: Screen,
     focus_handle: FocusHandle,
     _screen_events: Subscription,
 }
 
 impl Workspace {
-    pub fn new(store: SessionStore, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.set_global(CurrentAppearance(window.appearance()));
         // GPUI reports appearance changes but does not redraw for them.
         cx.observe_window_appearance(window, |_, window, cx| {
@@ -60,9 +61,9 @@ impl Workspace {
         .detach();
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let (screen, events) = Self::library(&store, window, cx);
+        let (screen, events) = Self::library(&services, window, cx);
         Self {
-            store,
+            services,
             screen,
             focus_handle,
             _screen_events: events,
@@ -70,11 +71,11 @@ impl Workspace {
     }
 
     fn library(
-        store: &SessionStore,
+        services: &Services,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Screen, Subscription) {
-        let library = cx.new(|cx| Library::new(store.clone(), cx));
+        let library = cx.new(|cx| Library::new(services.store.clone(), cx));
         let events = cx.subscribe_in(&library, window, |this, _, event, window, cx| match event {
             LibraryEvent::New => this.show_new(window, cx),
             LibraryEvent::Open(id) => this.show_session(*id, window, cx),
@@ -96,7 +97,7 @@ impl Workspace {
     }
 
     fn show_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let library = Self::library(&self.store, window, cx);
+        let library = Self::library(&self.services, window, cx);
         self.show(library, window, cx);
     }
 
@@ -104,7 +105,7 @@ impl Workspace {
         if matches!(self.screen, Screen::New(_)) {
             return;
         }
-        let form = cx.new(|cx| NewDemonstration::new(self.store.clone(), cx));
+        let form = cx.new(|cx| NewDemonstration::new(self.services.store.clone(), cx));
         let events = cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
             NewDemonstrationEvent::Created(id) => this.show_session(*id, window, cx),
             NewDemonstrationEvent::Cancelled => this.show_library(window, cx),
@@ -115,7 +116,7 @@ impl Workspace {
     }
 
     fn show_session(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
-        let session = cx.new(|cx| SessionView::new(self.store.clone(), id, cx));
+        let session = cx.new(|cx| SessionView::new(self.services.clone(), id, cx));
         let events = cx.subscribe_in(&session, window, |this, _, event, window, cx| match event {
             SessionViewEvent::Closed => this.show_library(window, cx),
         });

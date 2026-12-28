@@ -49,6 +49,8 @@ Bindings are the `objc2` family at 0.3.2 (`objc2` itself at 0.6), which GPUI alr
 
 There is no public call from a window ID to its accessibility element. The probe matches windows by exact frame and requires exactly one match. The private `_AXUIElementGetWindow` is not used.
 
+Setup asks for a permission with `CGRequestScreenCaptureAccess`, `AXIsProcessTrustedWithOptions` or `CGRequestListenEventAccess`, only when the user presses Open Settings, and then opens an `x-apple.systempreferences:` page. Apple does not document those page addresses. Neither step has been run on a real Mac yet (RS-02).
+
 ## Findings
 
 "Real Mac" means the call ran against live macOS, not a mock. Every such run was on **macOS 26.2 (25C56), Mac mini `Macmini9,1` with Apple M1, one 2560x1440 display at scale 1, on 2026-12-28**. A coding agent did the runs, so they do not complete any checklist item. The terminal had Screen Recording, but not Accessibility or Input Monitoring.

@@ -12,6 +12,7 @@ publish = false
 demonstral-engine = { path = "crates/engine" }
 demonstral-model = { path = "crates/model" }
 demonstral-platform = { path = "crates/platform" }
+demonstral-policy = { path = "crates/policy" }
 demonstral-storage = { path = "crates/storage" }
 # GPUI is pre-1.0 and breaks between releases, so its crates are pinned exactly
 # and must be upgraded together.

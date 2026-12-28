@@ -4,19 +4,27 @@ mod assets;
 mod library;
 mod new_demonstration;
 mod session_view;
+mod setup;
+mod system;
 mod text_input;
 mod theme;
 mod ui;
 mod workspace;
+
+use std::sync::Arc;
 
 use gpui::{
     App, Bounds, KeyBinding, Menu, MenuItem, QuitMode, TitlebarOptions, WindowBounds,
     WindowOptions, actions, prelude::*, px, size,
 };
 
-use demonstral_storage::{SessionStore, sessions_dir};
+use demonstral_storage::{BlockedAppsStore, SessionStore, sessions_dir, settings_dir};
 
-use crate::{assets::BrandAssets, workspace::Workspace};
+use crate::{
+    assets::BrandAssets,
+    system::{Mac, Services},
+    workspace::Workspace,
+};
 
 actions!(demonstral, [Quit]);
 
@@ -25,7 +33,11 @@ fn main() {
         eprintln!("Demonstral could not find your home folder, where it keeps recordings.");
         std::process::exit(1);
     };
-    let store = SessionStore::new(sessions_dir(&home));
+    let services = Services {
+        store: SessionStore::new(sessions_dir(&home)),
+        blocked_apps: BlockedAppsStore::new(settings_dir(&home)),
+        system: Arc::new(Mac),
+    };
 
     gpui_platform::application()
         .with_assets(BrandAssets)
@@ -54,7 +66,7 @@ fn main() {
                     }),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| Workspace::new(store, window, cx)),
+                move |window, cx| cx.new(|cx| Workspace::new(services, window, cx)),
             );
             cx.spawn(async move |cx| {
                 if let Err(error) = opening.await {

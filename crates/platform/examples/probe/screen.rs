@@ -3,13 +3,10 @@
 use std::{sync::mpsc::sync_channel, time::Duration};
 
 use block2::RcBlock;
+pub use demonstral_platform::{Window, on_screen_windows as windows};
 use objc2::{AnyThread, rc::Retained, runtime::NSObjectProtocol, sel};
-use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFString, CFType, CGPoint, CGRect};
-use objc2_core_graphics::{
-    CGImage, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
-    CGWindowListOption, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer,
-    kCGWindowName, kCGWindowNumber, kCGWindowOwnerPID,
-};
+use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_core_graphics::CGImage;
 use objc2_foundation::NSError;
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
@@ -17,53 +14,6 @@ use objc2_screen_capture_kit::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-
-/// A window as the window server lists it. Nothing here is a pixel.
-#[derive(Clone, Debug)]
-pub struct Window {
-    pub id: u32,
-    pub pid: i32,
-    pub layer: i32,
-    pub frame: CGRect,
-    pub alpha: f64,
-    /// Absent without the Screen Recording permission.
-    pub title: Option<String>,
-}
-
-/// Windows now on screen, front to back.
-pub fn windows() -> Vec<Window> {
-    let options =
-        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
-        return Vec::new();
-    };
-    // SAFETY: the call is documented to return dictionaries with string keys.
-    let list: &CFArray<CFDictionary<CFString, CFType>> = unsafe { list.cast_unchecked() };
-    list.iter().filter_map(|info| window(&info)).collect()
-}
-
-fn window(info: &CFDictionary<CFString, CFType>) -> Option<Window> {
-    let number = |key| info.get(key)?.downcast::<CFNumber>().ok();
-    // SAFETY: these are constant strings, and `frame` outlives the call that fills it.
-    unsafe {
-        let bounds = info.get(kCGWindowBounds)?.downcast::<CFDictionary>().ok()?;
-        let mut frame = CGRect::ZERO;
-        if !CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut frame) {
-            return None;
-        }
-        Some(Window {
-            id: number(kCGWindowNumber)?.as_i64()?.try_into().ok()?,
-            pid: number(kCGWindowOwnerPID)?.as_i32()?,
-            layer: number(kCGWindowLayer)?.as_i32()?,
-            alpha: number(kCGWindowAlpha)?.as_f64()?,
-            frame,
-            title: info
-                .get(kCGWindowName)
-                .and_then(|title| title.downcast::<CFString>().ok())
-                .map(|title| title.to_string()),
-        })
-    }
-}
 
 pub fn contains(frame: CGRect, point: CGPoint) -> bool {
     let (x, y) = (point.x - frame.origin.x, point.y - frame.origin.y);
