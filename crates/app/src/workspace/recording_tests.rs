@@ -2,15 +2,19 @@
 
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 
-use demonstral_engine::{Gap, Interruption, PauseReason, SessionAction, SessionState};
+use demonstral_engine::{
+    Gap, Interruption, PauseReason, SessionAction, SessionState, SuspendReason,
+};
 use demonstral_platform::Permission;
+use demonstral_policy::{Focus, Surroundings, WindowOwnership};
 use demonstral_storage::{Session, SessionId, SessionStore, Status};
 use gpui::{
-    HeadlessAppContext, Modifiers, TestAppContext, VisualTestContext, WindowAppearance, size,
+    HeadlessAppContext, Modifiers, MouseButton, TestAppContext, VisualTestContext,
+    WindowAppearance, size,
 };
 use gpui_platform_apple::AppleTextSystem;
 
-use super::*;
+use super::{tests::press, *};
 use crate::{
     assets::{BrandAssets, fonts},
     system::fake::{FakeMac, services, window},
@@ -93,6 +97,45 @@ impl Test {
         self.main.run_until_parked();
     }
 
+    /// Changes what the guard finds, and gives the panel time to show it.
+    fn surround(&self, surroundings: Surroundings) {
+        self.mac.state().surroundings = surroundings;
+        self.wait(500);
+    }
+
+    fn recorder(&self) -> Entity<Recorder> {
+        self.workspace.read_with(&self.main, |workspace, cx| {
+            let Screen::Recording(screen) = &workspace.screen else {
+                panic!("not recording");
+            };
+            screen.read(cx).recorder().clone()
+        })
+    }
+
+    /// A risk comes and goes before the panel is drawn again.
+    fn suspend_unseen(&self) {
+        self.recorder().read_with(&self.main, |recorder, cx| {
+            let now = cx.background_executor().now();
+            let secure = Surroundings {
+                focus: Focus::Secure,
+                ..Surroundings::SAFE
+            };
+            assert!(recorder.live().check(secure, now));
+            assert!(!recorder.live().check(Surroundings::SAFE, now));
+        });
+        assert_eq!(self.status().state, SessionState::Recording);
+    }
+
+    fn explanation(&self) -> String {
+        self.workspace.read_with(&self.main, |workspace, cx| {
+            let Screen::Recording(screen) = &workspace.screen else {
+                panic!("not recording");
+            };
+            let explanation = screen.read(cx).recorder().read(cx).explanation();
+            explanation.unwrap_or_default().to_string()
+        })
+    }
+
     fn session(&self) -> Session {
         self.store.open(self.id).unwrap()
     }
@@ -122,7 +165,7 @@ fn the_panel_pauses_resumes_and_stops_the_recording(cx: &mut TestAppContext) {
     assert_eq!(status.state, SessionState::Recording);
     assert_eq!((status.elapsed_ms, status.active_ms), (2000, 2000));
 
-    click(&mut panel, "pause-or-resume");
+    click(&mut panel, "pause");
     assert_eq!(
         test.status().state,
         SessionState::Paused(PauseReason::Manual)
@@ -131,7 +174,7 @@ fn the_panel_pauses_resumes_and_stops_the_recording(cx: &mut TestAppContext) {
     let status = test.status();
     assert_eq!((status.elapsed_ms, status.active_ms), (5000, 2000));
 
-    click(&mut panel, "pause-or-resume");
+    click(&mut panel, "resume");
     test.wait(1000);
     let status = test.status();
     assert_eq!((status.elapsed_ms, status.active_ms), (6000, 3000));
@@ -158,7 +201,7 @@ fn the_panel_pauses_resumes_and_stops_the_recording(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_main_window_has_the_same_controls_and_stays_on_the_recording(cx: &mut TestAppContext) {
     let mut test = Test::started(cx);
-    test.click("pause-or-resume");
+    test.click("pause");
     assert_eq!(
         test.status().state,
         SessionState::Paused(PauseReason::Manual)
@@ -186,7 +229,7 @@ fn quitting_stops_and_saves_before_the_app_ends(cx: &mut TestAppContext) {
         let mut cx = cx.new_app();
         let mut test = Test::started(&mut cx);
         if paused {
-            test.click("pause-or-resume");
+            test.click("pause");
         }
         cx.quit();
         let session = test.session();
@@ -204,7 +247,7 @@ fn a_failed_save_stops_the_recording_and_says_so(cx: &mut TestAppContext) {
         fs::set_permissions(test.dir(), fs::Permissions::from_mode(mode)).unwrap();
     };
     set_mode(0o500);
-    click(&mut panel, "pause-or-resume");
+    click(&mut panel, "pause");
     set_mode(0o700);
 
     assert!(!test.is_recording_screen());
@@ -221,9 +264,177 @@ fn a_failed_save_stops_the_recording_and_says_so(cx: &mut TestAppContext) {
         .read_with(&test.main, |workspace, _| workspace.problem.clone());
     assert!(problem.unwrap().contains("Could not save the session"));
     // The user may be looking at another app, so the panel stays and explains it too.
-    assert!(panel.debug_bounds("pause-or-resume").is_none());
+    assert!(panel.debug_bounds("pause").is_none());
+    assert!(panel.debug_bounds("resume").is_none());
     click(&mut panel, "close");
     assert!(test.panel().is_none());
+}
+
+#[gpui::test]
+fn being_in_another_window_suspends_until_the_user_returns(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    let mut panel = test.panel().unwrap();
+    test.wait(1000);
+    for active in [WindowOwnership::Unselected, WindowOwnership::Unknown] {
+        test.surround(Surroundings {
+            active,
+            ..Surroundings::SAFE
+        });
+        let SessionState::Paused(PauseReason::Suspended(reason)) = test.status().state else {
+            panic!("{:?}", test.status());
+        };
+        assert!(reason.resumes_by_itself());
+        assert_eq!(ui::state_label(test.status().state), "Suspended");
+        assert_eq!(test.explanation(), ui::suspend_reason(reason));
+        test.surround(Surroundings::SAFE);
+        assert_eq!(test.status().state, SessionState::Recording);
+        assert_eq!(test.explanation(), "");
+    }
+
+    // Pausing while away means that returning does not resume.
+    test.surround(Surroundings {
+        active: WindowOwnership::Unselected,
+        ..Surroundings::SAFE
+    });
+    click(&mut panel, "pause");
+    test.surround(Surroundings::SAFE);
+    assert_eq!(
+        test.status().state,
+        SessionState::Paused(PauseReason::Manual)
+    );
+    click(&mut panel, "resume");
+    assert_eq!(test.status().state, SessionState::Recording);
+
+    test.click("stop");
+    let reasons: Vec<_> = test
+        .session()
+        .journal
+        .gaps()
+        .iter()
+        .map(|gap| gap.reason)
+        .collect();
+    let outside = PauseReason::Suspended(SuspendReason::OutsideScope);
+    let unknown = PauseReason::Suspended(SuspendReason::UnknownWindow);
+    assert_eq!(reasons, [outside, unknown, outside, PauseReason::Manual]);
+}
+
+#[gpui::test]
+fn after_a_safety_risk_only_the_user_resumes_and_only_once_it_is_over(cx: &mut TestAppContext) {
+    let safe = Surroundings::SAFE;
+    for (surroundings, reason) in [
+        (
+            Surroundings {
+                has_permissions: false,
+                ..safe
+            },
+            SuspendReason::PermissionLost,
+        ),
+        (
+            Surroundings {
+                window_exists: false,
+                ..safe
+            },
+            SuspendReason::WindowClosed,
+        ),
+        (
+            Surroundings {
+                focus: Focus::Secure,
+                ..safe
+            },
+            SuspendReason::SecureField,
+        ),
+        (
+            Surroundings {
+                secure_input: true,
+                ..safe
+            },
+            SuspendReason::SecureInput,
+        ),
+        (
+            Surroundings {
+                focus: Focus::Unknown,
+                ..safe
+            },
+            SuspendReason::PolicyUnavailable,
+        ),
+    ] {
+        let mut cx = cx.new_app();
+        let test = Test::started(&mut cx);
+        let mut panel = test.panel().unwrap();
+        let suspended = SessionState::Paused(PauseReason::Suspended(reason));
+        test.surround(surroundings);
+        assert_eq!(test.status().state, suspended);
+        assert_eq!(test.explanation(), ui::suspend_reason(reason));
+
+        click(&mut panel, "resume");
+        assert_eq!(test.status().state, suspended);
+        let refusal = format!("Can't resume yet. {}", ui::suspend_reason(reason));
+        assert_eq!(test.explanation(), refusal);
+
+        test.surround(safe);
+        assert_eq!(test.status().state, suspended);
+        assert_eq!(test.explanation(), ui::suspend_reason(reason));
+        click(&mut panel, "resume");
+        assert_eq!(test.status().state, SessionState::Recording);
+        // Leaves the app without a recording.
+        click(&mut panel, "stop");
+        assert_eq!(test.session().journal.gaps().len(), 1);
+    }
+}
+
+#[gpui::test]
+fn pressing_pause_never_resumes(cx: &mut TestAppContext) {
+    let reason = SuspendReason::SecureField;
+    let suspended = SessionState::Paused(PauseReason::Suspended(reason));
+
+    let mut whole = cx.new_app();
+    let test = Test::started(&mut whole);
+    let mut panel = test.panel().unwrap();
+    test.wait(500);
+    test.suspend_unseen();
+    click(&mut panel, "pause");
+    assert_eq!(test.status().state, suspended);
+    test.wait(500);
+    assert_eq!(test.status().state, suspended);
+    click(&mut panel, "stop");
+
+    // The button changes to Resume in the middle of the click.
+    let mut split = cx.new_app();
+    let test = Test::started(&mut split);
+    let mut panel = test.panel().unwrap();
+    test.wait(500);
+    let pause = panel.debug_bounds("pause").unwrap().center();
+    panel.simulate_mouse_down(pause, MouseButton::Left, Modifiers::default());
+    test.suspend_unseen();
+    test.wait(500);
+    let resume = panel.debug_bounds("resume").unwrap();
+    panel.simulate_mouse_up(resume.center(), MouseButton::Left, Modifiers::default());
+    panel.run_until_parked();
+    assert_eq!(test.status().state, suspended);
+    click(&mut panel, "resume");
+    assert_eq!(test.status().state, SessionState::Recording);
+    click(&mut panel, "stop");
+}
+
+#[gpui::test]
+fn the_keyboard_focus_stays_when_pause_becomes_resume(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    press("tab", &mut test.main);
+    press("enter", &mut test.main);
+    let paused = SessionState::Paused(PauseReason::Manual);
+    assert_eq!(test.status().state, paused);
+    press("enter", &mut test.main);
+    assert_eq!(test.status().state, SessionState::Recording);
+}
+
+#[gpui::test]
+fn recording_suspends_when_the_guard_is_stuck(cx: &mut TestAppContext) {
+    let test = Test::started(cx);
+    let recorder = test.recorder();
+    recorder.update(&mut test.main.clone(), |recorder, _| recorder.stop_guard());
+    test.wait(1500);
+    let reason = PauseReason::Suspended(SuspendReason::PolicyUnavailable);
+    assert_eq!(test.status().state, SessionState::Paused(reason));
 }
 
 #[gpui::test]
@@ -255,7 +466,7 @@ fn renders_the_panel_in_light_and_dark() {
         "Notes",
         "A note with a title that is far too long to fit on one line of the panel",
     );
-    for state in ["recording", "paused", "failed"] {
+    for state in ["recording", "paused", "suspended", "refused", "failed"] {
         let root = tempfile::tempdir().unwrap();
         let store = SessionStore::new(root.path());
         let id = store.create("Book a slot", "").unwrap();
@@ -266,7 +477,15 @@ fn renders_the_panel_in_light_and_dark() {
             recording,
             now - Duration::from_secs(4000),
         ));
-        if state != "recording" {
+        let mut surroundings = Surroundings::SAFE;
+        match state {
+            // Those with the longest explanations.
+            "suspended" => surroundings.active = WindowOwnership::Unknown,
+            "refused" => surroundings.secure_input = true,
+            _ => {}
+        }
+        live.check(surroundings, now);
+        if ["paused", "failed"].contains(&state) {
             live.pause(now - Duration::from_secs(60)).unwrap();
         }
         if state == "failed" {
@@ -277,7 +496,13 @@ fn renders_the_panel_in_light_and_dark() {
         }
         let recorder = cx.update(|cx| {
             cx.set_global(CurrentAppearance(WindowAppearance::Light));
-            cx.new(|cx| Recorder::new(id, "Book a slot".into(), &scope, live, cx))
+            let check = Box::new(move || surroundings);
+            let recorder =
+                cx.new(|cx| Recorder::new(id, "Book a slot".into(), &scope, live, check, cx));
+            if state == "refused" {
+                recorder.update(cx, |recorder, cx| recorder.resume(cx));
+            }
+            recorder
         });
         let panel = cx
             .open_window(Panel::size(), |window, cx| {

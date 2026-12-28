@@ -2,7 +2,7 @@
 
 use std::time::SystemTime;
 
-use demonstral_engine::SessionState;
+use demonstral_engine::{PauseReason, SessionState, SuspendReason};
 use demonstral_platform::AppWindow;
 use gpui::{
     App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, Role, SharedString, Stateful, Window,
@@ -154,11 +154,42 @@ pub fn state_label(state: SessionState) -> &'static str {
         SessionState::Draft => "Draft",
         SessionState::Ready => "Ready to record",
         SessionState::Recording => "Recording",
-        SessionState::Paused(_) => "Paused",
+        SessionState::Paused(PauseReason::Manual) => "Paused",
+        SessionState::Paused(PauseReason::Suspended(_)) => "Suspended",
         SessionState::Stopping => "Stopping",
         SessionState::Review => "In review",
         SessionState::Completed => "Completed",
         SessionState::Interrupted => "Interrupted",
+    }
+}
+
+/// Why Demonstral stopped capturing by itself, and what gets it going again.
+pub fn suspend_reason(reason: SuspendReason) -> &'static str {
+    match reason {
+        SuspendReason::OutsideScope => {
+            "Another window is active. Recording resumes when you return to the chosen window."
+        }
+        SuspendReason::UnknownWindow => {
+            "A menu or window is open that may not belong to the chosen window. Recording \
+             resumes when only the chosen window is in use."
+        }
+        SuspendReason::PermissionLost => {
+            "A macOS permission was turned off. Turn it on again in System Settings, then press \
+             Resume."
+        }
+        SuspendReason::WindowClosed => {
+            "The chosen window has closed. Press Stop to keep what was recorded."
+        }
+        SuspendReason::SecureField => {
+            "A password field is in use. Leave the field, then press Resume."
+        }
+        SuspendReason::SecureInput => {
+            "An app has turned on secure keyboard entry, as password prompts do. Once it is off, \
+             press Resume."
+        }
+        SuspendReason::PolicyUnavailable => {
+            "Demonstral could not check that it is safe to record. Press Resume to try again."
+        }
     }
 }
 

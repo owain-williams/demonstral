@@ -11,7 +11,7 @@ use objc2_core_graphics::{
 };
 
 /// Smaller windows are invisible helpers, not something a user could mean to pick.
-const SMALLEST: f64 = 40.0;
+pub const SMALLEST: f64 = 40.0;
 
 /// A window as the window server lists it.
 #[derive(Clone, Debug)]
@@ -30,6 +30,11 @@ pub struct Window {
 /// Windows now on screen, front to back.
 pub fn on_screen_windows() -> Vec<Window> {
     list(CGWindowListOption::OptionOnScreenOnly)
+}
+
+/// Every window, in no particular order, including those that are not on screen.
+pub fn all_windows() -> Vec<Window> {
+    list(CGWindowListOption::OptionAll)
 }
 
 fn list(which: CGWindowListOption) -> Vec<Window> {

@@ -9,9 +9,8 @@ mod gate;
 mod lifecycle;
 mod state;
 
+pub use demonstral_policy::SuspendReason;
 pub use event::{Action, Event, EventSequence};
 pub use gate::{Gate, Interval, NotRecording};
 pub use lifecycle::{Change, Gap, Lifecycle, gaps};
-pub use state::{
-    Interruption, InvalidTransition, PauseReason, SessionAction, SessionState, SuspendReason,
-};
+pub use state::{Interruption, InvalidTransition, PauseReason, SessionAction, SessionState};

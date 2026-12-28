@@ -1,12 +1,16 @@
 //! The recording in progress: its controls, and the panel that stays above other apps.
 //!
 //! Pause and stop take effect in memory at once. Saving them happens in the background.
+//!
+//! A guard checks the surroundings in the background for as long as the recording lasts, and
+//! suspends or resumes it. While the recording is paused, its results are only used to decide
+//! whether Resume is allowed.
 
 use std::{sync::Arc, time::Duration};
 
-use demonstral_engine::{InvalidTransition, SessionState};
+use demonstral_engine::{PauseReason, SessionState, SuspendReason};
 use demonstral_platform::AppWindow;
-use demonstral_storage::{LiveRecording, SessionId, Status};
+use demonstral_storage::{LiveRecording, ResumeRefused, SessionId, Status};
 use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, Pixels,
     SharedString, Size, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle,
@@ -15,6 +19,7 @@ use gpui::{
 
 use crate::{
     library::recording_availability,
+    system::Check,
     theme::{self, CurrentAppearance, TOKENS},
     ui,
     workspace::{FocusNext, FocusPrevious},
@@ -22,10 +27,12 @@ use crate::{
 
 /// How often the times on screen are brought up to date.
 const TICK: Duration = Duration::from_millis(250);
+/// The pause between two checks of the surroundings.
+const CHECK: Duration = Duration::from_millis(100);
 /// Distance between the panel and the edges of the display.
 const MARGIN: f32 = 24.;
 const PANEL_WIDTH: f32 = 320.;
-const PANEL_HEIGHT: f32 = 252.;
+const PANEL_HEIGHT: f32 = 360.;
 
 pub enum RecorderEvent {
     /// Nothing more will be recorded, and everything that could be saved is.
@@ -39,6 +46,9 @@ pub struct Recorder {
     title: SharedString,
     live: Arc<LiveRecording>,
     status: Status,
+    /// Why the last press of Resume did nothing.
+    refused: Option<SuspendReason>,
+    _guard: Task<()>,
     _tick: Task<()>,
     _quit: Subscription,
 }
@@ -51,12 +61,18 @@ impl Recorder {
         name: String,
         window: &AppWindow,
         live: Arc<LiveRecording>,
+        check: Check,
         cx: &mut Context<Self>,
     ) -> Self {
+        let guard = guard(live.clone(), check, cx);
         let tick = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
                 let active = this.update(cx, |this, cx| {
+                    // In case the guard is stuck.
+                    if this.live.expire(cx.background_executor().now()) {
+                        this.save(cx);
+                    }
                     this.refresh(cx);
                     this.is_active()
                 });
@@ -79,6 +95,8 @@ impl Recorder {
             title: ui::window_title(window),
             status: live.status(cx.background_executor().now()),
             live,
+            refused: None,
+            _guard: guard,
             _tick: tick,
             _quit: quit,
         }
@@ -88,38 +106,52 @@ impl Recorder {
         self.status.state.is_active()
     }
 
-    fn pause_or_resume(&mut self, cx: &mut Context<Self>) {
-        let now = cx.background_executor().now();
-        let changed = if self.live.interval().is_some() {
-            self.live.pause(now)
-        } else {
-            self.live.resume(now)
+    /// Never resumes, even if the guard has suspended the recording since the button was
+    /// drawn. A suspension that needs an explicit Resume is then left as it is.
+    pub fn pause(&mut self, cx: &mut Context<Self>) {
+        self.refused = None;
+        let paused = self.live.pause(cx.background_executor().now());
+        self.changed(paused.is_ok(), cx);
+    }
+
+    pub fn resume(&mut self, cx: &mut Context<Self>) {
+        let resumed = self.live.resume(cx.background_executor().now());
+        self.refused = match resumed {
+            Err(ResumeRefused::Unsafe(reason)) => Some(reason),
+            _ => None,
         };
-        self.changed(changed, cx);
+        self.changed(resumed.is_ok(), cx);
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         let stopped = self.live.stop(cx.background_executor().now());
-        self.changed(stopped, cx);
+        self.changed(stopped.is_ok(), cx);
     }
 
-    fn changed(&mut self, changed: Result<(), InvalidTransition>, cx: &mut Context<Self>) {
-        // Refused if the recording ended after the button was drawn.
-        if changed.is_ok() {
-            let live = self.live.clone();
-            let save = cx.background_spawn(async move { live.save() });
-            cx.spawn(async move |this, cx| {
-                save.await;
-                this.update(cx, |this, cx| this.refresh(cx)).ok();
-            })
-            .detach();
+    /// `changed` is false if the recording ended after the button was drawn.
+    fn changed(&mut self, changed: bool, cx: &mut Context<Self>) {
+        if changed {
+            self.save(cx);
         }
         self.refresh(cx);
+    }
+
+    fn save(&self, cx: &mut Context<Self>) {
+        let live = self.live.clone();
+        let save = cx.background_spawn(async move { live.save() });
+        cx.spawn(async move |this, cx| {
+            save.await;
+            this.update(cx, |this, cx| this.refresh(cx)).ok();
+        })
+        .detach();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let was_active = self.is_active();
         self.status = self.live.status(cx.background_executor().now());
+        if self.status.risk != self.refused {
+            self.refused = None;
+        }
         if was_active && !self.is_active() {
             cx.emit(RecorderEvent::Ended);
         }
@@ -132,9 +164,58 @@ impl Recorder {
         Some(format!("{problem} What was saved before that is kept.").into())
     }
 
+    /// What the user should know about a suspension, or about a refused Resume.
+    pub fn explanation(&self) -> Option<SharedString> {
+        match (self.refused, self.status.state) {
+            (Some(reason), SessionState::Paused(_)) => {
+                Some(format!("Can't resume yet. {}", ui::suspend_reason(reason)).into())
+            }
+            (None, SessionState::Paused(PauseReason::Suspended(reason))) => {
+                Some(ui::suspend_reason(reason).into())
+            }
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub fn status(&self) -> &Status {
         &self.status
+    }
+
+    #[cfg(test)]
+    pub fn live(&self) -> &LiveRecording {
+        &self.live
+    }
+
+    #[cfg(test)]
+    pub fn stop_guard(&mut self) {
+        self._guard = Task::ready(());
+    }
+}
+
+/// Checks the surroundings until the recording ends. A change takes effect at once, without
+/// waiting for the UI thread or the disk.
+fn guard(live: Arc<LiveRecording>, mut check: Check, cx: &App) -> Task<()> {
+    let executor = cx.background_executor().clone();
+    cx.background_spawn(async move {
+        while live.status(executor.now()).state.is_active() {
+            let surroundings = check();
+            if live.check(surroundings, executor.now()) {
+                let live = live.clone();
+                executor.spawn(async move { live.save() }).detach();
+            }
+            executor.timer(CHECK).await;
+        }
+    })
+}
+
+/// Whether the user is offered Pause instead of Resume. That includes a suspension that ends
+/// by itself, because pausing is how to prevent that.
+fn can_pause(state: SessionState) -> bool {
+    match state {
+        SessionState::Recording => true,
+        SessionState::Paused(PauseReason::Suspended(reason)) => reason.resumes_by_itself(),
+        _ => false,
     }
 }
 
@@ -155,6 +236,11 @@ fn state(state: SessionState, cx: &App) -> Div {
     } else {
         chip.border_color(colors.muted)
     })
+}
+
+fn explanation(recorder: &Recorder) -> Option<Div> {
+    let text = recorder.explanation()?;
+    Some(div().child(text!(id = "explanation", text)))
 }
 
 fn figures(status: &Status, cx: &App) -> Div {
@@ -183,16 +269,17 @@ fn figures(status: &Status, cx: &App) -> Div {
         }))
 }
 
-fn controls(recorder: &Entity<Recorder>, cx: &App) -> Div {
-    let toggle = |label, button: fn(_, _, &App, _) -> _| {
-        let recorder = recorder.clone();
-        button("pause-or-resume", label, cx, move |cx: &mut App| {
-            recorder.update(cx, |recorder, cx| recorder.pause_or_resume(cx));
-        })
-    };
+/// `toggle_focus` keeps the focus when Pause and Resume replace each other. They have
+/// different IDs, so that a click begun on one can never end on the other.
+fn controls(recorder: &Entity<Recorder>, toggle_focus: &FocusHandle, cx: &App) -> Div {
+    let target = recorder.clone();
     let toggle = match recorder.read(cx).status.state {
-        SessionState::Recording => toggle("Pause", control),
-        SessionState::Paused(_) => toggle("Resume", main_control),
+        state if can_pause(state) => control("pause", "Pause", cx, move |cx| {
+            target.update(cx, |recorder, cx| recorder.pause(cx));
+        }),
+        SessionState::Paused(_) => main_control("resume", "Resume", cx, move |cx| {
+            target.update(cx, |recorder, cx| recorder.resume(cx));
+        }),
         // Already stopping.
         _ => return div(),
     };
@@ -200,7 +287,7 @@ fn controls(recorder: &Entity<Recorder>, cx: &App) -> Div {
     div()
         .flex()
         .gap(px(12.))
-        .child(toggle)
+        .child(toggle.track_focus(toggle_focus))
         .child(control("stop", "Stop", cx, move |cx| {
             stopped.update(cx, |recorder, cx| recorder.stop(cx));
         }))
@@ -229,12 +316,16 @@ fn main_control(
 /// What the app's own window shows during a recording.
 pub struct RecordingScreen {
     recorder: Entity<Recorder>,
+    toggle_focus: FocusHandle,
 }
 
 impl RecordingScreen {
     pub fn new(recorder: Entity<Recorder>, cx: &mut Context<Self>) -> Self {
         cx.observe(&recorder, |_, _, cx| cx.notify()).detach();
-        Self { recorder }
+        Self {
+            recorder,
+            toggle_focus: cx.focus_handle().tab_stop(true),
+        }
     }
 
     pub fn recorder(&self) -> &Entity<Recorder> {
@@ -252,6 +343,7 @@ impl Render for RecordingScreen {
             .gap(px(24.))
             .child(ui::heading("title", 1, recorder.name.clone()))
             .child(state(recorder.status.state, cx))
+            .children(explanation(recorder).map(|text| text.max_w(px(640.))))
             .child(
                 div()
                     .child(
@@ -265,7 +357,7 @@ impl Render for RecordingScreen {
                     )),
             )
             .child(figures(&recorder.status, cx))
-            .child(controls(&self.recorder, cx))
+            .child(controls(&self.recorder, &self.toggle_focus, cx))
             .child(div().max_w(px(640.)).text_color(muted).child(text!(
                 "The recorder panel has the same controls and stays above other apps. Closing \
                  the panel, closing this window or quitting Demonstral stops the recording and \
@@ -279,6 +371,7 @@ impl Render for RecordingScreen {
 pub struct Panel {
     recorder: Entity<Recorder>,
     focus_handle: FocusHandle,
+    toggle_focus: FocusHandle,
 }
 
 impl Panel {
@@ -336,6 +429,7 @@ impl Panel {
         Self {
             recorder,
             focus_handle,
+            toggle_focus: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -358,6 +452,7 @@ impl Panel {
         }
         content
             .child(state(recorder.status.state, cx))
+            .children(explanation(recorder))
             .child(
                 div()
                     .child(
@@ -374,7 +469,7 @@ impl Panel {
                     ),
             )
             .child(figures(&recorder.status, cx))
-            .child(controls(&self.recorder, cx))
+            .child(controls(&self.recorder, &self.toggle_focus, cx))
             .into_any_element()
     }
 }

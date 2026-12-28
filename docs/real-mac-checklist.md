@@ -62,21 +62,43 @@ Open a draft in the library. Start the fixture with `./scripts/fixture`. To repe
 
 ## Recorder panel and lifecycle
 
-Open a draft, choose a Fixture window and press Start recording. This build records only timing, so Steps stays at 0. A session's `journal.jsonl` shows what was kept.
+Open a draft, choose a Fixture window, press Start recording and click in that window. The recording is "Suspended" until you do, because Demonstral's own window is active. This build records only timing, so Steps stays at 0. A session's `journal.jsonl` shows what was kept.
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
-| RP-01 | Start opens the panel at the top right with "Recording", the chosen app and window title, elapsed time, active time, steps, Pause and Stop. Nothing pulses or blinks | not yet verified | | | | |
+| RP-01 | Start opens the panel at the top right, and it says "Recording" once the chosen window is active, with the chosen app and window title, elapsed time, active time, steps, Pause and Stop. Nothing pulses or blinks | not yet verified | | | | |
 | RP-02 | The panel stays above other apps while they are active, on other desktops and over a full-screen app, and can be moved by its title bar | not yet verified | | | | |
 | RP-03 | Pressing Pause, Resume or Stop in the panel while another app is active works on the first click and does not bring Demonstral's main window forward | not yet verified | | | | |
-| RP-04 | Pause changes the state to "Paused" at once. Active time stops, elapsed time goes on, and both go on after Resume | not yet verified | | | | |
-| RP-05 | After pausing, typing a made-up secret in the fixture and resuming, the session folder has one "paused" and one "resumed" record for that time and nothing of the secret | not yet verified | | | | |
+| RP-04 | With the chosen window active, Pause in the panel changes the state to "Paused" at once. Active time stops, elapsed time goes on, and both go on after Resume | not yet verified | | | | |
+| RP-05 | After pausing, typing a made-up secret in the fixture's Note field and resuming, the session folder has one "paused" and one "resumed" record for that time and nothing of the secret | not yet verified | | | | |
 | RP-06 | Stop closes the panel, and the main window shows the session "In review" | not yet verified | | | | |
 | RP-07 | Closing the panel with its close button, closing the main window, and Command-Q each stop the recording. After reopening if needed, the session is "In review", not "Interrupted". Try it while recording and while paused | not yet verified | | | | |
 | RP-08 | After a force-quit during a recording, the session is "Interrupted", opens, and offers no way to continue. Recording does not start by itself | not yet verified | | | | |
 | RP-09 | After `chmod 500` on the session's folder during a recording, pressing Pause ends it: the panel says it stopped and why, and the session opens as "Interrupted". Undo with `chmod 700` | not yet verified | | | | |
 | RP-10 | The panel is readable in light and dark, and follows a change while it is open | not yet verified | | | | |
 | RP-11 | Pause, Resume and Stop work using only the keyboard in the main window, with visible focus, and VoiceOver reads the state, times and buttons there and in the panel | not yet verified | | | | |
+
+## Automatic suspension
+
+Start the fixture with `./scripts/fixture`, choose Fixture Controls and start recording as above. "Suspends" means that the panel says "Suspended" with a reason within about half a second. Afterwards, check that `journal.jsonl` has a "paused" and a "resumed" or "stopped" record for each time, and no name, title or text from any window.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| AS-01 | Clicking another app's window suspends, and so does another Fixture window. Clicking back in Fixture Controls resumes without pressing anything, and the panel shows both changes | not yet verified | | | | |
+| AS-02 | Recording stays on while Fixture Controls is used normally: moving and resizing it, clicking its buttons, typing in Note, and hovering | not yet verified | | | | |
+| AS-03 | The Colour menu, the Click pad context menu, a menu in the menu bar and the sheet each suspend while open and resume when closed | not yet verified | | | | |
+| AS-04 | "Open dialog" and "Open unrelated window" suspend until Fixture Controls is active again. Note what happens while the new window still overlaps it | not yet verified | | | | |
+| AS-05 | Clicking Passcode, or reaching it with Tab, suspends and names a password field or secure keyboard entry. Resume is refused with the reason while it has focus. "Leave text field" does not resume; pressing Resume then does | not yet verified | | | | |
+| AS-06 | With Secure Keyboard Entry turned on in Terminal's menu, recording suspends when Terminal becomes active. Returning does not resume, and Resume works once secure entry is off | not yet verified | | | | |
+| AS-07 | Turning off Accessibility, Input Monitoring and Screen Recording, in separate runs, each suspends with a reason. Resume is refused until it is on again, and then needs a press. Note any that macOS reports late, or that quits Demonstral | not yet verified | | | | |
+| AS-08 | Closing Fixture Controls suspends and says that the window has closed. Resume is refused, and Stop saves the recording. Repeat by closing it straight after Start, before clicking in it, and by quitting the fixture | not yet verified | | | | |
+| AS-09 | Minimising Fixture Controls, hiding the fixture and switching desktop each suspend, and going back resumes. None says that the window has closed | not yet verified | | | | |
+| AS-10 | After Pause in the panel, switching to another app and back leaves it "Paused". Pressing Pause while suspended by another window does the same | not yet verified | | | | |
+| AS-11 | Clicking the panel's buttons does not itself suspend the recording. Resume in Demonstral's main window waits, and recording resumes on returning to the chosen window | not yet verified | | | | |
+| AS-12 | AS-01, AS-02 and AS-05 give the same results with a browser window, using a password field on a local test page. Note any popup, find bar or suggestion list that suspends | not yet verified | | | | |
+| AS-13 | All text fits in the panel for each reason, and VoiceOver reads the state and the reason | not yet verified | | | | |
+| AS-14 | Opening a menu bar extra such as Wi-Fi or Control Centre over Fixture Controls, a system dialog in front of it, and a notification on it each suspend, and recording resumes when they are gone. The recorder panel, the Dock and the menu bar do not suspend, also when the panel is over the window | not yet verified | | | | |
+| AS-15 | Try several ordinary apps, including a browser and one built with Electron. Note any that always suspends because it cannot report focus, or because a tool floats above it | not yet verified | | | | |
 
 ## Fixture app
 

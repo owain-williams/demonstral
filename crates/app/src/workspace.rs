@@ -160,7 +160,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let recorder = cx.new(|cx| Recorder::new(id, name, scope, live, cx));
+        let check = self.services.system.guard(scope);
+        let recorder = cx.new(|cx| Recorder::new(id, name, scope, live, check, cx));
         let events = cx.subscribe_in(&recorder, window, |this, recorder, event, window, cx| {
             let RecorderEvent::Ended = event;
             let id = recorder.read(cx).id;

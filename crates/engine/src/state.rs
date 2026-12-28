@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use demonstral_policy::SuspendReason;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,19 +31,6 @@ pub enum PauseReason {
     Manual,
     /// Demonstral stopped capturing by itself.
     Suspended(SuspendReason),
-}
-
-/// Why Demonstral suspended capture. Deliberately generic: it never describes the
-/// window or content that caused it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SuspendReason {
-    OutsideScope,
-    UnknownWindow,
-    PermissionLost,
-    WindowClosed,
-    SecureField,
-    SecureInput,
 }
 
 /// Why a recording ended unexpectedly.
@@ -84,6 +72,16 @@ impl SessionState {
             (S::Ready, A::Start) | (S::Paused(_), A::Resume) => S::Recording,
             (S::Recording, A::Pause) => S::Paused(PauseReason::Manual),
             (S::Recording, A::Suspend(reason)) => S::Paused(PauseReason::Suspended(reason)),
+            // Until the user is back, they can still decide to pause, and something worse can
+            // still turn up. Either way recording no longer resumes by itself.
+            (S::Paused(PauseReason::Suspended(now)), A::Pause) if now.resumes_by_itself() => {
+                S::Paused(PauseReason::Manual)
+            }
+            (S::Paused(PauseReason::Suspended(now)), A::Suspend(reason))
+                if now.resumes_by_itself() && !reason.resumes_by_itself() =>
+            {
+                S::Paused(PauseReason::Suspended(reason))
+            }
             (S::Recording | S::Paused(_), A::Stop) => S::Stopping,
             (S::Stopping, A::FinishStopping) => S::Review,
             (S::Recording | S::Paused(_) | S::Stopping, A::Interrupt(_)) => S::Interrupted,
@@ -91,6 +89,21 @@ impl SessionState {
             (S::Completed, A::Edit) => S::Review,
             (from, action) => return Err(InvalidTransition { from, action }),
         })
+    }
+
+    /// What a recording must do by itself now that `risk` is the reason not to capture, or
+    /// that there is none. A manual pause is always left alone.
+    pub fn response_to(self, risk: Option<SuspendReason>) -> Option<SessionAction> {
+        match (self, risk) {
+            (Self::Recording, Some(reason)) => Some(SessionAction::Suspend(reason)),
+            (Self::Paused(PauseReason::Suspended(now)), _) if now.resumes_by_itself() => match risk
+            {
+                None => Some(SessionAction::Resume),
+                Some(reason) if !reason.resumes_by_itself() => Some(SessionAction::Suspend(reason)),
+                Some(_) => None,
+            },
+            _ => None,
+        }
     }
 
     /// Whether a recording is in progress, including while it is paused.
@@ -126,12 +139,14 @@ mod tests {
 
     const SUSPENDED: S = S::Paused(PauseReason::Suspended(SuspendReason::OutsideScope));
     const PAUSED: S = S::Paused(PauseReason::Manual);
-    const STATES: [S; 9] = [
+    const LOCKED: S = S::Paused(PauseReason::Suspended(SuspendReason::SecureField));
+    const STATES: [S; 10] = [
         S::Draft,
         S::Ready,
         S::Recording,
         PAUSED,
         SUSPENDED,
+        LOCKED,
         S::Stopping,
         S::Review,
         S::Completed,
@@ -139,12 +154,14 @@ mod tests {
     ];
     const CRASH: A = A::Interrupt(Interruption::UnexpectedExit);
     const SUSPEND: A = A::Suspend(SuspendReason::OutsideScope);
-    const ACTIONS: [A; 11] = [
+    const LOCK: A = A::Suspend(SuspendReason::SecureField);
+    const ACTIONS: [A; 12] = [
         A::MakeReady,
         A::BackToDraft,
         A::Start,
         A::Pause,
         SUSPEND,
+        LOCK,
         A::Resume,
         A::Stop,
         A::FinishStopping,
@@ -153,20 +170,26 @@ mod tests {
         A::Edit,
     ];
     /// Every allowed transition. Anything else must be rejected.
-    const ALLOWED: [(S, A, S); 18] = [
+    const ALLOWED: [(S, A, S); 24] = [
         (S::Draft, A::MakeReady, S::Ready),
         (S::Ready, A::BackToDraft, S::Draft),
         (S::Ready, A::Start, S::Recording),
         (S::Recording, A::Pause, PAUSED),
         (S::Recording, SUSPEND, SUSPENDED),
+        (S::Recording, LOCK, LOCKED),
         (S::Recording, A::Stop, S::Stopping),
         (S::Recording, CRASH, S::Interrupted),
         (PAUSED, A::Resume, S::Recording),
         (PAUSED, A::Stop, S::Stopping),
         (PAUSED, CRASH, S::Interrupted),
+        (SUSPENDED, A::Pause, PAUSED),
+        (SUSPENDED, LOCK, LOCKED),
         (SUSPENDED, A::Resume, S::Recording),
         (SUSPENDED, A::Stop, S::Stopping),
         (SUSPENDED, CRASH, S::Interrupted),
+        (LOCKED, A::Resume, S::Recording),
+        (LOCKED, A::Stop, S::Stopping),
+        (LOCKED, CRASH, S::Interrupted),
         (S::Stopping, A::FinishStopping, S::Review),
         (S::Stopping, CRASH, S::Interrupted),
         (S::Review, A::Export, S::Completed),
@@ -184,6 +207,33 @@ mod tests {
                     .map(|(_, _, to)| *to)
                     .ok_or(InvalidTransition { from, action });
                 assert_eq!(from.after(action), expected, "{from:?} + {action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_leaving_the_selected_windows_ends_by_itself() {
+        let away = Some(SuspendReason::UnknownWindow);
+        let secure = Some(SuspendReason::SecureField);
+        for (state, risk, response) in [
+            (S::Recording, None, None),
+            (
+                S::Recording,
+                away,
+                Some(A::Suspend(SuspendReason::UnknownWindow)),
+            ),
+            (S::Recording, secure, Some(LOCK)),
+            (SUSPENDED, None, Some(A::Resume)),
+            (SUSPENDED, away, None),
+            (SUSPENDED, secure, Some(LOCK)),
+        ] {
+            assert_eq!(state.response_to(risk), response, "{state:?} + {risk:?}");
+        }
+        for state in STATES {
+            if ![S::Recording, SUSPENDED].contains(&state) {
+                for risk in [None, away, secure] {
+                    assert_eq!(state.response_to(risk), None, "{state:?} + {risk:?}");
+                }
             }
         }
     }

@@ -45,7 +45,8 @@ pub struct Gap {
     pub reason: PauseReason,
 }
 
-/// The gaps in a recording, in order. Each runs from a pause to the next change.
+/// The gaps in a recording, in order. Each runs from a pause to the next change, so if the
+/// reason changes there are two, one straight after the other.
 pub fn gaps(lifecycle: &[Lifecycle]) -> Vec<Gap> {
     lifecycle
         .iter()
