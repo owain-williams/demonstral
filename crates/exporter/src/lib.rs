@@ -125,5 +125,19 @@ pub fn export(
     Ok(store.mark_exported(id, &session.workflow))
 }
 
+/// The guide as an export of the saved state would write it. The review need not be complete.
+/// Writes nothing, and fails where an export would, for example because of an unreadable image.
+///
+/// Reads every image, so call it away from the UI thread.
+pub fn preview(store: &SessionStore, id: SessionId) -> Result<String> {
+    let session = store.open(id).map_err(Error::Session)?;
+    build::write(
+        store,
+        &session,
+        SystemTime::UNIX_EPOCH,
+        &mut Staging::none(),
+    )
+}
+
 #[cfg(test)]
 mod tests;
