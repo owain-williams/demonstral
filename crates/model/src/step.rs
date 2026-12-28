@@ -17,6 +17,10 @@ pub struct Step {
     pub source_events: Vec<EventId>,
     #[serde(default)]
     decision: Decision,
+    /// Something was entered here that was deliberately not recorded. Only the user can say what
+    /// to do, so there is no instruction until they write one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_text_entry: bool,
 }
 
 /// What the user can write about a step. Only the first instruction is made from what was
@@ -72,6 +76,8 @@ pub enum Decision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Missing {
     Instruction,
+    /// The instruction of a step where text was entered.
+    TextEntry,
     GateName,
     GateInstruction,
     BranchCondition,
@@ -82,6 +88,7 @@ impl fmt::Display for Missing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Instruction => "Write an instruction.",
+            Self::TextEntry => "Say what to enter here, or exclude the step.",
             Self::GateName => "Name the approval gate.",
             Self::GateInstruction => "Say what the approval gate asks for.",
             Self::BranchCondition => "Say when each branch note applies.",
@@ -100,6 +107,14 @@ impl Step {
             },
             source_events,
             decision: Decision::default(),
+            is_text_entry: false,
+        }
+    }
+
+    pub(crate) fn text_entry(id: StepId, source_events: Vec<EventId>) -> Self {
+        Self {
+            is_text_entry: true,
+            ..Self::new(id, String::new(), source_events)
         }
     }
 
@@ -111,7 +126,70 @@ impl Step {
         self.decision
     }
 
+    /// Whether a person added it, so that nothing was ever recorded for it.
+    pub fn is_human_authored(&self) -> bool {
+        self.source_events.is_empty()
+    }
+
+    /// Whether it says the same about the same events, whatever was decided about it.
+    pub(crate) fn has_content_of(&self, other: &Self) -> bool {
+        self.authored == other.authored && self.source_events == other.source_events
+    }
+
+    pub(crate) fn with_decision(mut self, decision: Decision) -> Self {
+        self.decision = decision;
+        self
+    }
+
+    /// Makes this and the step after it one, which needs review.
+    pub(crate) fn absorb(&mut self, next: Self) {
+        self.authored = std::mem::take(&mut self.authored).and_then(next.authored);
+        // Otherwise part of the instruction can still be what was recorded.
+        self.is_text_entry &= next.is_text_entry;
+        self.source_events.extend(next.source_events);
+        // The authored order of the two says nothing about when their events happened.
+        self.source_events.sort();
+        self.source_events.dedup();
+        self.reopen();
+    }
+
+    /// Makes two steps of it, both of which need review. The second begins at the event with this
+    /// index. What is to be done, what else can happen, and a gate before it, stay with the first,
+    /// and what comes out of it goes to the second. Without an instruction, text was entered in the
+    /// second.
+    pub(crate) fn split(
+        self,
+        at: usize,
+        [first, second]: [StepId; 2],
+        instruction: Option<String>,
+    ) -> [Self; 2] {
+        let mut events = self.source_events;
+        let later = events.split_off(at);
+        let mut authored = self.authored;
+        let mut end = match instruction {
+            Some(instruction) => Self::new(second, instruction, later),
+            None => Self::text_entry(second, later),
+        };
+        end.authored.expected_outcome = authored.expected_outcome.take();
+        end.authored.observed_outcome = authored.observed_outcome.take();
+        let mut start = Self::new(first, String::new(), events);
+        start.authored = authored;
+        start.is_text_entry = self.is_text_entry;
+        [start, end]
+    }
+
     /// What to call the step where there is room for one line.
+    /// Whether text was entered here. All of its instruction then comes from a person.
+    pub fn is_text_entry(&self) -> bool {
+        self.is_text_entry
+    }
+
+    /// Whether the user still has to say what to enter here. No decision changes that.
+    pub fn needs_input(&self) -> bool {
+        self.is_text_entry && self.authored.instruction.is_empty()
+    }
+
+    /// What to call the step where there is room for one line. Empty if nobody wrote anything.
     pub fn heading(&self) -> &str {
         let authored = &self.authored;
         authored.title.as_deref().unwrap_or(&authored.instruction)
@@ -122,7 +200,14 @@ impl Step {
         let gate = self.authored.approval_gate.as_ref();
         let notes = &self.authored.branch_notes;
         [
-            (self.authored.instruction.is_empty(), Missing::Instruction),
+            (
+                self.authored.instruction.is_empty(),
+                if self.is_text_entry {
+                    Missing::TextEntry
+                } else {
+                    Missing::Instruction
+                },
+            ),
             (
                 gate.is_some_and(|gate| gate.name.is_empty()),
                 Missing::GateName,
@@ -163,23 +248,35 @@ impl Step {
     /// whether there was one.
     pub(crate) fn rewrite(&mut self, rewrite: &impl Fn(&str) -> Option<String>) -> bool {
         self.edit(|authored| {
-            let gate = authored.approval_gate.as_mut();
-            let gate = gate
-                .into_iter()
-                .flat_map(|gate| [&mut gate.name, &mut gate.instruction]);
-            let optional = [
-                &mut authored.title,
-                &mut authored.rationale,
-                &mut authored.expected_outcome,
-                &mut authored.observed_outcome,
-            ];
-            let notes = authored.branch_notes.iter_mut();
-            let notes = notes.flat_map(|note| [&mut note.condition, &mut note.outcome]);
-            let texts = optional.into_iter().flatten().chain(gate).chain(notes);
-            for text in texts.chain([&mut authored.instruction]) {
+            for text in authored.texts_mut().into_iter().flatten() {
                 if let Some(new) = rewrite(text) {
                     *text = new;
                 }
+            }
+        })
+    }
+
+    /// Does the same to an earlier version. A text in which `is_part` finds part of what is
+    /// removed, such as one saved while it was being typed, becomes that of the `later` version.
+    pub(crate) fn rewrite_earlier(
+        &mut self,
+        rewrite: &impl Fn(&str) -> Option<String>,
+        is_part: &impl Fn(&str) -> bool,
+        later: Option<&Self>,
+    ) -> bool {
+        let later = later.map(|step| step.authored.clone()).unwrap_or_default();
+        self.edit(|authored| {
+            let later_texts = later.texts();
+            // Otherwise it is not clear which note is which.
+            let has_same_notes = authored.branch_notes.len() == later.branch_notes.len();
+            let notes_from = later_texts.len() - 2 * later.branch_notes.len();
+            for (index, text) in authored.texts_mut().into_iter().enumerate() {
+                let Some(text) = text else {
+                    continue;
+                };
+                let later = later_texts.get(index).copied().flatten();
+                let later = later.filter(|_| has_same_notes || index < notes_from);
+                rewrite_text(text, rewrite, is_part, later);
             }
         })
     }
@@ -202,6 +299,77 @@ impl Step {
 }
 
 impl Authored {
+    /// Every text. All but those of the branch notes, which come last, are always at the same place.
+    fn texts(&self) -> Vec<Option<&String>> {
+        let gate = self.approval_gate.as_ref();
+        let notes = self.branch_notes.iter();
+        let notes = notes.flat_map(|note| [&note.condition, &note.outcome]);
+        let texts = [
+            self.title.as_ref(),
+            Some(&self.instruction),
+            self.rationale.as_ref(),
+            self.expected_outcome.as_ref(),
+            self.observed_outcome.as_ref(),
+            gate.map(|gate| &gate.name),
+            gate.map(|gate| &gate.instruction),
+        ];
+        texts.into_iter().chain(notes.map(Some)).collect()
+    }
+
+    /// The same, in the same order.
+    fn texts_mut(&mut self) -> Vec<Option<&mut String>> {
+        let (name, instruction) = self
+            .approval_gate
+            .as_mut()
+            .map(|gate| (&mut gate.name, &mut gate.instruction))
+            .unzip();
+        let notes = self.branch_notes.iter_mut();
+        let notes = notes.flat_map(|note| [&mut note.condition, &mut note.outcome]);
+        let texts = [
+            self.title.as_mut(),
+            Some(&mut self.instruction),
+            self.rationale.as_mut(),
+            self.expected_outcome.as_mut(),
+            self.observed_outcome.as_mut(),
+            name,
+            instruction,
+        ];
+        texts.into_iter().chain(notes.map(Some)).collect()
+    }
+
+    /// Everything both say, in this order. No approval gate is lost: one from either is a gate
+    /// before both.
+    fn and_then(self, next: Self) -> Self {
+        let either = |first: Option<String>, second: Option<String>| match (first, second) {
+            (Some(first), Some(second)) if first != second => Some(join(&first, &second)),
+            (first, second) => first.or(second),
+        };
+        let both =
+            |first: String, second: String| either(text(&first), text(&second)).unwrap_or_default();
+        let mut branch_notes = self.branch_notes;
+        for note in next.branch_notes {
+            if !branch_notes.contains(&note) {
+                branch_notes.push(note);
+            }
+        }
+        Self {
+            title: either(self.title, next.title),
+            // Also if they are the same: then it was done twice.
+            instruction: join(&self.instruction, &next.instruction),
+            rationale: either(self.rationale, next.rationale),
+            expected_outcome: either(self.expected_outcome, next.expected_outcome),
+            observed_outcome: either(self.observed_outcome, next.observed_outcome),
+            approval_gate: match (self.approval_gate, next.approval_gate) {
+                (Some(first), Some(second)) => Some(ApprovalGate {
+                    name: both(first.name, second.name),
+                    instruction: both(first.instruction, second.instruction),
+                }),
+                (first, second) => first.or(second),
+            },
+            branch_notes,
+        }
+    }
+
     /// Drops space around every text. A blank optional text counts as none, and so does a branch
     /// note without any text.
     fn tidy(&mut self) {
@@ -227,6 +395,30 @@ impl Authored {
     }
 }
 
+/// Changes a text of an earlier version if `rewrite` returns another. One in which `is_part` finds
+/// part of what is removed becomes the `later` one, or blank without one.
+pub(crate) fn rewrite_text(
+    text: &mut String,
+    rewrite: &impl Fn(&str) -> Option<String>,
+    is_part: &impl Fn(&str) -> bool,
+    later: Option<&String>,
+) {
+    if let Some(new) = rewrite(text) {
+        *text = new;
+    } else if is_part(text) {
+        *text = later.cloned().unwrap_or_default();
+    }
+}
+
+/// Two texts as sentences after each other.
+fn join(first: &str, second: &str) -> String {
+    if first.is_empty() || second.is_empty() {
+        return format!("{first}{second}");
+    }
+    let is_ended = first.ends_with(['.', '!', '?', ':', ';', '…', '。']);
+    format!("{first}{} {second}", if is_ended { "" } else { "." })
+}
+
 pub(crate) fn text(text: &str) -> Option<String> {
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
@@ -235,7 +427,7 @@ pub(crate) fn text(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Details, Workflow};
+    use crate::{Details, Requirement, Workflow};
 
     fn workflow() -> (Workflow, StepId) {
         let mut workflow = Workflow::default();
@@ -376,6 +568,45 @@ mod tests {
         );
         assert_eq!(workflow.step(id).unwrap().decision(), Decision::NeedsReview);
         assert_eq!(workflow.decide(id, Decision::Excluded), Ok(true));
+    }
+
+    #[test]
+    fn a_text_entry_needs_an_instruction_whatever_is_decided() {
+        let mut workflow = Workflow::new(Some("Book a slot".into()));
+        workflow.add_step("Click Approve", vec![EventId(1)]);
+        let id = workflow.add_text_entry(vec![EventId(2)]);
+        let needs_input = |workflow: &Workflow| {
+            let is_named = workflow.needing_input().map(|step| step.id).eq([id]);
+            let is_required = workflow.remaining().contains(&Requirement::TextEntries);
+            assert_eq!(is_named, is_required);
+            is_named
+        };
+        assert!(needs_input(&workflow));
+        let refused = Err(vec![Missing::TextEntry]);
+        assert_eq!(workflow.decide(id, Decision::Reviewed), refused);
+        // A title does not say what to enter.
+        workflow.edit_step(id, |step| step.title = Some("Date".into()));
+        workflow.edit_step(id, |step| step.instruction = "  ".into());
+        assert!(needs_input(&workflow));
+
+        // Not even a document in which it was marked as reviewed gets around it.
+        let json = serde_json::to_string(&workflow).unwrap();
+        let json = json.replace("needsReview", "reviewed");
+        let mut reviewed: Workflow = serde_json::from_str(&json).unwrap();
+        assert_eq!(reviewed.undecided().count(), 0);
+        assert!(needs_input(&reviewed));
+        assert!(!reviewed.confirm(true));
+
+        workflow.decide(id, Decision::Excluded).unwrap();
+        assert!(!needs_input(&workflow));
+        workflow.decide(id, Decision::NeedsReview).unwrap();
+        assert!(needs_input(&workflow));
+        workflow.edit_step(id, |step| step.instruction = "Enter the date".into());
+        assert!(!needs_input(&workflow));
+        assert_eq!(workflow.decide(id, Decision::Reviewed), Ok(true));
+        // Taking it back leaves the question open again.
+        workflow.edit_step(id, |step| step.instruction.clear());
+        assert!(needs_input(&workflow));
     }
 
     #[test]

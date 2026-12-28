@@ -146,7 +146,8 @@ fn step(step: &Step, lines: &mut Lines) {
         lines.add("");
     }
     lines.add(format!(
-        "- **Instruction (human-reviewed):** {}",
+        "- **Instruction ({}):** {}",
+        step.instruction.source,
         escape(&step.instruction.text)
     ));
     lines.one("Reason", &step.rationale);
@@ -170,7 +171,7 @@ fn step(step: &Step, lines: &mut Lines) {
         lines.add(format!("- **Recorded ({event}):** {}", describe(action)));
     }
     if step.actions.is_empty() {
-        lines.add("- **Recorded:** Nothing.");
+        lines.add("- **Recorded:** Nothing. This step is human-authored.");
     }
     if let Some(timing) = &step.timing {
         let (start, end) = (timing.start_ms, timing.end_ms);
@@ -221,7 +222,7 @@ fn or(statement: &Option<Statement>, missing: &str) -> String {
 
 /// What was observed, with everything that was captured in quotation marks.
 fn describe(action: &Action) -> String {
-    let (app, window, target) = match action {
+    let (what, app, window, target) = match action {
         Action::Checkpoint { label } => {
             return format!("Checkpoint, label {}.", quote(label));
         }
@@ -229,7 +230,23 @@ fn describe(action: &Action) -> String {
             app,
             window,
             target,
-        } => (app, window, target),
+        } => ("Click on", app, window, target),
+        Action::FocusChange {
+            app,
+            window,
+            target,
+        } => ("Keyboard focus moved to", app, window, target),
+        Action::TextEntry {
+            app,
+            window,
+            target,
+            ..
+        } => (
+            "Text entry, typed text not recorded, in",
+            app,
+            window,
+            target,
+        ),
     };
     let target = match target {
         Target::Accessibility {
@@ -255,7 +272,7 @@ fn describe(action: &Action) -> String {
             position.x, position.y
         ),
     };
-    format!("Click on {target}, in app {}, {window}.", quote(app))
+    format!("{what} {target}, in app {}, {window}.", quote(app))
 }
 
 fn quote(text: &Text) -> String {

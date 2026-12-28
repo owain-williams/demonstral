@@ -355,6 +355,64 @@
           "additionalProperties": false
         },
         {
+          "description": "The keyboard focus moved to a control, other than by clicking it.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "focus-change"
+            },
+            "app": {
+              "$ref": "#/$defs/text"
+            },
+            "window": {
+              "type": "string",
+              "pattern": "^window-[0-9]+$",
+              "description": "A neutral reference. Window titles are left out."
+            },
+            "target": {
+              "$ref": "#/$defs/target"
+            }
+          },
+          "required": [
+            "kind",
+            "app",
+            "window",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The keyboard focus came to a field that text can be entered in. Whether anything was typed is unknown.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "text-entry"
+            },
+            "app": {
+              "$ref": "#/$defs/text"
+            },
+            "window": {
+              "type": "string",
+              "pattern": "^window-[0-9]+$",
+              "description": "A neutral reference. Window titles are left out."
+            },
+            "target": {
+              "$ref": "#/$defs/target"
+            },
+            "typedText": {
+              "const": "not-recorded"
+            }
+          },
+          "required": [
+            "kind",
+            "app",
+            "window",
+            "target",
+            "typedText"
+          ],
+          "additionalProperties": false
+        },
+        {
           "type": "object",
           "properties": {
             "kind": {
@@ -556,6 +614,8 @@
                 "paused",
                 "stopped",
                 "checkpoint",
+                "focus-change",
+                "text-entry",
                 "not-recorded"
               ]
             },
@@ -611,9 +671,10 @@
           "minimum": 1
         },
         "kind": {
+          "description": "A human-authored step was added by a person. It has no source events and no captured evidence.",
           "enum": [
             "recorded",
-            "added-by-person"
+            "human-authored"
           ]
         },
         "sourceEventIds": {
@@ -634,7 +695,15 @@
           ]
         },
         "instruction": {
-          "$ref": "#/$defs/humanReviewed"
+          "description": "Human-authored if a person added the step or text was entered in it. Otherwise it began as a description of what was recorded.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/humanReviewed"
+            },
+            {
+              "$ref": "#/$defs/humanAuthored"
+            }
+          ]
         },
         "rationale": {
           "anyOf": [

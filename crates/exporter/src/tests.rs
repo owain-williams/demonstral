@@ -11,9 +11,9 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Bounds, CapturedText, Click, Image, Incomplete, IncompleteCause, Label, LabelSource,
-    Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction,
-    SessionState, Shot, Target, WindowContext,
+    Action, Bounds, CapturedText, Click, FocusedControl, Image, Incomplete, IncompleteCause, Label,
+    LabelSource, Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck,
+    SessionAction, SessionState, Shot, Target, WindowContext,
 };
 use demonstral_model::{ApprovalGate, BranchNote, Decision, Details, Workflow};
 use demonstral_storage::Recording;
@@ -337,7 +337,10 @@ fn assert_sound(bundle: &Path) {
         ids.cloned().collect::<Vec<_>>()
     };
     let ids: Vec<_> = events.iter().map(|event| event["id"].clone()).collect();
-    assert_eq!(by_step("sourceEventIds"), ids);
+    // The steps can be in another order than their events.
+    let mut sources = by_step("sourceEventIds");
+    sources.sort_by_key(|id| id.as_str().unwrap().to_owned());
+    assert_eq!(sources, ids);
 
     for (path, content) in &files {
         if !path.ends_with(".png") {
@@ -479,7 +482,7 @@ fn unknown_and_missing_things_are_named() {
     assert!(markdown.contains("not a selector") && markdown.contains("Secure-field check unavail"));
     let label = serde_json::json!({"text": null, "source": "unavailable"});
     assert_eq!(steps[4]["actions"][0]["label"], label);
-    assert_eq!(steps[5]["kind"], "added-by-person");
+    assert_eq!(steps[5]["kind"], "human-authored");
     assert_eq!(steps[5]["evidence"]["after"]["reason"], "not-recorded");
 
     let recording = &json(&bundle, "manifest.json")["recording"];
@@ -489,11 +492,117 @@ fn unknown_and_missing_things_are_named() {
     assert_eq!(recording["apps"], serde_json::json!(["Fixture"]));
     for part in [
         "success criterion",
-        "Some clicks can be missing",
+        "Some clicks or text entries can be missing",
         "suspended",
     ] {
         assert!(markdown.contains(part), "{part}");
     }
+}
+
+/// 1: the focus moves to a button. 2: a field with a label. 3: a field without one.
+fn typing() -> Fixture {
+    Fixture::new(|recording| {
+        let control = |role: &str, label: Option<&str>| {
+            let Target::Accessibility { label, bounds, .. } = button(label) else {
+                unreachable!()
+            };
+            Box::new(FocusedControl {
+                window: WindowContext {
+                    app: Some("Fixture".into()),
+                    title: Some(TITLE.into()),
+                },
+                target: Target::Accessibility {
+                    role: role.into(),
+                    label,
+                    bounds,
+                },
+            })
+        };
+        let actions = [
+            Action::Focus(control("AXButton", Some("Approve"))),
+            Action::TextEntry(control("AXTextField", Some("Note"))),
+            Action::TextEntry(control("AXTextField", None)),
+        ];
+        for (action, at_ms) in actions.into_iter().zip([1000, 2000, 3000]) {
+            recording.append(at_ms, action, vec![]).unwrap();
+        }
+    })
+}
+
+#[test]
+fn a_text_entry_blocks_the_export_until_a_person_explains_it() {
+    let fixture = typing();
+    fixture.edit(|workflow| {
+        workflow.set_goal("A note is written");
+        for index in 0..3 {
+            let step = &workflow.steps()[index];
+            let (id, is_text_entry) = (step.id, step.is_text_entry());
+            let decided = workflow.decide(id, Decision::Reviewed);
+            assert_eq!(decided.is_err(), is_text_entry);
+        }
+    });
+    let Err(Error::Remaining(remaining)) = fixture.export("bundle") else {
+        panic!("exported");
+    };
+    assert!(remaining.contains(&Requirement::TextEntries));
+    assert!(fixture.beside().is_empty());
+
+    fixture.edit(|workflow| {
+        let ids = [1, 2].map(|index| workflow.steps()[index].id);
+        workflow.edit_step(ids[0], |step| {
+            step.instruction = "Enter the reason for the visit".into();
+        });
+        workflow.decide(ids[1], Decision::Excluded).unwrap();
+    });
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    assert!(!has(&bundle, TITLE) && !has(&bundle, "step-003"));
+    let workflow = json(&bundle, "workflow.json");
+    let [focus, entry] = &workflow["steps"].as_array().unwrap()[..] else {
+        panic!("{workflow}");
+    };
+    assert_eq!(focus["actions"][0]["kind"], "focus-change");
+    assert_eq!(focus["instruction"]["source"], "human-reviewed");
+    assert_eq!(focus["evidence"]["before"]["reason"], "focus-change");
+    let action = &entry["actions"][0];
+    assert_eq!(action["kind"], "text-entry");
+    assert_eq!(action["typedText"], "not-recorded");
+    assert_eq!(action["target"]["label"]["text"], "Note");
+    assert_eq!(entry["instruction"]["source"], "human-authored");
+    assert_eq!(entry["evidence"]["after"]["reason"], "text-entry");
+    let apps = &json(&bundle, "manifest.json")["recording"]["apps"];
+    assert_eq!(*apps, serde_json::json!(["Fixture"]));
+    let markdown = markdown(&bundle);
+    for part in [
+        "- **Instruction (human-authored):** Enter the reason for the visit",
+        "Text entry, typed text not recorded, in",
+        "Keyboard focus moved to",
+        "What was typed was not recorded, and it is unknown whether anything was.",
+    ] {
+        assert!(markdown.contains(part), "{part}\n{markdown}");
+    }
+}
+
+#[test]
+fn a_text_entry_in_a_combined_step_is_still_named() {
+    let fixture = typing();
+    fixture.edit(|workflow| {
+        let ids = [0, 1, 2].map(|index| workflow.steps()[index].id);
+        workflow.edit_step(ids[1], |step| step.instruction = "Enter the reason".into());
+        workflow.combine(ids[0], ids[1]).unwrap();
+        workflow.decide(ids[2], Decision::Excluded).unwrap();
+    });
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    let step = &json(&bundle, "workflow.json")["steps"][0];
+    // It began as a description of the change of focus.
+    assert_eq!(step["instruction"]["source"], "human-reviewed");
+    assert_eq!(step["actions"][1]["typedText"], "not-recorded");
+    assert_eq!(step["evidence"]["before"]["reason"], "focus-change");
+    assert_eq!(step["evidence"]["after"]["reason"], "text-entry");
+    assert!(markdown(&bundle).contains("What was typed was not recorded"));
 }
 
 const DETAILS: [(&str, &str); 8] = [
@@ -1348,4 +1457,102 @@ fn screenshot_paths_follow_the_step_id() {
         screenshot_path(StepId(3), Moment::After),
         "screenshots/step-003-after.png"
     );
+}
+
+#[test]
+fn the_authored_order_is_exported_with_its_recorded_sources() {
+    let fixture = five_steps();
+    fixture.edit(|workflow| {
+        let id: Vec<_> = workflow.steps().iter().map(|step| step.id).collect();
+        workflow.combine(id[0], id[1]).unwrap();
+        workflow.combine(id[2], id[3]).unwrap();
+        let split = workflow
+            .split(id[2], EventId(4), Some("Open it".into()))
+            .unwrap();
+        assert!(workflow.move_step(split[1], 0));
+        let added = workflow.insert_step_after(split[1]).unwrap();
+        workflow.edit_step(added, |step| step.instruction = "Press Return".into());
+    });
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    let workflow = json(&bundle, "workflow.json");
+    let steps = workflow["steps"].as_array().unwrap();
+    let sources: Vec<_> = steps
+        .iter()
+        .map(|step| {
+            let events = step["sourceEventIds"].as_array().unwrap().iter();
+            let events: Vec<_> = events.map(|event| event.as_str().unwrap()).collect();
+            (step["id"].as_str().unwrap(), events.join(" "))
+        })
+        .collect();
+    let expected = [
+        ("step-007", "event-004"),
+        ("step-008", ""),
+        ("step-001", "event-001 event-002"),
+        ("step-006", "event-003"),
+        ("step-005", "event-005"),
+    ];
+    assert_eq!(sources, expected.map(|(id, events)| (id, events.into())));
+
+    // The first image of the combined step and the last.
+    let evidence = &steps[2]["evidence"];
+    assert_eq!(evidence["before"]["takenFromMs"], 900);
+    assert_eq!(evidence["after"]["takenFromMs"], 2500);
+    let timing = serde_json::json!({"startMs": 1000, "endMs": 2000});
+    assert_eq!(steps[2]["timing"], timing);
+
+    assert_eq!(steps[1]["kind"], "human-authored");
+    assert_eq!(steps[1]["instruction"]["source"], "human-authored");
+    assert_eq!(steps[0]["kind"], "recorded");
+    assert_eq!(steps[0]["instruction"]["source"], "human-reviewed");
+
+    // What was recorded stays in the order it happened.
+    let events = events(&bundle);
+    let ids: Vec<_> = events.iter().map(|event| &event["id"]).collect();
+    assert_eq!(
+        ids,
+        [
+            "event-001",
+            "event-002",
+            "event-003",
+            "event-004",
+            "event-005"
+        ]
+    );
+    assert_eq!(events[1]["stepIds"], serde_json::json!(["step-001"]));
+
+    let markdown = markdown(&bundle);
+    let places = expected.map(|(id, _)| markdown.find(&format!("### {id}")).unwrap());
+    assert!(places.is_sorted());
+    for part in [
+        "- **Instruction (human-authored):** Press Return",
+        "- **Limitation:** Human-authored: a person added this step",
+        "- **Recorded (event-002):**",
+        "A person changed the order of the steps",
+    ] {
+        assert!(markdown.contains(part), "{part}");
+    }
+}
+
+#[test]
+fn a_combined_step_around_another_counts_as_a_changed_order() {
+    const CHANGED: &str = "A person changed the order of the steps";
+    let fixture = five_steps();
+    fixture.finish_review();
+    let bundle = fixture.export("recorded-order").unwrap();
+    assert!(!markdown(&bundle).contains(CHANGED));
+
+    // Events 1 and 3, then 2: the first event of each step is still in order.
+    fixture.edit(|workflow| {
+        let id: Vec<_> = workflow.steps().iter().map(|step| step.id).collect();
+        assert!(workflow.move_step(id[2], 1));
+        workflow.combine(id[0], id[2]).unwrap();
+    });
+    fixture.finish_review();
+    let bundle = fixture.export("changed-order").unwrap();
+    assert_sound(&bundle);
+    assert!(markdown(&bundle).contains(CHANGED));
+    let limitations = json(&bundle, "workflow.json")["limitations"].to_string();
+    assert!(limitations.contains(CHANGED));
 }

@@ -760,8 +760,8 @@ fn reason(permission: Permission) -> &'static str {
              Settings may call it Screen & System Audio Recording; Demonstral never records audio."
         }
         Permission::Accessibility => {
-            "To name the control you click, and to notice password fields so that recording can \
-             be suspended."
+            "To name the control you click or move to, to note where text may be entered but never \
+             what is typed, and to notice password fields so that recording can be suspended."
         }
         Permission::InputMonitoring => {
             "To notice clicks, drags and scrolling in the window you choose. Demonstral never \

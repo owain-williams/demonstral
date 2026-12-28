@@ -451,7 +451,7 @@ fn describe_incomplete(part: &Incomplete) -> String {
         IncompleteCause::ObserverStopped => "macOS stopped reporting mouse clicks",
         IncompleteCause::NotInTime => "recording paused or stopped before a click could be checked",
         IncompleteCause::CheckFailed => {
-            "Demonstral could not check that a click was safe to record"
+            "Demonstral could not check that something was safe to record"
         }
     };
     format!("{when}, because {cause}")
@@ -493,7 +493,7 @@ fn problems(session: &Session) -> Vec<(&'static str, String)> {
         let list: Vec<_> = parts.map(describe_incomplete).collect();
         problems.push((
             "Recording incomplete",
-            format!("Clicks may be missing {}.", list.join("; ")),
+            format!("Clicks or text entries may be missing {}.", list.join("; ")),
         ));
     }
     if !session.missing_assets.is_empty() {

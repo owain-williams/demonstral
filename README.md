@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review, edit, redact and permanently delete. A reviewed recording can be previewed and exported as a folder that is readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and notes where the keyboard focus went and where text may have been entered, but never what was typed. Each of these becomes a step that you can review, edit, redact and permanently delete. A reviewed recording can be previewed and exported as a folder that is readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -69,12 +69,12 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 
 | Crate | Responsibility |
 |---|---|
-| `crates/model` | Editable workflow (goal, workflow details, steps, branch notes, approval gates, review decisions and the final confirmation so far), what remains before an export, and stable IDs |
+| `crates/model` | Editable workflow (goal, workflow details, steps, branch notes, approval gates, review decisions and the final confirmation so far), undo, what remains before an export, and stable IDs |
 | `crates/policy` | Which apps and windows may be recorded, and when a recording must be suspended |
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
 | `crates/exporter` | Deterministic, portable workflow bundles. Their JSON Schemas are in `schemas/bundle` |
-| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
+| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the look at which control has the keyboard focus, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
 
@@ -137,15 +137,28 @@ If the window is certain but no control can be identified, it saves the point wi
 
 Stopping gives each saved click a step, with a first instruction such as "Click “Approve” (button)".
 
+### Text entry and focus
+
+Demonstral does not observe the keyboard, and never reads the clipboard or what a field contains. While recording, and never while paused or suspended, it asks macOS Accessibility about ten times a second which control of the chosen window has the keyboard focus.
+
+- **A field for text gets the focus:** one step, "Text entry: needs your input", with the field's label or "label unavailable". It stays one step for as long as the focus stays there, also if you click in the field again. Whether anything was typed is not known.
+- **Another control gets the focus,** such as with Tab: a step such as "Move the focus to “Approve” (button)". If it moved within half a second of a click, the click explains it and there is no extra step.
+- **A secure field gets the focus:** the recording suspends, as above. There is no step, only the gap.
+- **At Start and after each pause or suspension:** a text field that already has the focus gets a step, unless it had that step before the break. Another control does not.
+- **No images:** these steps have none, because they could show what was typed. Images of clicks still can.
+- **Limits:** a focus that lasts less than about a tenth of a second can be missed. A text area that cannot be edited is treated as a field, because telling it apart would take asking about its content; exclude that step. If looking fails for a second or longer, all of that time is marked incomplete.
+
+**This has only been tested with a stand-in for macOS.** See TE-01 to TE-13 in the [checklist](docs/real-mac-checklist.md).
+
 ### Screenshots
 
 While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window about twice a second. It shows that window with the menus, sheets and dialogs tied to it, and nothing else: no other window, pointer or recorder panel. If one of them extends beyond the window, the image is larger and whatever none of them covers is blank. There is no image while the window and a menu are on displays of different scales. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of a click is written to disk.
 
 - **Before:** the last one that was finished before the button went down, and begun no more than 1 second before that.
-- **After:** the first one, up to 2 seconds after the release, that is identical to the one before it. If there is none, or the window is clicked again first, the last one in that time is kept and labelled "did not settle". A blinking text cursor or an animation is enough for that.
+- **After:** the first one, up to 2 seconds after the release, that is identical to the one before it. If there is none, or the window is clicked again or the focus moves without a click first, the last one in that time is kept and labelled "did not settle". A blinking text cursor or an animation is enough for that.
 - **Unavailable:** if no screenshot qualifies, the step says why.
 
-Clicks and drags end the wait. Right-clicks, scrolling and typing are not observed, so an image from after a click can also show their effect.
+Clicks, drags and focus changes that no click explains end the wait. Right-clicks, scrolling and typing are not observed, so an image from after a click can also show their effect.
 
 Pausing, suspending or stopping drops every screenshot that is not evidence, and one being taken. A click that was still waiting is saved without its image from after. After each screenshot Demonstral also checks again whether the window is safely in use, and if not, drops it and suspends.
 
@@ -159,6 +172,7 @@ Opening a finished recording shows its steps on the left, the evidence of the se
 
 - **Evidence:** the images from before and after, each with its time, or the reason why there is none; and the action, time, app, window and target. The target is outlined on the image from before, or on the one from after if that is the only one. Fallback evidence is marked as a point, not as a control.
 - **Text:** the goal, and for each step a title, instruction, rationale, expected outcome and observed outcome. Expected outcomes are labelled human-authored, and observed outcomes human-confirmed. Neither is ever filled in from the recording.
+- **Text entry:** the step has no instruction until you write what to enter, which is labelled human-authored. Until then it cannot be marked reviewed. Leave private values out. If nothing was entered, exclude it.
 - **Workflow details:** trigger and context, prerequisites, app and version assumptions, required permissions, known limitations, final success criterion, manual verification and unresolved questions. "Show workflow details" under the goal opens them. All are optional. What is empty is shown as unspecified, there and in the export, and is never filled in for you.
 - **Branch notes:** for each step, what to do or expect if something else happens, as an "if" and a "then". They are labelled human-authored and not observed, and change nothing about the recorded action, its time or its evidence. A note needs both parts before the step can be marked reviewed.
 - **Approval gate:** a name and an instruction for a point where an agent has to stop and ask.
@@ -168,7 +182,22 @@ Edits are saved shortly after you stop typing, and when you leave the screen or 
 
 **Screenshots and labels can contain confidential information, including text you typed.** Demonstral cannot find all of it automatically, and does not try to. Check every image and text yourself, and redact what should not be there, or delete the step or the whole demonstration.
 
-In the step list, Up, Down, Home and End select a step. With the evidence focused, Up, Down, Page Up and Page Down scroll it.
+In the step list, Up, Down, Home and End select a step, and Option with Up or Down moves it. With the evidence focused, Up, Down, Page Up and Page Down scroll it.
+
+### Order and grouping
+
+Below the text of a step are the controls that change the guide without changing what was recorded. Each step keeps showing its recorded position, which is the number of its event in the recording, and the journal stays as it is.
+
+- **Move** a step up or down, wherever it was recorded.
+- **Combine** a step with the one before or after it. The result has the ID of the first, the text, branch notes and approval gates of both and all their events, and shows the first image from before and the last from after. A recorded step and a human-authored one cannot be combined, because what a person added would then look as if it had been recorded. A text entry can be combined only once you have written what to enter.
+- **Split** a step before any of its events but the first. Both parts get new IDs. The text, branch notes and an approval gate stay with the first part, and the outcomes go to the second, so check both. If there is a text entry in the second part, you have to write its instruction again.
+- **Add** a step after the selected one, such as for something done with the keyboard. It is always labelled human-authored and has no captured evidence.
+
+The steps this affects need review again, except that an excluded step stays excluded when it is moved. Moving affects only the step that is moved. No step ID is ever used again, also after an undo.
+
+**Undo** (Command-Z) reverses edits of the goal, workflow details, text, branch notes and gates, combining, splitting, moving, adding and excluding, back to when the demonstration was opened. A step whose content or place this changes needs review again, unless it is excluded. Marking a step as reviewed is not part of it. There is no redo. While you are marking areas or replacing a text to redact it, undo is not available.
+
+Undo never reverses a redaction or a deletion. What they removed is taken out of the earlier versions as well, so some changes cannot be undone afterwards: after deleting a step, nothing from before it was last combined or split; after redacting a text, no version of what you wrote that has the text or about half of it or more.
 
 ### Redacting
 
@@ -192,7 +221,7 @@ The step is gone, together with your latest edits, from the moment `workflow.jso
 
 ## Exporting
 
-"Export…" shows what has to be done first: a goal, a decision for every step, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, the workflow details, a step or a decision asks for it again.
+"Export…" shows what has to be done first: a goal, a decision for every step, an instruction for every text entry that is not excluded, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, the workflow details, a step or a decision asks for it again.
 
 **Preview.** Once there is a goal and every step has a decision, the screen shows `workflow.md` part by part, exactly as it will be exported, with the final images. It is generated from the workflow and is read-only, and is shown as plain text, so nothing in it is interpreted or loaded from the network. It is prepared again after every change. Before that point, "Show Markdown preview" shows a draft of the same, which has not been checked and disappears when the workflow changes, because it would be out of date. The screen also counts steps, screenshots, excluded steps, unresolved items and approval gates. Only what the preview shows can be exported: if anything differs by then, the export stops.
 
@@ -221,7 +250,9 @@ The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 
 - **Left out:** window titles (there is only a neutral `window-1`), the name of the demonstration, positions on the screen, the journal, and everything that was deleted or redacted. Of excluded steps there is only the number. Images are written anew from their pixels, without any other data.
 - **Included:** app names, and when recording was paused, suspended or incomplete, with a general reason.
+- **Order:** the steps are in the order of the guide. Each names its recorded events and their times, and `events.jsonl` stays in the order things happened. If the two orders differ, the known limitations say so. Steps that a person added are marked human-authored.
 - **Unknown or missing** values are `null` or say why. Expected outcomes are marked human-authored, and observed ones human-confirmed.
+- **Text entries** say that what was typed was not recorded, and their instructions are marked human-authored.
 - **Workflow details and branch notes** are marked human-authored, and branch notes also as not observed. Known limitations that you write are kept apart from those that Demonstral states about the recording.
 - **Unresolved items** in the manifest and the guide are the number of unresolved questions. They do not prevent an export.
 - **Approval gates** are stops. The bundle says that it describes actions and does not grant permission to carry them out.

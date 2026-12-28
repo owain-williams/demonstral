@@ -27,6 +27,8 @@ actions!(
         New,
         /// Returns to the library.
         Back,
+        /// Reverses the last change to the demonstration that is being reviewed.
+        Undo,
         FocusNext,
         FocusPrevious,
     ]
@@ -37,6 +39,7 @@ pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
         KeyBinding::new("cmd-n", New, None),
         KeyBinding::new("escape", Back, None),
         KeyBinding::new("cmd-[", Back, None),
+        KeyBinding::new("cmd-z", Undo, None),
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
     ]
@@ -233,6 +236,15 @@ impl Workspace {
         self.show((Screen::Recording(screen), events), window, cx);
     }
 
+    /// Works wherever the focus is.
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Session(session) = &self.screen
+            && let Some(review) = session.read(cx).review().cloned()
+        {
+            review.update(cx, |review, cx| review.undo(window, cx));
+        }
+    }
+
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
         match &self.screen {
             Screen::Library(_) | Screen::Recording(_) => {}
@@ -305,6 +317,7 @@ impl Render for Workspace {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &New, window, cx| this.show_new(window, cx)))
             .on_action(cx.listener(Self::go_back))
+            .on_action(cx.listener(Self::undo))
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .size_full()

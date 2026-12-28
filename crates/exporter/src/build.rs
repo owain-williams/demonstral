@@ -36,7 +36,8 @@ const NOTICES: Notices = Notices {
 /// True of every bundle that this version writes.
 const ALWAYS: [&str; 2] = [
     "Input parameters are unspecified, because this version of Demonstral cannot state them.",
-    "Only single clicks with the main mouse button are recorded. Typing, scrolling, dragging and \
+    "Only single clicks with the main mouse button, changes of keyboard focus and places where \
+     text can be entered are recorded. What was typed is never recorded. Scrolling, dragging and \
      other actions can be missing.",
 ];
 
@@ -105,7 +106,7 @@ pub fn write(
         manual_verification: statements(&details.verification),
         unresolved_questions: statements(&details.questions),
         known_limitations: statements(&details.limitations),
-        limitations: limitations(session),
+        limitations: limitations(session, &included),
     };
     let workflow_json = json(&workflow)?;
     files.add("workflow.json", &workflow_json)?;
@@ -163,15 +164,12 @@ fn step(
         events.push(event.ok_or(Error::MissingEvent(step.id, *id))?);
     }
     // What the user saw and reviewed: the first image and the last.
-    let before = events.first().map(|event| (event, Moment::Before));
-    let after = events.last().map(|event| (event, Moment::After));
-    let [before, after] = [before, after].map(|image| {
-        image.map(|(event, moment)| match (&event.action, moment) {
-            (engine::Action::Click(click), Moment::Before) => (Some(click.before), moment),
-            (engine::Action::Click(click), Moment::After) => (Some(click.after), moment),
-            (engine::Action::Checkpoint { .. }, _) => (None, moment),
-        })
-    });
+    let (first, last) = engine::before_and_after(&events).unzip();
+    let shown = |image: Option<engine::Image>, event: Option<&&engine::Event>, moment| {
+        event.map(|event| (image.ok_or(no_images(&event.action)), moment))
+    };
+    let before = shown(first, events.first(), Moment::Before);
+    let after = shown(last, events.last(), Moment::After);
     let evidence = Evidence {
         before: pictures.image(step.id, before, files)?,
         after: pictures.image(step.id, after, files)?,
@@ -179,11 +177,15 @@ fn step(
 
     let mut limitations = Vec::new();
     if events.is_empty() {
-        limitations.push("A person added this step. Nothing was recorded for it.".into());
+        limitations.push(
+            "Human-authored: a person added this step, and no evidence was captured for it.".into(),
+        );
     }
     let is_fallback = |event: &&engine::Event| match &event.action {
         engine::Action::Click(click) => matches!(click.target, engine::Target::Fallback { .. }),
-        engine::Action::Checkpoint { .. } => false,
+        engine::Action::Checkpoint { .. }
+        | engine::Action::Focus(_)
+        | engine::Action::TextEntry(_) => false,
     };
     if events.iter().any(is_fallback) {
         limitations.push(
@@ -193,6 +195,14 @@ fn step(
         );
         limitations.push(
             "Secure-field check unavailable: it is unknown whether this was a password field."
+                .into(),
+        );
+    }
+    let is_entry = |event: &&engine::Event| matches!(event.action, engine::Action::TextEntry(_));
+    if events.iter().any(is_entry) {
+        limitations.push(
+            "What was typed was not recorded, and it is unknown whether anything was. A person \
+             wrote what the instruction says about it."
                 .into(),
         );
     }
@@ -208,17 +218,17 @@ fn step(
     Ok(Step {
         id: step.id,
         position,
-        kind: if events.is_empty() {
-            "added-by-person"
-        } else {
-            "recorded"
-        },
+        kind: if events.is_empty() { HUMAN } else { "recorded" },
         source_event_ids: step.source_events.clone(),
         title: statement(&authored.title, HUMAN),
         // It starts as a description of the event, and may still be that.
         instruction: Statement {
             text: authored.instruction.clone(),
-            source: REVIEWED,
+            source: if events.is_empty() || step.is_text_entry() {
+                HUMAN
+            } else {
+                REVIEWED
+            },
         },
         rationale: statement(&authored.rationale, HUMAN),
         approval_required: gate.is_some(),
@@ -273,6 +283,21 @@ fn statements(texts: &[String]) -> Option<Vec<Statement>> {
     (!texts.is_empty()).then(|| statements.collect())
 }
 
+/// A reason as it is called in the bundle, and in words.
+type NoImages = (&'static str, &'static str);
+
+/// Why a step without any click has no images.
+fn no_images(action: &engine::Action) -> NoImages {
+    match action {
+        engine::Action::Focus(_) => ("focus-change", "a change of focus has no images"),
+        engine::Action::TextEntry(_) => ("text-entry", "it could show what was typed"),
+        // A click always has images, or its own reason why there are none.
+        engine::Action::Checkpoint { .. } | engine::Action::Click(_) => {
+            ("checkpoint", "a checkpoint has no images")
+        }
+    }
+}
+
 /// The screenshots that are in the bundle so far.
 struct Pictures<'a> {
     store: &'a SessionStore,
@@ -284,11 +309,11 @@ struct Pictures<'a> {
 
 impl Pictures<'_> {
     /// Adds an image to the bundle, unless it is there already. `None` stands for a step without
-    /// events, and for an event that never has images.
+    /// events, and an error says why its kind of event never has images.
     fn image(
         &mut self,
         step: model::StepId,
-        image: Option<(Option<engine::Image>, Moment)>,
+        image: Option<(std::result::Result<engine::Image, NoImages>, Moment)>,
         files: &mut Files,
     ) -> Result<Image> {
         let unavailable = |reason, explanation: String| {
@@ -300,8 +325,9 @@ impl Pictures<'_> {
         let Some((image, moment)) = image else {
             return unavailable("not-recorded", "nothing was recorded for this step".into());
         };
-        let Some(image) = image else {
-            return unavailable("checkpoint", "a checkpoint has no images".into());
+        let image = match image {
+            Ok(image) => image,
+            Err((reason, explanation)) => return unavailable(reason, explanation.into()),
         };
         let (screenshot, describe): (_, fn(Screenshot) -> Image) = match &image {
             engine::Image::Captured(screenshot) => (screenshot, Image::Captured),
@@ -353,15 +379,16 @@ impl Pictures<'_> {
 
 /// Leaves out the window's title and everything else that is not part of the contract.
 fn action(event: &engine::Event) -> Action {
-    let click = match &event.action {
+    let target = match &event.action {
         engine::Action::Checkpoint { .. } => {
             return Action::Checkpoint {
                 label: text(event, CapturedText::Label, "human-provided"),
             };
         }
-        engine::Action::Click(click) => click,
+        engine::Action::Click(click) => &click.target,
+        engine::Action::Focus(focus) | engine::Action::TextEntry(focus) => &focus.target,
     };
-    let target = match &click.target {
+    let target = match target {
         engine::Target::Accessibility {
             role,
             label,
@@ -386,10 +413,25 @@ fn action(event: &engine::Event) -> Action {
             secure_field_check: "unavailable",
         },
     };
-    Action::Click {
-        app: text(event, CapturedText::App, "system"),
-        window: WINDOW,
-        target,
+    let app = text(event, CapturedText::App, "system");
+    let window = WINDOW;
+    match &event.action {
+        engine::Action::Focus(_) => Action::FocusChange {
+            app,
+            window,
+            target,
+        },
+        engine::Action::TextEntry(_) => Action::TextEntry {
+            app,
+            window,
+            target,
+            typed_text: "not-recorded",
+        },
+        _ => Action::Click {
+            app,
+            window,
+            target,
+        },
     }
 }
 
@@ -431,9 +473,16 @@ fn events(session: &Session, included: &[&model::Step]) -> Result<Vec<u8>> {
 }
 
 fn recording(session: &Session, workflow: &Workflow) -> Recording {
+    let steps = workflow.steps.iter();
+    let mut actions: Vec<_> = steps
+        .flat_map(|step| step.source_event_ids.iter().zip(&step.actions))
+        .collect();
+    actions.sort_by_key(|(event, _)| **event);
     let mut apps = Vec::new();
-    for action in workflow.steps.iter().flat_map(|step| &step.actions) {
-        if let Action::Click { app, .. } = action
+    for (_, action) in actions {
+        if let Action::Click { app, .. }
+        | Action::FocusChange { app, .. }
+        | Action::TextEntry { app, .. } = action
             && let Some(app) = &app.text
             && !apps.contains(app)
         {
@@ -463,15 +512,25 @@ fn recording(session: &Session, workflow: &Workflow) -> Recording {
     }
 }
 
-fn limitations(session: &Session) -> Vec<String> {
+fn limitations(session: &Session, included: &[&model::Step]) -> Vec<String> {
     let mut limitations: Vec<String> = ALWAYS.map(String::from).into();
+    // All of them: a combined step can have events from before and after those of another.
+    let recorded = included.iter().flat_map(|step| &step.source_events);
+    if !recorded.is_sorted() {
+        limitations.push(
+            "A person changed the order of the steps, so it is not the order in which they were \
+             recorded. The source events and times of each step show when it was recorded."
+                .into(),
+        );
+    }
     if session.summary.interruption.is_some() {
         limitations
             .push("The recording ended unexpectedly, so the last actions can be missing.".into());
     }
     if !session.journal.incomplete.is_empty() {
         limitations.push(
-            "Some clicks can be missing. The manifest lists when, under recording.incomplete."
+            "Some clicks or text entries can be missing. The manifest lists when, under \
+             recording.incomplete."
                 .into(),
         );
     }

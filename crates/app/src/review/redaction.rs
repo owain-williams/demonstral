@@ -914,7 +914,7 @@ impl Review {
         let image = self
             .selected()
             .and_then(|(_, step)| self.image(step, Side::Before));
-        let image = *image.and_then(|image| image.screenshot()).unwrap();
+        let image = *image.as_ref().and_then(|image| image.screenshot()).unwrap();
         self.start_redaction(Side::Before, image, cx);
         self.add_area(window, cx);
         self.add_area(window, cx);

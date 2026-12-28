@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::step::text;
+use crate::step::{rewrite_text, text};
 
 /// Written by a person, and never filled in from what was recorded. Nothing here is required:
 /// what is empty is unspecified.
@@ -49,6 +49,33 @@ impl Details {
                 *text = new;
             }
         }
+    }
+
+    /// Does the same to an earlier version. A text in which `is_part` finds part of what is
+    /// removed becomes that of the `later` version, or blank if it is not clear which one that is.
+    pub(crate) fn rewrite_earlier(
+        &mut self,
+        rewrite: &impl Fn(&str) -> Option<String>,
+        is_part: &impl Fn(&str) -> bool,
+        later: &Self,
+    ) {
+        let mut later = later.clone();
+        for (list, later) in self.lists().into_iter().zip(later.lists()) {
+            let is_alike = list.len() == later.len();
+            for (index, text) in list.iter_mut().enumerate() {
+                let later = later.get(index).filter(|_| is_alike);
+                rewrite_text(text, rewrite, is_part, later);
+            }
+        }
+        for (text, later) in [
+            (&mut self.trigger, &later.trigger),
+            (&mut self.success_criterion, &later.success_criterion),
+        ] {
+            if let Some(text) = text {
+                rewrite_text(text, rewrite, is_part, later.as_ref());
+            }
+        }
+        self.tidy();
     }
 
     fn lists(&mut self) -> [&mut Vec<String>; 6] {

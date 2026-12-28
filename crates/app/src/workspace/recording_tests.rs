@@ -8,7 +8,7 @@ use demonstral_engine::{
     SuspendReason, Target, WindowContext,
 };
 use demonstral_model::AssetId;
-use demonstral_platform::{Found, Input, Missed, NoShot, Permission};
+use demonstral_platform::{Focused, Found, Input, Missed, NoShot, Permission};
 use demonstral_policy::{Focus, Surroundings, WindowOwnership};
 use demonstral_storage::{Session, SessionId, SessionStore, Status};
 use gpui::{
@@ -1022,4 +1022,193 @@ fn quitting_waits_until_the_last_click_and_its_image_are_saved(cx: &mut TestAppC
     assert!(matches!(clicks[0].1.before, Image::Captured(_)));
     assert_eq!(clicks[0].1.after, Image::Unavailable(NoImage::Stopped));
     assert_eq!(test.assets(), 1);
+}
+
+fn at_control(role: &str, label: Option<&str>, at: std::time::Instant) -> Focused {
+    Focused::Moved {
+        at,
+        title: Some("Shopping".into()),
+        target: Target::Accessibility {
+            role: role.into(),
+            label: label.map(|text| Label {
+                text: text.into(),
+                source: Some(LabelSource::Description),
+            }),
+            bounds: None,
+        },
+        is_text_entry: role == "AXTextField",
+    }
+}
+
+impl Test {
+    /// The focus moves, and is looked at.
+    fn focus(&self, role: &str, label: Option<&str>) {
+        let focused = at_control(role, label, self.now());
+        self.mac.state().focused = focused;
+        self.wait(200);
+    }
+
+    /// The kind and label of every event, in order.
+    fn kinds(&self) -> Vec<(&'static str, Option<String>)> {
+        let events = self.session().journal.events.into_iter();
+        events
+            .map(|event| {
+                let (kind, target) = match event.action {
+                    Action::Click(click) => ("click", click.target),
+                    Action::Focus(control) => ("focus", control.target),
+                    Action::TextEntry(control) => ("text entry", control.target),
+                    other => panic!("{other:?}"),
+                };
+                let Target::Accessibility { label, .. } = target else {
+                    panic!("{target:?}");
+                };
+                (kind, label.map(|label| label.text))
+            })
+            .collect()
+    }
+}
+
+fn kind(kind: &'static str, label: &str) -> (&'static str, Option<String>) {
+    (kind, Some(label.into()))
+}
+
+#[gpui::test]
+fn each_visit_to_a_field_leaves_one_placeholder(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.focus("AXTextField", Some("Note"));
+    // Typing for a while.
+    test.wait(3000);
+    test.focus("AXTextField", None);
+    test.focus("AXButton", Some("Approve"));
+    test.click("stop");
+    let expected = [
+        kind("text entry", "Note"),
+        ("text entry", None),
+        kind("focus", "Approve"),
+    ];
+    assert_eq!(test.kinds(), expected);
+    let workflow = test.session().workflow;
+    let needs: Vec<_> = workflow.needing_input().map(|step| step.id).collect();
+    let steps = workflow.steps();
+    assert_eq!(needs, [steps[0].id, steps[1].id]);
+    assert_eq!(steps[0].authored().instruction, "");
+    let instruction = &steps[2].authored().instruction;
+    assert_eq!(instruction, "Move the focus to “Approve” (button)");
+}
+
+#[gpui::test]
+fn clicking_into_a_field_leaves_the_click_and_one_placeholder(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(1200);
+    test.press(approve());
+    test.focus("AXTextField", Some("Note"));
+    test.wait(2500);
+    // Again, in the same field.
+    test.press(approve());
+    test.wait(2500);
+    // A click that moves the focus to what was clicked says so already.
+    test.press(approve());
+    test.focus("AXButton", Some("Approve"));
+    test.wait(2500);
+    test.click("stop");
+    let click = kind("click", "Approve");
+    let entry = kind("text entry", "Note");
+    assert_eq!(test.kinds(), [click.clone(), entry, click.clone(), click]);
+    let Action::Click(first) = &test.session().journal.events[0].action else {
+        unreachable!()
+    };
+    assert!(matches!(first.after, Image::Captured(_)), "{first:?}");
+}
+
+#[gpui::test]
+fn the_focus_at_the_start_counts_only_where_text_is_entered(cx: &mut TestAppContext) {
+    for (role, count) in [("AXButton", 0), ("AXTextField", 1)] {
+        let mut cx = cx.new_app();
+        let mut test = Test::ready(&mut cx);
+        test.wait(500);
+        assert_eq!(test.mac.state().looks, 0, "only recording looks");
+        let focused = at_control(role, Some("Note"), test.now());
+        test.mac.state().focused = focused;
+        test.click("start");
+        test.wait(500);
+        test.click("stop");
+        assert_eq!(test.kinds().len(), count, "{role}");
+    }
+}
+
+#[gpui::test]
+fn the_focus_is_not_looked_at_during_a_pause(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(300);
+    test.click("pause");
+    let looks = test.mac.state().looks;
+    assert!(looks > 0);
+    test.focus("AXTextField", Some("synthetic-secret-4929"));
+    test.focus("AXTextField", Some("Note"));
+    test.wait(1000);
+    assert_eq!(test.mac.state().looks, looks);
+    test.click("resume");
+    test.wait(300);
+    test.click("stop");
+    assert_eq!(test.kinds(), [kind("text entry", "Note")]);
+}
+
+#[gpui::test]
+fn focus_in_a_secure_field_leaves_only_a_gap(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.focus("AXTextField", Some("Note"));
+    let secure = Surroundings {
+        focus: Focus::Secure,
+        ..Surroundings::SAFE
+    };
+    test.mac.state().focused = Focused::Unsafe(secure);
+    test.surround(secure);
+    let reason = PauseReason::Suspended(SuspendReason::SecureField);
+    assert_eq!(test.status().state, SessionState::Paused(reason));
+    // Back in the field from before, which is another visit.
+    test.focus("AXTextField", Some("Note"));
+    test.surround(Surroundings::SAFE);
+    assert_eq!(test.status().state, SessionState::Paused(reason));
+    test.click("resume");
+    test.wait(300);
+    test.click("stop");
+    let entry = kind("text entry", "Note");
+    assert_eq!(test.kinds(), [entry.clone(), entry]);
+    let journal = test.session().journal;
+    let reasons: Vec<_> = journal.gaps().iter().map(|gap| gap.reason).collect();
+    assert_eq!(reasons, [reason]);
+    assert!(journal.incomplete.is_empty());
+}
+
+#[gpui::test]
+fn all_of_the_time_in_which_text_entries_may_be_missing_is_marked(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.mac.state().focused = Focused::Unchecked;
+    test.wait(500);
+    test.mac.state().focused = Focused::Nowhere;
+    test.wait(500);
+    test.mac.state().focused = Focused::Unchecked;
+    let fail = |test: &Test| {
+        for _ in 0..30 {
+            test.wait(100);
+        }
+    };
+    fail(&test);
+    // It still fails after a pause.
+    test.click("pause");
+    test.wait(1000);
+    test.click("resume");
+    fail(&test);
+    test.click("stop");
+    assert!(test.kinds().is_empty());
+    let marked = test.marked();
+    assert_eq!(marked.len(), 2, "{marked:?}");
+    // From the first look that failed until recording broke off.
+    for ((start, end, cause), (began, ended)) in
+        marked.into_iter().zip([(1000, 4000), (5000, 8000)])
+    {
+        assert_eq!(cause, IncompleteCause::CheckFailed);
+        assert!((began..=began + 100).contains(&start), "{start}");
+        assert_eq!(end, ended);
+    }
 }

@@ -7,11 +7,12 @@ mod export;
 mod preview;
 mod redaction;
 mod saver;
+mod structure;
 
 use std::{collections::HashMap, ops::Range, sync::Arc, thread, time::Duration};
 
-use demonstral_engine::{Action, Event, Image, Screenshot, SessionState};
-use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Step, StepId};
+use demonstral_engine::{Action, Event, Image, Screenshot, SessionState, before_and_after};
+use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Kind, Step, StepId};
 use demonstral_storage::{Error, Session, SessionStore};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
@@ -33,15 +34,19 @@ use evidence::Mark;
 use export::Export;
 use redaction::{Draft, TextEdit};
 use saver::Saver;
+#[cfg(test)]
+pub use structure::origin;
 
 /// How long to wait for more typing before saving.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 
 /// Below this the three panes do not fit side by side, and are stacked instead.
 const WIDE: (Pixels, Pixels) = (px(900.), px(560.));
+/// Heads the details of each event of a step that has several.
+const EVENT: &str = "Event";
 const LIST_WIDTH: Pixels = px(232.);
 const DETAILS_WIDTH: Pixels = px(320.);
-const ROW_HEIGHT: Pixels = px(84.);
+const ROW_HEIGHT: Pixels = px(104.);
 /// Narrowest centre pane in which two images next to each other can still be made out.
 const SIDE_BY_SIDE: Pixels = px(440.);
 /// How many undecided steps are listed by ID. The list itself marks all of them.
@@ -54,6 +59,8 @@ actions!(
         NextStep,
         FirstStep,
         LastStep,
+        MoveStepUp,
+        MoveStepDown,
         ScrollUp,
         ScrollDown,
         PageUp,
@@ -68,6 +75,8 @@ pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
         KeyBinding::new("down", NextStep, steps),
         KeyBinding::new("home", FirstStep, steps),
         KeyBinding::new("end", LastStep, steps),
+        KeyBinding::new("alt-up", MoveStepUp, steps),
+        KeyBinding::new("alt-down", MoveStepDown, steps),
         KeyBinding::new("up", ScrollUp, evidence),
         KeyBinding::new("down", ScrollDown, evidence),
         KeyBinding::new("pageup", PageUp, evidence),
@@ -258,6 +267,9 @@ pub struct Review {
     decision_focus: FocusHandle,
     exclusion_focus: FocusHandle,
     deletion_focus: FocusHandle,
+    undo_focus: FocusHandle,
+    /// Around the controls that change the order and the grouping.
+    structure_focus: FocusHandle,
     details_scroll: ScrollHandle,
     /// What was last scrolled into view because it got the focus.
     followed: Option<FocusHandle>,
@@ -308,6 +320,8 @@ impl Review {
             decision_focus: tab_stop(),
             exclusion_focus: tab_stop(),
             deletion_focus: tab_stop(),
+            undo_focus: tab_stop(),
+            structure_focus: cx.focus_handle(),
             details_scroll: ScrollHandle::new(),
             followed: None,
             session,
@@ -329,7 +343,12 @@ impl Review {
         let goal = session.workflow.goal.as_deref().unwrap_or_default();
         let input = cx.new(|cx| TextInput::wrapped("Goal", goal, cx));
         let edits = cx.subscribe(&input, |this, goal, _: &Edited, cx| {
-            if this.session.workflow.set_goal(goal.read(cx).text()) {
+            let Session {
+                history, workflow, ..
+            } = &mut this.session;
+            let text = goal.read(cx).text();
+            let kind = Kind::Typing("goal");
+            if history.change(workflow, kind, None, |workflow| workflow.set_goal(text)) {
                 this.changed(cx);
             }
         });
@@ -338,12 +357,20 @@ impl Review {
 
     /// Fills every text field again after a redaction changed what the user wrote.
     fn show_written_again(&mut self, cx: &mut Context<Self>) {
-        (self.goal, self._goal_edits) = Self::goal_input(&self.session, cx);
-        let details = self.session.workflow.details();
-        self.details = Details::new(details, self.details.is_open, cx);
+        self.show_goal_again(cx);
+        self.show_details_again(cx);
         if let Some(editor) = &self.editor {
             self.edit_fields_of(editor.step, cx);
         }
+    }
+
+    fn show_details_again(&mut self, cx: &mut Context<Self>) {
+        let details = self.session.workflow.details();
+        self.details = Details::new(details, self.details.is_open, cx);
+    }
+
+    fn show_goal_again(&mut self, cx: &mut Context<Self>) {
+        (self.goal, self._goal_edits) = Self::goal_input(&self.session, cx);
     }
 
     pub fn session(&self) -> &Session {
@@ -419,7 +446,12 @@ impl Review {
         self.workflow_changed(cx);
         self._autosave = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            if let Ok(save) = this.update(cx, |this, cx| this.save(cx)) {
+            let save = this.update(cx, |this, cx| {
+                // What is typed after a pause is undone by itself.
+                this.session.history.end_typing();
+                this.save(cx)
+            });
+            if let Ok(save) = save {
                 save.await;
             }
         });
@@ -455,13 +487,17 @@ impl Review {
         self.draft = None;
         self.text_edit = None;
         self.edit_fields_of(id, cx);
-        self.list_scroll
-            .scroll_to_item(index, ScrollStrategy::Nearest);
+        self.scroll_list_to(index);
         for scroll in [&self.evidence_scroll, &self.details_scroll] {
             scroll.set_offset(point(px(0.), px(0.)));
         }
         self.load_pictures(cx);
         cx.notify();
+    }
+
+    fn scroll_list_to(&self, index: usize) {
+        self.list_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
     }
 
     fn edit_fields_of(&mut self, id: StepId, cx: &mut Context<Self>) {
@@ -479,7 +515,8 @@ impl Review {
             .map(|(field, input)| {
                 cx.subscribe(input, move |this, input, _: &Edited, cx| {
                     let text = input.read(cx).text().to_string();
-                    this.edit(id, |step| field.write(step, text), cx);
+                    let kind = Kind::Typing(field.selector());
+                    this.edit(id, kind, |step| field.write(step, text), cx);
                 })
             })
             .collect();
@@ -492,20 +529,44 @@ impl Review {
         });
     }
 
-    fn edit(&mut self, id: StepId, edit: impl FnOnce(&mut Authored), cx: &mut Context<Self>) {
-        if self.session.workflow.edit_step(id, edit) {
+    fn edit(
+        &mut self,
+        id: StepId,
+        kind: Kind,
+        edit: impl FnOnce(&mut Authored),
+        cx: &mut Context<Self>,
+    ) {
+        let Session {
+            history, workflow, ..
+        } = &mut self.session;
+        if history.change(workflow, kind, Some(id), |workflow| {
+            workflow.edit_step(id, edit)
+        }) {
             self.changed(cx);
         }
     }
 
     fn decide(&mut self, decision: Decision, cx: &mut Context<Self>) {
-        let Some(id) = self.editor.as_ref().map(|editor| editor.step) else {
+        let Some((id, current)) = self.selected().map(|(_, step)| (step.id, step.decision()))
+        else {
             return;
         };
         if decision == Decision::Reviewed && !self.obstacles().is_empty() {
             return;
         }
-        if self.session.workflow.decide(id, decision) == Ok(true) {
+        let Session {
+            history, workflow, ..
+        } = &mut self.session;
+        history.end_typing();
+        // A review is a statement about what is there now, and is withdrawn with its own button.
+        let is_changed = if structure::is_exclusion(current, decision) {
+            history.change(workflow, Kind::Exclusion, Some(id), |workflow| {
+                workflow.decide(id, decision)
+            })
+        } else {
+            workflow.decide(id, decision)
+        };
+        if is_changed == Ok(true) {
             self.changed(cx);
         }
     }
@@ -522,6 +583,7 @@ impl Review {
         };
         self.edit(
             editor.step,
+            Kind::Edit,
             |step| {
                 step.approval_gate = match step.approval_gate {
                     Some(_) => None,
@@ -633,17 +695,12 @@ impl Review {
     }
 
     /// The image from before the first event of a step, or from after its last.
-    fn image(&self, step: &Step, side: Side) -> Option<&Image> {
-        let events = self.events(step);
-        let event = match side {
-            Side::Before => events.first(),
-            Side::After => events.last(),
-        };
-        match (&event?.action, side) {
-            (Action::Click(click), Side::Before) => Some(&click.before),
-            (Action::Click(click), Side::After) => Some(&click.after),
-            (Action::Checkpoint { .. }, _) => None,
-        }
+    fn image(&self, step: &Step, side: Side) -> Option<Image> {
+        let (before, after) = before_and_after(&self.events(step))?;
+        Some(match side {
+            Side::Before => before,
+            Side::After => after,
+        })
     }
 
     /// Loads the images of the selected step, and lets go of any others.
@@ -771,6 +828,7 @@ impl Review {
                     .debug_selector(|| "undecided".into())
                     .child(text!(id = "undecided", summary)),
             )
+            .children(self.undo_button(cx))
             .children(self.next_undecided().map(|next| {
                 ui::secondary_button(
                     "next-undecided",
@@ -780,6 +838,21 @@ impl Review {
                 )
                 .debug_selector(|| "next-undecided".into())
             }))
+    }
+
+    /// What to call a step on one line, also if it has no instruction.
+    fn heading(&self, step: &Step) -> SharedString {
+        let heading = if step.needs_input() {
+            let mut events = self.events(step).into_iter();
+            evidence::text_entry(events.find(|event| matches!(event.action, Action::TextEntry(_))))
+        } else {
+            match step.heading() {
+                "" => "No instruction".into(),
+                heading => heading.into(),
+            }
+        };
+        // Captured labels can contain line breaks.
+        heading.replace(['\n', '\r'], " ").into()
     }
 
     fn list(&self, cx: &Context<Self>) -> Stateful<Div> {
@@ -811,6 +884,12 @@ impl Review {
             .on_action(cx.listener(move |this, _: &LastStep, _, cx| {
                 this.select_index(count.saturating_sub(1), cx);
             }))
+            .on_action(cx.listener(|this, _: &MoveStepUp, window, cx| {
+                this.move_selected(-1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveStepDown, window, cx| {
+                this.move_selected(1, window, cx);
+            }))
             .child(
                 uniform_list("rows", count, rows)
                     .size_full()
@@ -826,15 +905,16 @@ impl Review {
         let is_selected = self.editor.as_ref().is_some_and(|editor| editor.step == id);
         let when = match self.events(step).first() {
             Some(event) => ui::format_moment(event.at_ms),
-            None => "Added by hand".into(),
+            None => "No evidence".into(),
         };
         let gate = step.authored().approval_gate.as_ref();
         div()
             .id(("step", index))
             .role(Role::ListBoxOption)
             .aria_label(format!(
-                "{id}, {}, {}",
-                heading(step),
+                "{id}, {}, {}, {}",
+                self.heading(step),
+                structure::origin(step),
                 decision_label(step.decision())
             ))
             .aria_selected(is_selected)
@@ -875,7 +955,14 @@ impl Review {
                 div()
                     .truncate()
                     .when(is_selected, |title| title.font_weight(FontWeight::BOLD))
-                    .child(text!(id = "heading", heading(step))),
+                    .child(text!(id = "heading", self.heading(step))),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(TOKENS.type_size.caption))
+                    .text_color(colors.muted)
+                    .child(text!(id = "origin", structure::origin(step))),
             )
             .child(
                 div()
@@ -933,7 +1020,12 @@ impl Review {
                 (None, title.into_any_element()),
                 (
                     None,
-                    text!("This step was added by hand. It has no captured evidence.")
+                    div()
+                        .debug_selector(|| "human-authored".into())
+                        .child(text!(
+                            "Human-authored step. A person added it, and it has no captured \
+                             evidence."
+                        ))
                         .into_any_element(),
                 ),
             ];
@@ -972,8 +1064,16 @@ impl Review {
                     frame.w_full()
                 })
             }));
+        let has_several = events.len() > 1;
         let facts = events.into_iter().flat_map(|event| {
-            let facts = evidence::facts(event).into_iter();
+            // Says where the details of the next one begin.
+            let id = has_several.then(|| evidence::Fact {
+                name: EVENT,
+                value: event.id.to_string(),
+                is_trace_data: true,
+                captured: None,
+            });
+            let facts = id.into_iter().chain(evidence::facts(event));
             facts.map(|fact| (event.id, fact))
         });
         let facts = div()
@@ -997,6 +1097,8 @@ impl Review {
                         400.
                     }))
                     .flex_grow(1.)
+                    // On a line of its own, so that the details of two events never share one.
+                    .when(fact.name == EVENT, |row| row.flex_basis(relative(1.)))
                     .min_w_0()
                     .flex()
                     .flex_wrap()
@@ -1037,10 +1139,13 @@ impl Review {
         let name = side.name();
         let image = self.image(step, side);
         let draft = self.draft.as_ref();
-        let can_redact = image.and_then(Image::screenshot).filter(|screenshot| {
-            let picture = self.pictures.get(&screenshot.asset);
-            draft.is_none() && matches!(picture, Some(Picture::Shown(_)))
-        });
+        let can_redact = image
+            .as_ref()
+            .and_then(Image::screenshot)
+            .filter(|screenshot| {
+                let picture = self.pictures.get(&screenshot.asset);
+                draft.is_none() && matches!(picture, Some(Picture::Shown(_)))
+            });
         let frame = div()
             .flex()
             .flex_col()
@@ -1076,8 +1181,14 @@ impl Review {
                 .debug_selector(move || format!("no-image-{}", name.to_lowercase()))
                 .child(text!(id = (name, 1_usize), message))
         };
-        let Some(image) = image else {
-            return frame.child(placeholder("No image is recorded for a checkpoint.".into()));
+        let Some(image) = &image else {
+            let events = self.events(step);
+            let event = match side {
+                Side::Before => events.first(),
+                Side::After => events.last(),
+            };
+            let why = event.and_then(|event| evidence::no_images(event));
+            return frame.child(placeholder(why.unwrap_or("No image is recorded.").into()));
         };
         let screenshot = match image {
             Image::Captured(screenshot) | Image::DidNotSettle(screenshot) => screenshot,
@@ -1102,8 +1213,13 @@ impl Review {
         // It would cover what the user is looking at while redacting.
         let mark = (draft.is_none() && (side == Side::Before || !has_before))
             .then(|| {
+                // Of the event that the image belongs to.
                 let events = self.events(step);
-                let target = evidence::target(events.first()?)?;
+                let mut targets = events.iter().filter_map(|event| evidence::target(event));
+                let target = match side {
+                    Side::Before => targets.next(),
+                    Side::After => targets.next_back(),
+                }?;
                 evidence::mark(target, screenshot)
             })
             .flatten();
@@ -1181,9 +1297,16 @@ impl Review {
         };
         let show = |field_: Field| {
             let input = editor.input(field_);
-            let origin = field_.origin(field_.read(step.authored()).is_empty());
-            let selector = field_.selector();
-            field(field_.label(), field_.hint(), origin, selector, input, cx)
+            let mut origin = field_.origin(field_.read(step.authored()).is_empty());
+            let mut hint = field_.hint();
+            if field_ == Field::Instruction && step.is_text_entry() {
+                origin = Some("Human-authored");
+                hint = Some(
+                    "Say what to enter here, without private values. What you typed was not \
+                     recorded, but screenshots of other steps may show it.",
+                );
+            }
+            field(field_.label(), hint, origin, field_.selector(), input, cx)
         };
         let heading = ui::heading("details", 2, format!("Edit {}", step.id));
         let mut parts = vec![(None, heading.into_any_element())];
@@ -1206,6 +1329,7 @@ impl Review {
         if has_gate {
             parts.extend([Field::GateName, Field::GateInstruction].map(show));
         }
+        parts.push(self.structure(step, cx));
         parts.push((Some(self.deletion_focus.clone()), self.deletion(cx)));
         parts
     }
@@ -1325,9 +1449,11 @@ impl Review {
     }
 
     /// When a control gets the focus, scrolls the part that holds it into view.
-    fn follow_focus(&mut self, parts: &[Part], scroll: &ScrollHandle, window: &Window) {
+    fn follow_focus(&mut self, parts: &[Part], scroll: &ScrollHandle, window: &Window, cx: &App) {
         let focused = parts.iter().enumerate().find_map(|(index, (handle, _))| {
-            let handle = handle.as_ref().filter(|handle| handle.is_focused(window))?;
+            let handle = handle
+                .as_ref()
+                .filter(|handle| handle.contains_focused(window, cx))?;
             Some((index, handle.clone()))
         });
         if let Some((index, handle)) = &focused
@@ -1373,16 +1499,6 @@ impl Review {
             )
             .into_any_element()
     }
-}
-
-/// Takes the place of an instruction that was deleted.
-fn heading(step: &Step) -> SharedString {
-    let heading = match step.heading() {
-        "" => "No instruction",
-        heading => heading,
-    };
-    // Captured labels can contain line breaks.
-    heading.replace(['\n', '\r'], " ").into()
 }
 
 fn mono(_: &App) -> Div {
@@ -1692,7 +1808,7 @@ impl Render for Review {
             parts.extend(self.fields(&step, cx));
             parts.push(self.decision(&step, cx));
             let scroll = self.details_scroll.clone();
-            self.follow_focus(&parts, &scroll, window);
+            self.follow_focus(&parts, &scroll, window, cx);
             return scroller("review", &scroll, parts)
                 .size_full()
                 .into_any_element();
@@ -1761,7 +1877,7 @@ impl Render for Review {
         parts.extend(self.details_parts(cx));
         parts.extend(self.fields(&step, cx));
         let scroll = self.details_scroll.clone();
-        self.follow_focus(&parts, &scroll, window);
+        self.follow_focus(&parts, &scroll, window, cx);
         let details = pane()
             .flex_none()
             .w(DETAILS_WIDTH)
@@ -1805,5 +1921,12 @@ impl Review {
 
     pub fn saver(&self) -> &Arc<Saver> {
         &self.saver
+    }
+
+    /// The images of the selected step, by number.
+    pub fn loaded_images(&self) -> Vec<u64> {
+        let mut images: Vec<_> = self.pictures.keys().map(|id| id.0).collect();
+        images.sort();
+        images
     }
 }
