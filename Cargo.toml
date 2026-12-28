@@ -21,6 +21,8 @@ gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 # needs the `metal` compiler, which ships with full Xcode only.
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
 gpui_platform_apple = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+# The version GPUI uses, for the images it displays.
+image = { version = "0.25", default-features = false, features = ["png"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
 png = "0.18"
 serde = { version = "1", features = ["derive"] }

@@ -5,6 +5,7 @@ mod capture;
 mod library;
 mod new_demonstration;
 mod recorder;
+mod review;
 mod sampling;
 mod session_view;
 mod setup;
@@ -58,7 +59,7 @@ fn main() {
                 Menu::new("File").items([MenuItem::action("New Demonstration", workspace::New)]),
             ]);
 
-            let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
+            let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -86,4 +87,5 @@ fn bind_keys(cx: &mut App) {
     cx.bind_keys(workspace::key_bindings());
     cx.bind_keys(text_input::key_bindings());
     cx.bind_keys(new_demonstration::key_bindings());
+    cx.bind_keys(review::key_bindings());
 }

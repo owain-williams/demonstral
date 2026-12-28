@@ -3,12 +3,12 @@ use std::{fs, path::Path, sync::Arc};
 use demonstral_engine::{
     Action, Bounds, Click, Image, Incomplete, IncompleteCause, Label, LabelSource, Mapping,
     NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction, SessionState,
-    Target, WindowContext,
+    Shot, Target, WindowContext,
 };
-use demonstral_model::Workflow;
+use demonstral_model::{ApprovalGate, Decision, Workflow};
 use demonstral_platform::Permission;
 use demonstral_policy::BlockedApp;
-use demonstral_storage::SessionStore;
+use demonstral_storage::{Recording, SessionStore};
 use gpui::{
     HeadlessAppContext, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Rgba, TestAppContext,
     VisualTestContext, WindowAppearance, size,
@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// Opens the app's window on the given sessions folder, as starting the app does.
-fn start<'a>(
+pub fn start<'a>(
     root: &Path,
     cx: &'a mut TestAppContext,
 ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
@@ -35,7 +35,7 @@ fn start<'a>(
     (workspace, cx)
 }
 
-fn click(selector: &'static str, cx: &mut VisualTestContext) {
+pub fn click(selector: &'static str, cx: &mut VisualTestContext) {
     let bounds = cx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("{selector} is not on screen"));
@@ -208,6 +208,85 @@ fn leaving_setup_makes_a_ready_session_a_draft_again(cx: &mut TestAppContext) {
     assert!(mac.outlines().is_empty());
 }
 
+/// Clicks in a made-up window of 640 by 480 points on a Retina display, with a grey bar at the
+/// top and a dark button at (60, 120).
+fn record_synthetic_steps(recording: &mut Recording) {
+    const SIZE: (u32, u32) = (1280, 960);
+    let button = Bounds {
+        x: 60.,
+        y: 120.,
+        width: 120.,
+        height: 32.,
+    };
+    let screenshot = |recording: &mut Recording, at_ms, has_result: bool| {
+        let mut pixels = Vec::new();
+        for (y, x) in (0..SIZE.1).flat_map(|y| (0..SIZE.0).map(move |x| (y / 2, x / 2))) {
+            let is_button = (60..180).contains(&x) && (120..152).contains(&y);
+            let is_result = has_result && (60..500).contains(&x) && (200..320).contains(&y);
+            let shade = match () {
+                () if is_button => 60,
+                () if is_result => 170,
+                () if y < 28 => 210,
+                () => 240,
+            };
+            pixels.extend([shade, shade, shade, 255]);
+        }
+        let shot = Shot {
+            scope: Scope::Window(1),
+            width: SIZE.0,
+            height: SIZE.1,
+            mapping: Mapping {
+                origin: ScreenPoint { x: -900., y: 42. },
+                scale: 2.,
+            },
+            window: ScreenPoint { x: -900., y: 42. },
+            pixels,
+        };
+        Screenshot {
+            asset: recording.save_shot(&shot).unwrap(),
+            scope: shot.scope,
+            taken_from_ms: at_ms,
+            taken_until_ms: at_ms,
+            width: shot.width,
+            height: shot.height,
+            mapping: shot.mapping,
+            window: Some(shot.window),
+        }
+    };
+    let window = WindowContext {
+        app: "Fixture".into(),
+        title: Some("Fixture Controls".into()),
+    };
+    for index in 0..12 {
+        let at_ms = 4200 + index * 6100;
+        let is_fallback = index == 3;
+        let target = if is_fallback {
+            Target::Fallback {
+                at: Point { x: 300., y: 40. },
+                secure_field_check: SecureFieldCheck::Unavailable,
+            }
+        } else {
+            Target::Accessibility {
+                role: "AXButton".into(),
+                label: Some(Label {
+                    text: "Approve".into(),
+                    source: LabelSource::Title,
+                }),
+                bounds: Some(button),
+            }
+        };
+        let click = Click {
+            window: window.clone(),
+            target,
+            before: Image::Captured(screenshot(recording, at_ms - 300, false)),
+            after: Image::DidNotSettle(screenshot(recording, at_ms + 900, true)),
+        };
+        recording
+            .append(at_ms, Action::Click(Box::new(click)), vec![])
+            .unwrap();
+    }
+}
+
 /// Renders every screen off screen in both appearances. Needs a Metal device but no
 /// macOS permission. Set `DEMONSTRAL_RENDER_DIR` to keep the images.
 #[test]
@@ -237,6 +316,33 @@ fn renders_in_light_and_dark() {
     workflow.add_step("Open the appointment", vec![]);
     workflow.add_step("Choose another date", vec![]);
     store.save_workflow(reviewed, &workflow).unwrap();
+    let (review, mut recording) = recorded("Approve a refund");
+    record_synthetic_steps(&mut recording);
+    recording.finish(90_000).unwrap();
+    let mut workflow = store.open(review).unwrap().workflow;
+    let steps: Vec<_> = workflow.steps().iter().map(|step| step.id).collect();
+    workflow.edit_step(steps[0], |step| {
+        step.title = Some("Approve the refund".into());
+        step.rationale = Some(
+            "The customer was charged twice, and the second charge has to go back before the \
+             end of the month."
+                .into(),
+        );
+        step.expected_outcome = Some("The status changes to Approved".into());
+        step.observed_outcome = Some("The status changed to Approved".into());
+        step.approval_gate = Some(ApprovalGate {
+            name: "Confirm the amount".into(),
+            instruction: "Ask the account holder to confirm the amount".into(),
+        });
+    });
+    workflow.decide(steps[1], Decision::Reviewed).unwrap();
+    workflow.decide(steps[2], Decision::Excluded).unwrap();
+    store.save_workflow(review, &workflow).unwrap();
+    let nothing = {
+        let (id, recording) = recorded("Nothing happened");
+        recording.finish(9).unwrap();
+        id
+    };
     let (interrupted, mut recording) = recorded("Book a dog park");
     let image = recording.save_image(b"png").unwrap();
     let action = Action::Checkpoint { label: None };
@@ -328,7 +434,7 @@ fn renders_in_light_and_dark() {
 
     type Show = fn(&mut Workspace, SessionId, &mut Window, &mut Context<Workspace>);
     let session: Show = |workspace, id, window, cx| workspace.show_session(id, window, cx);
-    let screens: [(&str, &Path, SessionId, Show); 8] = [
+    let screens: [(&str, &Path, SessionId, Show); 13] = [
         ("empty", empty.path(), draft, |_, _, _, _| {}),
         ("library", root.path(), draft, |_, _, _, _| {}),
         ("new", root.path(), draft, |workspace, _, window, cx| {
@@ -339,6 +445,11 @@ fn renders_in_light_and_dark() {
         ("reviewed", root.path(), reviewed, session),
         ("interrupted", root.path(), interrupted, session),
         ("damaged", root.path(), damaged, session),
+        ("review", root.path(), review, session),
+        ("review-fallback", root.path(), review, session),
+        ("review-tall", root.path(), review, session),
+        ("review-narrow", root.path(), review, session),
+        ("review-empty", root.path(), nothing, session),
     ];
     for (name, root, id, show) in screens {
         // "draft" shows setup without permissions, "setup" with them and a window chosen.
@@ -348,19 +459,19 @@ fn renders_in_light_and_dark() {
         } else {
             Vec::new()
         };
-        let height = if name == "draft" || is_setup {
-            1700.
-        } else if name == "interrupted" {
-            1000.
-        } else {
-            640.
+        let (width, height) = match name {
+            "draft" | "setup" => (960., 1700.),
+            "review" | "review-fallback" | "interrupted" => (1280., 800.),
+            "review-tall" => (1600., 1500.),
+            "review-narrow" => (600., 2600.),
+            _ => (960., 640.),
         };
         for (suffix, appearance) in [
             ("light", WindowAppearance::Light),
             ("dark", WindowAppearance::Dark),
         ] {
             let window = cx
-                .open_window(size(px(960.), px(height)), |window, cx| {
+                .open_window(size(px(width), px(height)), |window, cx| {
                     cx.new(|cx| {
                         let mut workspace = Workspace::new(services(root, mac.clone()), window, cx);
                         show(&mut workspace, id, window, cx);
@@ -378,6 +489,20 @@ fn renders_in_light_and_dark() {
                     };
                     let setup = view.read(cx).setup().unwrap().clone();
                     setup.update(cx, |setup, cx| setup.select(1, cx));
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+            if name == "review-fallback" {
+                cx.update_window(window.into(), |workspace, window, cx| {
+                    let workspace = workspace.downcast::<Workspace>().unwrap();
+                    let Screen::Session(view) = &workspace.read(cx).screen else {
+                        panic!("not opened");
+                    };
+                    let review = view.read(cx).review().unwrap().clone();
+                    review.update(cx, |review, cx| review.select_index(3, cx));
+                    let focus = review.read(cx).list_focus().clone();
+                    window.focus(&focus, cx);
                 })
                 .unwrap();
                 cx.run_until_parked();

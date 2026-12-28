@@ -1,19 +1,17 @@
-//! One opened demonstration.
+//! One opened demonstration: its setup until it is recorded, and its review afterwards.
 
 use std::sync::Arc;
 
-use demonstral_engine::{
-    Action, Event, Image, Incomplete, IncompleteCause, Interruption, LabelSource, NoImage,
-    SecureFieldCheck, SessionState, Target, role_name,
-};
+use demonstral_engine::{Incomplete, IncompleteCause, Interruption, SessionState};
 use demonstral_platform::AppWindow;
-use demonstral_storage::{LiveRecording, MissingAsset, Result, Session, SessionId};
+use demonstral_storage::{Error, LiveRecording, MissingAsset, Session, SessionId};
 use gpui::{
-    AnyElement, Context, Div, Entity, EventEmitter, Role, Task, Window, div, prelude::*, px, text,
+    AnyElement, Context, Div, Entity, EventEmitter, FontWeight, PromptButton, PromptLevel, Task,
+    Window, div, prelude::*, px, text,
 };
 
 use crate::{
-    library::recording_availability,
+    review::{Review, Saving},
     setup::{Setup, Started},
     system::Services,
     theme::{self, TOKENS},
@@ -21,7 +19,8 @@ use crate::{
 };
 
 pub enum SessionViewEvent {
-    Closed,
+    /// The user leaves, and every edit is saved or given up.
+    Closed(Next),
     /// The user started recording this session.
     Started {
         name: String,
@@ -30,11 +29,27 @@ pub enum SessionViewEvent {
     },
 }
 
+/// Where the user goes from here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Library,
+    New,
+}
+
+enum Content {
+    Loading,
+    Unreadable(Error),
+    /// Not recorded yet.
+    Setup(Box<Session>, Entity<Setup>),
+    Review(Entity<Review>),
+}
+
 pub struct SessionView {
-    /// `None` until loading finishes.
-    session: Option<Result<Session>>,
-    /// Present until recording starts.
-    setup: Option<Entity<Setup>>,
+    content: Content,
+    /// Whether what is incomplete about the recording is explained, or only named.
+    explains_problems: bool,
+    /// Present while leaving waits for edits to be saved.
+    leaving: Option<Task<()>>,
     _load: Task<()>,
 }
 
@@ -45,31 +60,16 @@ impl SessionView {
         let store = services.store.clone();
         let load = cx.background_spawn(async move { store.open(id) });
         Self {
-            session: None,
-            setup: None,
+            content: Content::Loading,
+            explains_problems: false,
+            leaving: None,
             _load: cx.spawn(async move |this, cx| {
                 let session = load.await;
                 this.update(cx, |this, cx| {
-                    if let Ok(session) = &session
-                        && let state @ (SessionState::Draft | SessionState::Ready) =
-                            session.summary.state
-                    {
-                        let is_ready = state == SessionState::Ready;
-                        let setup = cx.new(|cx| Setup::new(services, id, is_ready, cx));
-                        // The state is shown above it.
-                        cx.observe(&setup, |_, _, cx| cx.notify()).detach();
-                        let name = session.summary.name.clone();
-                        cx.subscribe(&setup, move |_, _, started: &Started, cx| {
-                            cx.emit(SessionViewEvent::Started {
-                                name: name.clone(),
-                                window: started.window.clone(),
-                                live: started.live.clone(),
-                            });
-                        })
-                        .detach();
-                        this.setup = Some(setup);
-                    }
-                    this.session = Some(session);
+                    this.content = match session {
+                        Ok(session) => Self::opened_session(services, session, cx),
+                        Err(error) => Content::Unreadable(error),
+                    };
                     cx.notify();
                 })
                 .ok();
@@ -77,50 +77,153 @@ impl SessionView {
         }
     }
 
-    fn session(&self, session: &Session, cx: &Context<Self>) -> Div {
-        let colors = theme::colors(cx);
+    fn opened_session(services: Services, session: Session, cx: &mut Context<Self>) -> Content {
+        let state = session.summary.state;
+        if !matches!(state, SessionState::Draft | SessionState::Ready) {
+            let review = cx.new(|cx| Review::new(services.store, session, cx));
+            // The header shows whether edits are saved.
+            cx.observe(&review, |_, _, cx| cx.notify()).detach();
+            return Content::Review(review);
+        }
+        let is_ready = state == SessionState::Ready;
+        let setup = cx.new(|cx| Setup::new(services, session.id, is_ready, cx));
+        // The state is shown above it.
+        cx.observe(&setup, |_, _, cx| cx.notify()).detach();
+        let name = session.summary.name.clone();
+        cx.subscribe(&setup, move |_, _, started: &Started, cx| {
+            cx.emit(SessionViewEvent::Started {
+                name: name.clone(),
+                window: started.window.clone(),
+                live: started.live.clone(),
+            });
+        })
+        .detach();
+        Content::Setup(Box::new(session), setup)
+    }
+
+    /// Whether this fills the window and scrolls by itself.
+    pub fn is_review(&self) -> bool {
+        matches!(self.content, Content::Review(_))
+    }
+
+    /// The review part of the screen, if there is a recording.
+    pub fn review(&self) -> Option<&Entity<Review>> {
+        match &self.content {
+            Content::Review(review) => Some(review),
+            _ => None,
+        }
+    }
+
+    /// Leaves once every edit is saved. If that fails, the user decides.
+    pub fn close(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
+        const LEAVE: usize = 1;
+        let Content::Review(review) = &self.content else {
+            cx.emit(SessionViewEvent::Closed(next));
+            return;
+        };
+        if self.leaving.is_some() {
+            return;
+        }
+        let review = review.clone();
+        if *review.read(cx).saving() == Saving::Saved {
+            cx.emit(SessionViewEvent::Closed(next));
+            return;
+        }
+        self.leaving = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut can_leave = false;
+            // Edits made while saving are saved too.
+            while !can_leave {
+                let save = review.update(cx, |review, cx| review.save(cx));
+                can_leave = save.await;
+                let has_failed =
+                    review.read_with(cx, |review, _| matches!(review.saving(), Saving::Failed(_)));
+                if has_failed {
+                    let answer = cx.update(|window, cx| {
+                        // macOS presses the first button for Return, so that is the harmless one.
+                        window.prompt(
+                            PromptLevel::Warning,
+                            "Leave without saving?",
+                            Some("Your latest changes could not be saved, and would be lost."),
+                            &[
+                                PromptButton::cancel("Stay"),
+                                PromptButton::new("Leave without saving"),
+                            ],
+                            cx,
+                        )
+                    });
+                    can_leave = match answer {
+                        Ok(answer) => answer.await == Ok(LEAVE),
+                        Err(_) => false,
+                    };
+                    break;
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.leaving = None;
+                if can_leave {
+                    cx.emit(SessionViewEvent::Closed(next));
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn back(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        ui::secondary_button(
+            "back",
+            "Back to library",
+            cx,
+            cx.listener(|this, _, window, cx| this.close(Next::Library, window, cx)),
+        )
+        .aria_keyshortcuts("Escape")
+        .debug_selector(|| "back".into())
+    }
+
+    /// The state, and when and how large the session was last saved.
+    fn details(&self, session: &Session, state: SessionState, cx: &Context<Self>) -> Div {
         let details = format!(
             "{} · {}",
             ui::format_time(session.modified),
             ui::format_size(session.size)
         );
-        let goal = session.workflow.goal.clone();
-        let state = match &self.setup {
-            Some(setup) if setup.read(cx).is_ready() => SessionState::Ready,
-            Some(_) => SessionState::Draft,
-            None => session.summary.state,
-        };
         div()
             .flex()
-            .flex_col()
-            .gap(px(24.))
+            .flex_wrap()
+            .gap_x(px(12.))
+            .child(text!(ui::state_label(state)))
+            .child(
+                div()
+                    .font_family(TOKENS.font.mono.family.clone())
+                    .text_color(theme::colors(cx).muted)
+                    .child(text!(details)),
+            )
+    }
+
+    fn setup_screen(
+        &self,
+        session: &Session,
+        setup: &Entity<Setup>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let state = if setup.read(cx).is_ready() {
+            SessionState::Ready
+        } else {
+            SessionState::Draft
+        };
+        let goal = match session.workflow.goal.clone() {
+            Some(goal) => div().child(text!(goal)),
+            None => div()
+                .text_color(theme::colors(cx).muted)
+                .child(text!("Not specified yet.")),
+        };
+        self.page(cx)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
                     .child(ui::heading("title", 1, session.summary.name.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_x(px(12.))
-                            .child(text!(ui::state_label(state)))
-                            .child(
-                                div()
-                                    .font_family(TOKENS.font.mono.family.clone())
-                                    .text_color(colors.muted)
-                                    .child(text!(details)),
-                            ),
-                    ),
-            )
-            .children(
-                problems(session)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (lead, message))| {
-                        ui::notice(("problem", index), lead, message, cx)
-                    }),
+                    .child(self.details(session, state, cx)),
             )
             .child(
                 div()
@@ -128,176 +231,151 @@ impl SessionView {
                     .flex_col()
                     .gap(px(8.))
                     .child(ui::heading("goal", 2, "Goal"))
-                    .child(match goal {
-                        Some(goal) => div().child(text!(goal)),
-                        None => div()
-                            .text_color(colors.muted)
-                            .child(text!("Not specified yet.")),
-                    }),
+                    .child(goal),
             )
-            .child(match &self.setup {
-                Some(setup) => setup.clone().into_any_element(),
-                None => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(ui::heading("steps", 2, "Steps"))
-                    .child(steps(session, cx))
-                    .into_any_element(),
-            })
+            .child(div().w_full().child(setup.clone()))
+            .into_any_element()
     }
-}
 
-fn steps(session: &Session, cx: &Context<SessionView>) -> AnyElement {
-    let colors = theme::colors(cx);
-    let steps = session.workflow.steps();
-    if steps.is_empty() {
-        return div()
-            .max_w(px(640.))
+    fn page(&self, cx: &Context<Self>) -> Div {
+        div()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .children(no_steps().into_iter().enumerate().map(|(index, line)| {
+            .items_start()
+            .gap(px(24.))
+            .child(self.back(cx))
+    }
+
+    fn review_screen(&self, review: &Entity<Review>, cx: &Context<Self>) -> AnyElement {
+        let colors = theme::colors(cx);
+        let session = review.read(cx).session();
+        let saving = review.read(cx).saving().clone();
+        let status = match &saving {
+            Saving::Saved => "All changes saved",
+            Saving::Waiting => "Saving…",
+            Saving::Failed(_) => "Not saved",
+        };
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .child(self.back(cx))
+            .child(
                 div()
-                    .when(index > 0, |line| line.text_color(colors.muted))
-                    .child(text!(id = ("empty", index), line))
-            }))
-            .into_any_element();
-    }
-    div()
-        .id("step-list")
-        .role(Role::List)
-        .aria_label("Steps")
-        .children(steps.iter().enumerate().map(|(index, step)| {
-            div()
-                .id(("step", index))
-                .role(Role::ListItem)
-                .debug_selector(move || format!("step-{index}"))
-                .flex()
-                .gap(px(16.))
-                .py(px(12.))
-                .border_t_1()
-                .border_color(colors.border)
-                .child(
-                    div()
-                        .flex_none()
-                        .font_family(TOKENS.font.mono.family.clone())
-                        .text_color(colors.muted)
-                        .child(text!(id = "id", step.id.to_string())),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(text!(id = "instruction", step.instruction.clone()))
-                        .children(
-                            step.source_events
-                                .iter()
-                                .filter_map(|id| {
-                                    let events = &session.journal.events;
-                                    let index = events.binary_search_by_key(id, |event| event.id);
-                                    Some(&events[index.ok()?])
-                                })
-                                .flat_map(observed)
-                                .enumerate()
-                                .map(|(index, line)| {
-                                    div()
-                                        .text_color(colors.muted)
-                                        .child(text!(id = ("observed", index), line))
-                                }),
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        ui::heading("title", 1, session.summary.name.clone())
+                            .text_size(px(TOKENS.type_size.subhead))
+                            .truncate(),
+                    )
+                    .child(
+                        self.details(session, session.summary.state, cx).child(
+                            div()
+                                .text_color(colors.muted)
+                                .child(text!(id = "saving", status)),
                         ),
-                )
-        }))
-        .into_any_element()
-}
-
-/// What was recorded for a step: when, where, the target and the evidence.
-fn observed(event: &Event) -> Vec<String> {
-    let time = format!("At {}", ui::format_duration(event.at_ms));
-    let Action::Click(click) = &event.action else {
-        return vec![time];
-    };
-    let title = click.window.title.as_deref().unwrap_or("Untitled window");
-    let mut lines = vec![format!("{time} in {}: {title}", click.window.app)];
-    match &click.target {
-        Target::Accessibility {
-            role,
-            label,
-            bounds,
-        } => {
-            let label = match label {
-                Some(label) => {
-                    let source = match label.source {
-                        LabelSource::Title => "title",
-                        LabelSource::Description => "description",
-                    };
-                    format!("“{}” (from its {source})", label.text)
-                }
-                None => "no label available".into(),
-            };
-            let bounds = match bounds {
-                Some(bounds) => format!(
-                    "{:.0} × {:.0} points at {:.0}, {:.0} from the window's top left",
-                    bounds.width, bounds.height, bounds.x, bounds.y
-                ),
-                None => "position unavailable".into(),
-            };
-            lines.push(format!(
-                "Target from macOS Accessibility: {}, {label}, {bounds}",
-                role_name(role)
-            ));
-        }
-        Target::Fallback {
-            at,
-            secure_field_check: SecureFieldCheck::Unavailable,
-        } => {
-            lines.push(format!(
-                "Fallback evidence: point {:.0}, {:.0} from the window's top left. This does \
-                 not identify the control.",
-                at.x, at.y
-            ));
-            lines.push("Secure-field check unavailable".into());
-        }
+                    ),
+            );
+        let not_saved = match saving {
+            Saving::Failed(error) => Some(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(
+                        ui::notice("not-saved", "Your latest changes are not saved", error, cx)
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(
+                        ui::secondary_button("save-again", "Try again", cx, {
+                            let review = review.clone();
+                            move |_, _, cx| {
+                                review.update(cx, |review, cx| review.save(cx)).detach();
+                            }
+                        })
+                        .debug_selector(|| "save-again".into()),
+                    ),
+            ),
+            _ => None,
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(header)
+            .children(not_saved)
+            .children(self.problems(session, cx))
+            .child(div().flex_1().min_h_0().child(review.clone()))
+            .into_any_element()
     }
-    lines.push(describe_image("Before", &click.before));
-    lines.push(describe_image("After", &click.after));
-    lines
-}
 
-/// The image itself is not shown yet.
-fn describe_image(name: &str, image: &Image) -> String {
-    let (screenshot, note) = match image {
-        Image::Unavailable(reason) => {
-            return format!("{name} image unavailable: {}", no_image(*reason));
+    /// Names what is incomplete about the recording, and explains it on request, so that it
+    /// does not take the space of the evidence.
+    fn problems(&self, session: &Session, cx: &Context<Self>) -> Option<Div> {
+        let problems = problems(session);
+        if problems.is_empty() {
+            return None;
         }
-        Image::Captured(screenshot) => (screenshot, ""),
-        Image::DidNotSettle(screenshot) => (
-            screenshot,
-            ". Did not settle: this may not be the final result",
-        ),
-    };
-    format!(
-        "{name} image saved as {}: {} × {} pixels, taken at {}{note}",
-        screenshot.asset,
-        screenshot.width,
-        screenshot.height,
-        ui::format_duration(screenshot.taken_until_ms),
-    )
-}
-
-fn no_image(reason: NoImage) -> &'static str {
-    match reason {
-        NoImage::NotSupported => "this version of Demonstral could not take screenshots",
-        NoImage::SystemTooOld => "screenshots of a single window need macOS 14.2 or later",
-        NoImage::Failed => "macOS did not provide a screenshot",
-        NoImage::Busy => "too many images were still being saved",
-        NoImage::NotInTime => "none was taken close enough to the click",
-        NoImage::NextInteraction => "the window was used again first",
-        NoImage::Paused => "recording paused or was suspended first",
-        NoImage::Stopped => "recording stopped first",
+        let leads: Vec<_> = problems.iter().map(|(lead, _)| *lead).collect();
+        let is_open = self.explains_problems;
+        let bar = div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .child(
+                div()
+                    .min_w_0()
+                    .font_weight(FontWeight::BOLD)
+                    .child(text!(id = "problems", format!("! {}", leads.join(" · ")))),
+            )
+            .child(
+                ui::secondary_button(
+                    "explain",
+                    if is_open {
+                        "Hide details"
+                    } else {
+                        "Show details"
+                    },
+                    cx,
+                    cx.listener(|this, _, _, cx| {
+                        this.explains_problems = !this.explains_problems;
+                        cx.notify();
+                    }),
+                )
+                .aria_expanded(is_open)
+                .debug_selector(|| "explain".into()),
+            );
+        let details = is_open.then(|| {
+            div()
+                .id("problem-details")
+                .max_h(px(240.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(
+                    problems
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (lead, message))| {
+                            ui::notice(("problem", index), lead, message, cx).flex_none()
+                        }),
+                )
+        });
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(bar)
+                .children(details),
+        )
     }
 }
 
@@ -320,17 +398,6 @@ fn describe_incomplete(part: &Incomplete) -> String {
         }
     };
     format!("{when}, because {cause}")
-}
-
-/// What to say when there are no steps, and what to do about it.
-fn no_steps() -> [String; 2] {
-    [
-        "This recording has no steps.".into(),
-        format!(
-            "There is nothing to review or export. {}",
-            recording_availability()
-        ),
-    ]
 }
 
 /// Everything about the recording that is incomplete, as a heading and an explanation.
@@ -386,37 +453,19 @@ fn describe_missing(asset: &MissingAsset) -> String {
 
 impl Render for SessionView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match &self.session {
-            None => div(),
-            Some(Ok(session)) => self.session(session, cx),
-            Some(Err(error)) => div()
-                .flex()
-                .flex_col()
-                .gap(px(24.))
+        match &self.content {
+            Content::Loading => self.page(cx).into_any_element(),
+            Content::Setup(session, setup) => self.setup_screen(session, setup, cx),
+            Content::Review(review) => self.review_screen(review, cx),
+            Content::Unreadable(error) => self
+                .page(cx)
                 .child(ui::heading("title", 1, "Can't open this demonstration"))
-                .child(ui::notice(
-                    "problem",
-                    "Nothing has been changed",
-                    error.to_string(),
-                    cx,
-                )),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(24.))
-            .child(
-                ui::secondary_button(
-                    "back",
-                    "Back to library",
-                    cx,
-                    cx.listener(|_, _, _, cx| cx.emit(SessionViewEvent::Closed)),
+                .child(
+                    ui::notice("problem", "Nothing has been changed", error.to_string(), cx)
+                        .w_full(),
                 )
-                .aria_keyshortcuts("Escape")
-                .debug_selector(|| "back".into()),
-            )
-            .child(content.w_full())
+                .into_any_element(),
+        }
     }
 }
 
@@ -424,11 +473,18 @@ impl Render for SessionView {
 impl SessionView {
     /// Whether the session could be opened, once loading has finished.
     pub fn opened(&self) -> Option<bool> {
-        self.session.as_ref().map(|session| session.is_ok())
+        match self.content {
+            Content::Loading => None,
+            Content::Unreadable(_) => Some(false),
+            Content::Setup(..) | Content::Review(_) => Some(true),
+        }
     }
 
     /// The setup part of the screen, if recording has not started.
     pub fn setup(&self) -> Option<&Entity<Setup>> {
-        self.setup.as_ref()
+        match &self.content {
+            Content::Setup(_, setup) => Some(setup),
+            _ => None,
+        }
     }
 }

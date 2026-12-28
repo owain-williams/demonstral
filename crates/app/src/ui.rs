@@ -217,6 +217,12 @@ pub fn format_duration(ms: u64) -> String {
     }
 }
 
+/// To a tenth of a second, such as "4:05.3", for telling apart what happened in quick
+/// succession.
+pub fn format_moment(ms: u64) -> String {
+    format!("{}.{}", format_duration(ms), ms % 1000 / 100)
+}
+
 pub fn window_title(window: &AppWindow) -> SharedString {
     let title = window.title.clone();
     title.unwrap_or_else(|| "Untitled window".into()).into()
@@ -247,6 +253,7 @@ mod tests {
         assert_eq!(format_duration(999), "0:00");
         assert_eq!(format_duration(245_000), "4:05");
         assert_eq!(format_duration(3_723_000), "1:02:03");
+        assert_eq!(format_moment(245_390), "4:05.3");
     }
 
     #[test]

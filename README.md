@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step. **Recording has only been tested with a stand-in for macOS. Other interactions, editing steps and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review and edit. **Recording has only been tested with a stand-in for macOS. Other interactions, redaction and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -69,7 +69,7 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 
 | Crate | Responsibility |
 |---|---|
-| `crates/model` | Editable workflow (goal and steps so far) and stable IDs |
+| `crates/model` | Editable workflow (goal, steps, approval gates and review decisions so far) and stable IDs |
 | `crates/policy` | Which apps and windows may be recorded, and when a recording must be suspended |
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
@@ -155,6 +155,21 @@ A click is saved, and counted under Steps, once its image from after is known. T
 
 Images are PNG files without metadata, and identical ones share a file. The journal has the time, window number, size in pixels, scale and position on screen for each use. **Screenshots can show anything that was in the window, including text you typed.** On macOS 14.0 and 14.1 there are no images, because those versions cannot leave out other windows.
 
+## Reviewing
+
+Opening a finished recording shows its steps on the left, the evidence of the selected step in the centre, and what you can edit on the right. In a window under 900 by 560 points they are stacked instead.
+
+- **Evidence:** the images from before and after, each with its time, or the reason why there is none; and the action, time, app, window and target. The target is outlined on the image from before, or on the one from after if that is the only one. Fallback evidence is marked as a point, not as a control.
+- **Text:** the goal, and for each step a title, instruction, rationale, expected outcome and observed outcome. Expected outcomes are labelled human-authored, and observed outcomes human-confirmed. Neither is ever filled in from the recording.
+- **Approval gate:** a name and an instruction for a point where an agent has to stop and ask.
+- **Decision:** every step starts as "Needs review", and can be marked reviewed or excluded. Editing a reviewed step returns it to "Needs review".
+
+Edits are saved shortly after you stop typing, and when you leave the screen or quit. If saving fails, the screen says so and leaving asks first. Editing never changes the journal of recorded events.
+
+**Screenshots and labels can contain confidential information, including text you typed.** Demonstral does not detect it, and cannot remove it from a recording yet, other than by deleting the whole demonstration.
+
+In the step list, Up, Down, Home and End select a step. With the evidence focused, Up, Down, Page Up and Page Down scroll it.
+
 ## Where sessions are kept
 
 Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sessions`, which only your macOS user can read:
@@ -162,7 +177,7 @@ Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sess
 | File | Content |
 |---|---|
 | `session.json` | Name, dates and state |
-| `workflow.json` | What you wrote: the goal and steps |
+| `workflow.json` | What you wrote and decided: the goal, and the text, approval gate and review decision of each step |
 | `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order |
 | `assets/` | Captured images, named by asset ID |
 
