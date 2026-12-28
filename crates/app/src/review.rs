@@ -10,10 +10,10 @@ use demonstral_engine::{Action, Event, Image, Screenshot, SessionState};
 use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Step, StepId};
 use demonstral_storage::{Session, SessionStore};
 use gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    ObjectFit, Pixels, RenderImage, Role, ScrollHandle, ScrollStrategy, SharedString, Stateful,
-    Subscription, Task, Toggled, UniformListScrollHandle, Window, actions, div, img, point,
-    prelude::*, px, relative, text, uniform_list,
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
+    KeyBinding, ObjectFit, Pixels, RenderImage, Role, ScrollHandle, ScrollStrategy, SharedString,
+    Stateful, StyledText, Subscription, Task, Toggled, UniformListScrollHandle, Window, actions,
+    div, img, point, prelude::*, px, relative, text, uniform_list,
 };
 
 use crate::{
@@ -797,7 +797,7 @@ impl Review {
             .flex()
             .flex_wrap()
             .gap_x(px(16.))
-            .children(facts.enumerate().map(|(index, (name, value))| {
+            .children(facts.enumerate().map(|(index, fact)| {
                 div()
                     .id(("fact", index))
                     .role(Role::ListItem)
@@ -815,9 +815,17 @@ impl Review {
                             .flex_none()
                             .w(px(84.))
                             .text_color(colors.muted)
-                            .child(text!(id = "name", name)),
+                            .child(text!(id = "name", fact.name)),
                     )
-                    .child(div().flex_1().min_w_0().child(text!(id = "value", value)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .when(fact.is_trace_data, |value| {
+                                value.font_family(TOKENS.font.mono.family.clone())
+                            })
+                            .child(text!(id = "value", fact.value)),
+                    )
             }));
         vec![
             (None, title.into_any_element()),
@@ -884,8 +892,8 @@ impl Review {
             Some(Mark::Point { .. }) => " Marked: the point that was clicked.",
             None => "",
         };
-        let caption = evidence::caption(image).unwrap_or_default();
-        let caption = format!("{}.{marked}", caption.trim_end_matches('.'));
+        let (caption, time) = evidence::caption(image).unwrap_or_default();
+        let caption = SharedString::from(caption + marked);
         let (width, height) = (screenshot.width as f32, screenshot.height as f32);
         // Never larger than it was on screen.
         let natural = px(width / screenshot.mapping.scale as f32);
@@ -913,9 +921,20 @@ impl Review {
             )
             .child(
                 div()
+                    .id((name, 2_usize))
+                    .role(Role::Label)
+                    .aria_label(caption.clone())
                     .text_size(px(TOKENS.type_size.caption))
                     .text_color(colors.muted)
-                    .child(text!(id = (name, 2_usize), caption)),
+                    .child(
+                        StyledText::new(caption)
+                            // Splits the text there: GPUI changes the font of whole runs only.
+                            .with_highlights([(time.clone(), HighlightStyle::default())])
+                            .with_font_family_overrides([(
+                                time,
+                                TOKENS.font.mono.family.clone().into(),
+                            )]),
+                    ),
             )
     }
 
@@ -991,7 +1010,7 @@ impl Review {
                             .justify_center()
                             .border_1()
                             .border_color(colors.muted)
-                            .rounded(px(4.))
+                            .rounded(px(TOKENS.radius.control))
                             .when(is_on, |mark| {
                                 mark.bg(colors.foreground)
                                     .text_color(colors.background)

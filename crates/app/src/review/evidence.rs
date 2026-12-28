@@ -1,6 +1,6 @@
 //! What was recorded for a step, in words and in pixels.
 
-use std::{io, sync::Arc};
+use std::{io, ops::Range, sync::Arc};
 
 use demonstral_engine::{
     Action, Event, Image, LabelSource, NoImage, Screenshot, SecureFieldCheck, Target, role_name,
@@ -11,22 +11,53 @@ use image::{Frame, ImageFormat};
 
 use crate::ui;
 
-/// What was observed, as names and values. Images are described separately.
-pub fn facts(event: &Event) -> Vec<(&'static str, String)> {
-    let time = ("Recorded at", ui::format_moment(event.at_ms));
+/// One thing that was observed.
+#[derive(Debug, PartialEq)]
+pub struct Fact {
+    pub name: &'static str,
+    pub value: String,
+    /// A time or coordinates, which the brand sets in its monospaced font.
+    pub is_trace_data: bool,
+}
+
+impl Fact {
+    fn text(name: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            name,
+            value: value.into(),
+            is_trace_data: false,
+        }
+    }
+
+    fn trace_data(name: &'static str, value: String) -> Self {
+        Self {
+            name,
+            value,
+            is_trace_data: true,
+        }
+    }
+}
+
+/// What was observed. Images are described separately.
+pub fn facts(event: &Event) -> Vec<Fact> {
+    let time = Fact::trace_data("Recorded at", ui::format_moment(event.at_ms));
     let click = match &event.action {
         Action::Checkpoint { label } => {
-            let label = label.clone().unwrap_or_else(|| "No label".into());
-            return vec![("Action", "Checkpoint".into()), time, ("Label", label)];
+            let label = label.as_deref().unwrap_or("No label");
+            return vec![
+                Fact::text("Action", "Checkpoint"),
+                time,
+                Fact::text("Label", label),
+            ];
         }
         Action::Click(click) => click,
     };
     let title = click.window.title.as_deref().unwrap_or("Untitled window");
     let mut facts = vec![
-        ("Action", "Click".into()),
+        Fact::text("Action", "Click"),
         time,
-        ("App", click.window.app.clone()),
-        ("Window", title.into()),
+        Fact::text("App", &*click.window.app),
+        Fact::text("Window", title),
     ];
     match &click.target {
         Target::Accessibility {
@@ -34,46 +65,46 @@ pub fn facts(event: &Event) -> Vec<(&'static str, String)> {
             label,
             bounds,
         } => {
-            facts.push(("Target", role_name(role)));
+            facts.push(Fact::text("Target", role_name(role)));
             facts.push(match label {
                 Some(label) => {
                     let source = match label.source {
                         LabelSource::Title => "title",
                         LabelSource::Description => "description",
                     };
-                    ("Label", format!("“{}” (from its {source})", label.text))
+                    Fact::text("Label", format!("“{}” (from its {source})", label.text))
                 }
-                None => ("Label", "Not available".into()),
+                None => Fact::text("Label", "Not available"),
             });
-            let position = match bounds {
-                Some(bounds) => format!(
-                    "{:.0} × {:.0} points at {:.0}, {:.0} in the window",
-                    bounds.width, bounds.height, bounds.x, bounds.y
+            facts.push(match bounds {
+                Some(bounds) => Fact::trace_data(
+                    "Position",
+                    format!(
+                        "{:.0} × {:.0} points at {:.0}, {:.0} in the window",
+                        bounds.width, bounds.height, bounds.x, bounds.y
+                    ),
                 ),
-                None => "Not available, so the target is not outlined".into(),
-            };
-            facts.push(("Position", position));
-            facts.push(("Source", "macOS Accessibility".into()));
+                None => Fact::text("Position", "Not available, so the target is not outlined"),
+            });
+            facts.push(Fact::text("Source", "macOS Accessibility"));
         }
         Target::Fallback {
             at,
             secure_field_check: SecureFieldCheck::Unavailable,
         } => {
-            facts.push(("Target", "Could not be identified".into()));
-            facts.push((
+            facts.push(Fact::text("Target", "Could not be identified"));
+            facts.push(Fact::trace_data(
                 "Position",
                 format!("Point {:.0}, {:.0} in the window", at.x, at.y),
             ));
-            facts.push((
+            facts.push(Fact::text(
                 "Source",
                 "Fallback evidence. The point shows where the click was, and does not identify \
-                 the control."
-                    .into(),
+                 the control.",
             ));
-            facts.push((
+            facts.push(Fact::text(
                 "Check",
-                "Secure-field check unavailable. Make sure that this was not a password field."
-                    .into(),
+                "Secure-field check unavailable. Make sure that this was not a password field.",
             ));
         }
     }
@@ -87,20 +118,24 @@ pub fn target(event: &Event) -> Option<&Target> {
     }
 }
 
-/// When a screenshot was taken, and whether it can be relied on.
-pub fn caption(image: &Image) -> Option<String> {
-    let taken = |screenshot: &Screenshot| {
-        let at = ui::format_moment(screenshot.taken_until_ms);
-        format!("Taken at {at}")
+/// When a screenshot was taken, and whether it can be relied on. Also returns where in the text
+/// the time is.
+pub fn caption(image: &Image) -> Option<(String, Range<usize>)> {
+    let (screenshot, warning) = match image {
+        Image::Captured(screenshot) => (screenshot, ""),
+        Image::DidNotSettle(screenshot) => (
+            screenshot,
+            " Did not settle: this may not be the final result.",
+        ),
+        Image::Unavailable(_) => return None,
     };
-    match image {
-        Image::Captured(screenshot) => Some(taken(screenshot)),
-        Image::DidNotSettle(screenshot) => Some(format!(
-            "{}. Did not settle: this may not be the final result.",
-            taken(screenshot)
-        )),
-        Image::Unavailable(_) => None,
-    }
+    let mut caption = String::from("Taken at ");
+    let start = caption.len();
+    caption.push_str(&ui::format_moment(screenshot.taken_until_ms));
+    let time = start..caption.len();
+    caption.push('.');
+    caption.push_str(warning);
+    Some((caption, time))
 }
 
 pub fn no_image(reason: NoImage) -> &'static str {
@@ -242,7 +277,57 @@ mod tests {
             ("Position", "Not available, so the target is not outlined"),
             ("Source", "macOS Accessibility"),
         ];
-        assert_eq!(facts, expected.map(|(name, value)| (name, value.into())));
+        let facts: Vec<_> = facts.iter().map(|fact| (fact.name, &*fact.value)).collect();
+        assert_eq!(facts, expected);
+    }
+
+    #[test]
+    fn times_and_coordinates_are_trace_data_and_words_are_not() {
+        let trace_data = |target| -> Vec<_> {
+            let facts = facts(&event(target)).into_iter();
+            let trace_data = facts.filter(|fact| fact.is_trace_data);
+            trace_data.map(|fact| (fact.name, fact.value)).collect()
+        };
+        let control = |bounds| Target::Accessibility {
+            role: "AXButton".into(),
+            label: None,
+            bounds,
+        };
+        let bounds = Bounds {
+            x: 60.,
+            y: 120.,
+            width: 80.,
+            height: 32.,
+        };
+        let time = ("Recorded at", "0:04.2".to_string());
+        let position = |text: &str| ("Position", text.to_string());
+        assert_eq!(
+            trace_data(control(Some(bounds))),
+            [
+                time.clone(),
+                position("80 × 32 points at 60, 120 in the window")
+            ]
+        );
+        assert_eq!(trace_data(control(None)), std::slice::from_ref(&time));
+        let fallback = Target::Fallback {
+            at: Point { x: 12., y: 40. },
+            secure_field_check: SecureFieldCheck::Unavailable,
+        };
+        assert_eq!(
+            trace_data(fallback),
+            [time, position("Point 12, 40 in the window")]
+        );
+    }
+
+    #[test]
+    fn a_caption_says_where_its_time_is() {
+        let shot = screenshot(4, 2);
+        let (text, time) = caption(&Image::Captured(shot)).unwrap();
+        assert_eq!((&*text, &text[time]), ("Taken at 0:04.0.", "0:04.0"));
+        let (text, time) = caption(&Image::DidNotSettle(shot)).unwrap();
+        assert!(text.starts_with("Taken at 0:04.0. Did not settle"));
+        assert_eq!(&text[time], "0:04.0");
+        assert_eq!(caption(&Image::Unavailable(NoImage::NotInTime)), None);
     }
 
     #[test]
@@ -251,8 +336,8 @@ mod tests {
             at: Point { x: 12.5, y: 40. },
             secure_field_check: SecureFieldCheck::Unavailable,
         }));
-        assert!(facts.iter().all(|(name, _)| *name != "Label"));
-        let value = |wanted| &facts.iter().find(|(name, _)| *name == wanted).unwrap().1;
+        assert!(facts.iter().all(|fact| fact.name != "Label"));
+        let value = |wanted| &facts.iter().find(|fact| fact.name == wanted).unwrap().value;
         assert_eq!(value("Target"), "Could not be identified");
         assert!(value("Source").starts_with("Fallback evidence"));
         assert!(value("Check").starts_with("Secure-field check unavailable"));
