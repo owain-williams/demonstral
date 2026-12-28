@@ -60,6 +60,24 @@ Open a draft in the library. Start the fixture with `./scripts/fixture`. To repe
 | RS-11 | The macOS screen recording indicator never appears while this screen is open | not yet verified | | | | |
 | RS-12 | Everything works using only the keyboard, with visible focus, and VoiceOver reads permission status, windows, the selected window and why Start is unavailable | not yet verified | | | | |
 
+## Recorder panel and lifecycle
+
+Open a draft, choose a Fixture window and press Start recording. This build records only timing, so Steps stays at 0. A session's `journal.jsonl` shows what was kept.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| RP-01 | Start opens the panel at the top right with "Recording", the chosen app and window title, elapsed time, active time, steps, Pause and Stop. Nothing pulses or blinks | not yet verified | | | | |
+| RP-02 | The panel stays above other apps while they are active, on other desktops and over a full-screen app, and can be moved by its title bar | not yet verified | | | | |
+| RP-03 | Pressing Pause, Resume or Stop in the panel while another app is active works on the first click and does not bring Demonstral's main window forward | not yet verified | | | | |
+| RP-04 | Pause changes the state to "Paused" at once. Active time stops, elapsed time goes on, and both go on after Resume | not yet verified | | | | |
+| RP-05 | After pausing, typing a made-up secret in the fixture and resuming, the session folder has one "paused" and one "resumed" record for that time and nothing of the secret | not yet verified | | | | |
+| RP-06 | Stop closes the panel, and the main window shows the session "In review" | not yet verified | | | | |
+| RP-07 | Closing the panel with its close button, closing the main window, and Command-Q each stop the recording. After reopening if needed, the session is "In review", not "Interrupted". Try it while recording and while paused | not yet verified | | | | |
+| RP-08 | After a force-quit during a recording, the session is "Interrupted", opens, and offers no way to continue. Recording does not start by itself | not yet verified | | | | |
+| RP-09 | After `chmod 500` on the session's folder during a recording, pressing Pause ends it: the panel says it stopped and why, and the session opens as "Interrupted". Undo with `chmod 700` | not yet verified | | | | |
+| RP-10 | The panel is readable in light and dark, and follows a change while it is open | not yet verified | | | | |
+| RP-11 | Pause, Resume and Stop work using only the keyboard in the main window, with visible focus, and VoiceOver reads the state, times and buttons there and in the panel | not yet verified | | | | |
+
 ## Fixture app
 
 Build and launch with `./scripts/fixture`. The controls are described in [`fixture/README.md`](../fixture/README.md).

@@ -3,6 +3,7 @@
 use std::time::SystemTime;
 
 use demonstral_engine::SessionState;
+use demonstral_platform::AppWindow;
 use gpui::{
     App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, Role, SharedString, Stateful, Window,
     div, point, prelude::*, px, relative, text,
@@ -174,6 +175,22 @@ pub fn format_time(time: SystemTime) -> String {
     )
 }
 
+/// Whole seconds, such as "4:05" or "1:02:03".
+pub fn format_duration(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+pub fn window_title(window: &AppWindow) -> SharedString {
+    let title = window.title.clone();
+    title.unwrap_or_else(|| "Untitled window".into()).into()
+}
+
 /// Decimal units, as Finder shows them.
 pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
@@ -197,6 +214,13 @@ pub fn count(number: usize, one: &str, many: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_are_readable() {
+        assert_eq!(format_duration(999), "0:00");
+        assert_eq!(format_duration(245_000), "4:05");
+        assert_eq!(format_duration(3_723_000), "1:02:03");
+    }
 
     #[test]
     fn sizes_are_readable() {

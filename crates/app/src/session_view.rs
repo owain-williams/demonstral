@@ -1,13 +1,17 @@
 //! One opened demonstration.
 
+use std::sync::Arc;
+
 use demonstral_engine::{Interruption, SessionState};
-use demonstral_storage::{MissingAsset, Result, Session, SessionId};
+use demonstral_platform::AppWindow;
+use demonstral_storage::{LiveRecording, MissingAsset, Result, Session, SessionId};
 use gpui::{
     AnyElement, Context, Div, Entity, EventEmitter, Role, Task, Window, div, prelude::*, px, text,
 };
 
 use crate::{
-    setup::Setup,
+    library::recording_availability,
+    setup::{Setup, Started},
     system::Services,
     theme::{self, TOKENS},
     ui,
@@ -15,6 +19,12 @@ use crate::{
 
 pub enum SessionViewEvent {
     Closed,
+    /// The user started recording this session.
+    Started {
+        name: String,
+        window: AppWindow,
+        live: Arc<LiveRecording>,
+    },
 }
 
 pub struct SessionView {
@@ -45,6 +55,15 @@ impl SessionView {
                         let setup = cx.new(|cx| Setup::new(services, id, is_ready, cx));
                         // The state is shown above it.
                         cx.observe(&setup, |_, _, cx| cx.notify()).detach();
+                        let name = session.summary.name.clone();
+                        cx.subscribe(&setup, move |_, _, started: &Started, cx| {
+                            cx.emit(SessionViewEvent::Started {
+                                name: name.clone(),
+                                window: started.window.clone(),
+                                live: started.live.clone(),
+                            });
+                        })
+                        .detach();
                         this.setup = Some(setup);
                     }
                     this.session = Some(session);
@@ -190,9 +209,10 @@ fn no_steps(events: usize) -> [String; 2] {
     }
     [
         "This recording has no steps.".into(),
-        "Nothing was recorded, so there is nothing to review or export. Create a new \
-         demonstration to try again."
-            .into(),
+        format!(
+            "There is nothing to review or export. {}",
+            recording_availability()
+        ),
     ]
 }
 
@@ -201,7 +221,9 @@ fn problems(session: &Session) -> Vec<(&'static str, String)> {
     let mut problems = Vec::new();
     if let Some(cause) = session.summary.interruption {
         let cause = match cause {
-            Interruption::UnexpectedExit => "Demonstral closed before the recording was stopped.",
+            Interruption::UnexpectedExit => {
+                "Demonstral closed, or could no longer save, before the recording was stopped."
+            }
             Interruption::StorageFailure => {
                 "The recording stopped because it could not be saved. Check that the disk has \
                  free space."

@@ -1,7 +1,8 @@
 //! Platform adapter: the only crate allowed to contain macOS capture code.
 //!
-//! No capture is implemented yet. The adapter says so explicitly, so that the app
-//! never implies otherwise. What is here serves the setup screen: it reads permission
+//! No capture is implemented yet, so a recording keeps only its timing. The adapter says
+//! so explicitly, so that the app never implies otherwise. What is here serves the setup
+//! screen: it reads permission
 //! status and the window list, and draws an outline. None of it observes input or reads
 //! a window's pixels.
 
@@ -13,7 +14,7 @@ pub use outline::Outline;
 pub use permissions::{Permission, is_granted, request};
 pub use windows::{AppWindow, Frame, Window, app_windows, on_screen_windows};
 
-/// Whether this build can record.
+/// Whether this build can capture what the user does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureSupport {
     /// This build contains no capture code.
