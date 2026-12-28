@@ -195,6 +195,18 @@ impl<S: Source> Group<S> {
             .flatten()
             .filter(|id| !self.watches.iter().any(|watch| watch.id == *id));
         let is_moving = last.is_some_and(|last| last != watch.id);
+        // The last window can have closed since the windows were listed, which is what made this
+        // one active. Once this one counts as the last, nobody would notice.
+        if is_moving
+            && surroundings.risk().is_none()
+            && let Some(id) = last
+            && let Some(left) = self.watches.iter().find(|watch| watch.id == id)
+            && left.has_closed()
+        {
+            self.selection.forget_active(id);
+            surroundings.window_exists = false;
+            return (Checked::refused(surroundings), false);
+        }
         let active = surroundings.risk().is_none().then(|| {
             self.selection.set_active(watch.id);
             ActiveWindow {
@@ -575,6 +587,35 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(active(&mut group), Err(R::WindowClosed));
         }
+    }
+
+    #[test]
+    fn closing_the_window_in_use_during_a_check_is_not_taken_for_a_move() {
+        for is_identified in [true, false] {
+            let mut group = two(APP);
+            // Closing window 1 makes the one beside it active, after the windows were listed.
+            use_window(&group, 2, APP);
+            group.watches[0].source.closes_during_check.set(Some(1));
+            if !is_identified {
+                group.watches[0].window = None;
+            }
+            let (checked, _) = group.check_once();
+            assert_eq!(result(checked), Err(R::WindowClosed));
+            assert_eq!(group.selection.active(), None);
+            assert_eq!(
+                active(&mut group),
+                Ok(2),
+                "only the user resumes after that"
+            );
+        }
+    }
+
+    #[test]
+    fn leaving_a_window_that_is_minimised_meanwhile_is_a_move() {
+        let mut group = two(APP);
+        use_window(&group, 2, APP);
+        each(&group, |fake| fake.minimise(1));
+        assert_eq!(active(&mut group), Ok(2));
     }
 
     #[test]

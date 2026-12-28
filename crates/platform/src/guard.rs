@@ -390,6 +390,14 @@ impl<S: Source> Watch<S> {
         })
     }
 
+    /// Whether the window has closed by now, even if a window list from a moment ago has it.
+    fn has_closed(&self) -> bool {
+        let is_gone = |window| self.source.is_gone(window);
+        self.window.as_ref().is_some_and(is_gone)
+            || self.selected(&self.source.on_screen_windows()).is_none()
+                && !self.exists_off_screen()
+    }
+
     /// Whose window is active within the selected app.
     fn active(&self) -> Result<WindowOwnership, Refused> {
         let focused = match self.source.focused_window() {
@@ -648,7 +656,7 @@ mod tests {
         pub is_ordinary: Cell<bool>,
         /// Closes this window as soon as the app is next asked for its windows, or for the
         /// one that has focus.
-        closes_during_check: Cell<Option<u32>>,
+        pub closes_during_check: Cell<Option<u32>>,
         pub focused_secure: Cell<Secure>,
         pub focused_element: Cell<Result<u32, AXError>>,
         pub app_at: Cell<Result<i32, AXError>>,
