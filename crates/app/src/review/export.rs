@@ -36,7 +36,9 @@ pub struct Export {
     confirmation_focus: FocusHandle,
     button_focus: FocusHandle,
     reveal_focus: FocusHandle,
-    scroll: ScrollHandle,
+    pub(super) toggle_focus: FocusHandle,
+    pub(super) guide_focus: FocusHandle,
+    pub(super) scroll: ScrollHandle,
 }
 
 enum Status {
@@ -74,6 +76,8 @@ impl Export {
             confirmation_focus: cx.focus_handle().tab_stop(true),
             button_focus: cx.focus_handle().tab_stop(true),
             reveal_focus: cx.focus_handle().tab_stop(true),
+            toggle_focus: cx.focus_handle().tab_stop(true),
+            guide_focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
         }
     }
@@ -112,13 +116,20 @@ impl Review {
         self.draft = None;
         self.text_edit = None;
         self.export.is_open = true;
+        self.open_written_details();
         window.focus(&self.export.focus, cx);
-        self.prepare_preview(Duration::ZERO, cx);
+        // A draft that is open is still up to date.
+        if self.can_preview() {
+            self.prepare_preview(Duration::ZERO, cx);
+        }
+        cx.notify();
     }
 
     fn close_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.export.is_open = false;
-        self.clear_preview(cx);
+        if self.can_preview() {
+            self.clear_preview(cx);
+        }
         window.focus(&self.list_focus, cx);
         cx.notify();
     }
@@ -220,8 +231,12 @@ impl Review {
             Err(Error::Cancelled) => return Status::Cancelled,
             Err(error) => {
                 // Something may have changed on disk, and the preview has to say so too.
-                this.update(cx, |this, cx| this.prepare_preview(Duration::ZERO, cx))
-                    .ok();
+                this.update(cx, |this, cx| {
+                    if this.export.is_open && this.can_preview() {
+                        this.prepare_preview(Duration::ZERO, cx);
+                    }
+                })
+                .ok();
                 return failed(error);
             }
         };
@@ -316,18 +331,6 @@ impl Review {
         .detach();
     }
 
-    /// How many things have to be decided or corrected before there can be a bundle.
-    fn unresolved_items(&self) -> usize {
-        let workflow = &self.session.workflow;
-        let remaining = workflow.remaining().into_iter();
-        let remaining = remaining.map(|requirement| match requirement {
-            Requirement::Decisions => workflow.undecided().count(),
-            _ => 1,
-        });
-        let is_invalid = matches!(self.export.preview, Previewing::Failed(..));
-        remaining.sum::<usize>() + usize::from(is_invalid)
-    }
-
     /// The apps that the exported events name, in the order they were used.
     fn exported_apps(&self) -> Vec<&str> {
         let mut apps = Vec::new();
@@ -371,8 +374,9 @@ impl Review {
             (None, self.export_title(cx).into_any_element()),
             (None, self.requirements(cx).into_any_element()),
             self.goal(cx),
-            (None, self.export_contents(cx).into_any_element()),
         ];
+        parts.extend(self.details_parts(cx));
+        parts.push((None, self.export_contents(cx).into_any_element()));
         parts.extend(self.preview_parts(window, cx));
         parts.extend([self.confirmation(cx), self.export_button(cx)]);
         parts.extend(self.export_result(cx));
@@ -523,7 +527,7 @@ impl Review {
                 (steps, workflow.steps().len() - steps, gated.count(), None)
             }
         };
-        let unresolved = self.unresolved_items();
+        let unresolved = workflow.unresolved_items();
         let apps = match self.exported_apps() {
             apps if apps.is_empty() => "none".into(),
             apps => apps.join(", "),
@@ -545,10 +549,7 @@ impl Review {
             ),
             (
                 "unresolved",
-                match unresolved {
-                    0 => "Unresolved items: 0".into(),
-                    _ => format!("Unresolved items: {unresolved}. Export needs this to be 0."),
-                },
+                format!("Unresolved items: {unresolved}. These are the unresolved questions."),
             ),
             ("gates", format!("Approval gates: {gates}")),
             ("apps", format!("App names: {apps}")),
@@ -593,8 +594,8 @@ impl Review {
     }
 
     fn confirmation(&self, cx: &Context<Self>) -> Part {
-        const LABEL: &str = "I checked the goal, the app names, and the text and images of every \
-                             included step. They may be shared.";
+        const LABEL: &str = "I checked the goal, the workflow details, the app names, and the \
+                             text and images of every included step. They may be shared.";
         let remaining = self.session.workflow.remaining();
         let is_confirmed = !remaining.contains(&Requirement::Confirmation);
         let can_change = remaining.iter().all(|r| *r == Requirement::Confirmation);

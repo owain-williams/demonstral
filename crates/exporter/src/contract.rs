@@ -68,7 +68,7 @@ pub struct Counts {
     pub excluded_steps: usize,
     pub approval_gates: usize,
     pub screenshots: usize,
-    /// Always 0: nothing is exported while anything has to be decided or corrected.
+    /// The questions the author left open.
     pub unresolved_items: usize,
 }
 
@@ -119,8 +119,19 @@ pub struct Workflow {
     pub revision: u32,
     pub notices: Notices,
     pub goal: Statement,
+    /// `None` here and in the lists below stands for what the author did not specify.
+    pub trigger: Option<Statement>,
+    pub prerequisites: Option<Vec<Statement>>,
+    pub assumptions: Option<Vec<Statement>>,
+    pub required_permissions: Option<Vec<Statement>>,
     pub excluded_steps: usize,
     pub steps: Vec<Step>,
+    pub success_criterion: Option<Statement>,
+    pub manual_verification: Option<Vec<Statement>>,
+    pub unresolved_questions: Option<Vec<Statement>>,
+    /// Those the author knows of.
+    pub known_limitations: Option<Vec<Statement>>,
+    /// Those of the recording, as found by Demonstral.
     pub limitations: Vec<String>,
 }
 
@@ -150,7 +161,18 @@ pub struct Step {
     /// Written by a person. Never evidence that it happened.
     pub expected_outcome: Option<Statement>,
     pub observed_outcome: Option<Statement>,
+    pub branch_notes: Vec<BranchNote>,
     pub limitations: Vec<String>,
+}
+
+/// What a person says to do or expect in a case that is not part of the recording.
+#[derive(Serialize)]
+pub struct BranchNote {
+    pub condition: String,
+    pub outcome: String,
+    pub source: &'static str,
+    /// Always false.
+    pub observed: bool,
 }
 
 #[derive(Serialize)]

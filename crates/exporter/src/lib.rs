@@ -30,7 +30,7 @@ use std::{
 };
 
 use demonstral_model::{EventId, Requirement, StepId};
-use demonstral_storage::{Asset, CleanImage, SessionId, SessionStore};
+use demonstral_storage::{Asset, CleanImage, Session, SessionId, SessionStore};
 
 use build::Built;
 use check::Contents;
@@ -202,9 +202,32 @@ impl Preview {
         if remaining.iter().any(|r| *r != Requirement::Confirmation) {
             return Err(Error::Remaining(remaining));
         }
-        let files = Files::new(None, is_cancelled);
-        let built = build::write(store, &session, SystemTime::UNIX_EPOCH, files)?;
+        let built = Self::build(store, &session, is_cancelled)?;
         Contents::read(&built)?.check()?;
+        Ok(Self::of(built))
+    }
+
+    /// The same before the review is complete. Fails where an export would because something
+    /// cannot be read, but is not checked otherwise: what is still to be done can make it invalid.
+    pub fn draft(
+        store: &SessionStore,
+        id: SessionId,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let session = store.open(id).map_err(Error::Session)?;
+        Ok(Self::of(Self::build(store, &session, is_cancelled)?))
+    }
+
+    fn build(
+        store: &SessionStore,
+        session: &Session,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Built> {
+        let files = Files::new(None, is_cancelled);
+        build::write(store, session, SystemTime::UNIX_EPOCH, files)
+    }
+
+    fn of(built: Built) -> Self {
         let Built {
             workflow_id,
             revision,
@@ -214,14 +237,14 @@ impl Preview {
             files,
             ..
         } = built;
-        Ok(Self {
+        Self {
             id: workflow_id,
             revision,
             counts,
             guide,
             images,
             files,
-        })
+        }
     }
 
     pub fn revision(&self) -> u32 {

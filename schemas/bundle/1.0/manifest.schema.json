@@ -98,8 +98,9 @@
           "minimum": 0
         },
         "unresolvedItems": {
-          "description": "There is no bundle while anything has to be decided or corrected.",
-          "const": 0
+          "description": "How many unresolved questions the workflow has.",
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [

@@ -13,11 +13,14 @@ use std::{
 use demonstral_exporter::{Preview, PreviewImage};
 use demonstral_model::Requirement;
 use gpui::{
-    AnyElement, App, Context, Div, ObjectFit, Role, SharedString, Stateful, Task, Window, div, img,
-    prelude::*, px, text,
+    AnyElement, App, Context, Div, ObjectFit, Pixels, Role, SharedString, Stateful, Task, Window,
+    div, img, prelude::*, px, text,
 };
 
-use super::{Part, Picture, Review, SAVE_DELAY, drop_picture, evidence, mono};
+use super::{
+    PageDown, PageUp, Part, Picture, Review, SAVE_DELAY, ScrollDown, ScrollUp, drop_picture,
+    evidence, mono, scroll_by,
+};
 use crate::{
     theme::{self, TOKENS},
     ui,
@@ -49,7 +52,7 @@ impl Drop for Cancel {
 }
 
 pub enum Previewing {
-    /// Other things have to be done first.
+    /// Other things have to be done first, and the user has not asked for a draft.
     Later,
     /// For this revision.
     Preparing(
@@ -97,15 +100,34 @@ impl Review {
         }
     }
 
-    /// Prepares the preview again unless it is of the current revision.
+    /// Lets go of a preview that is not of the current revision, and prepares another one if the
+    /// export needs it. A draft is shown again only if the user asks for it.
     pub(super) fn update_preview(&mut self, cx: &mut Context<Self>) {
-        if self.export.preview.revision() != Some(self.session.workflow.revision()) {
+        if self.export.preview.revision() == Some(self.session.workflow.revision()) {
+            return;
+        }
+        self.clear_preview(cx);
+        if self.export.is_open() && self.can_preview() {
             self.prepare_preview(SAVE_DELAY, cx);
         }
     }
 
-    /// Whether everything is done that comes before looking at the preview.
-    fn can_preview(&self) -> bool {
+    /// Shows what an export would write now, although the review is not complete, or hides it.
+    /// Once it is complete, the preview is always there.
+    pub fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        if self.can_preview() {
+            return;
+        }
+        if self.export.preview.revision().is_some() {
+            self.clear_preview(cx);
+            cx.notify();
+        } else {
+            self.prepare_preview(Duration::ZERO, cx);
+        }
+    }
+
+    /// Whether everything is done that comes before looking at the final preview.
+    pub(super) fn can_preview(&self) -> bool {
         let remaining = self.session.workflow.remaining();
         remaining.iter().all(|r| *r == Requirement::Confirmation)
     }
@@ -113,9 +135,7 @@ impl Review {
     pub(super) fn prepare_preview(&mut self, delay: Duration, cx: &mut Context<Self>) {
         self.clear_preview(cx);
         cx.notify();
-        if !self.export.is_open() || !self.can_preview() {
-            return;
-        }
+        let is_draft = !self.can_preview();
         let cancel = Cancel::default();
         let is_cancelled = cancel.check();
         let task = cx.spawn(async move |this, cx| {
@@ -127,7 +147,13 @@ impl Review {
             };
             let prepared = if save.await {
                 let prepare = cx.background_spawn(async move {
-                    saver.while_not_writing(|store, id| Preview::new(store, id, &is_cancelled))
+                    saver.while_not_writing(|store, id| {
+                        if is_draft {
+                            Preview::draft(store, id, &is_cancelled)
+                        } else {
+                            Preview::new(store, id, &is_cancelled)
+                        }
+                    })
                 });
                 prepare.await.map_err(|error| error.to_string())
             } else {
@@ -224,31 +250,51 @@ impl Review {
                 "The guide, workflow.md, exactly as it will be exported, with the final images. It \
                  is shown as plain text, and nothing is loaded from the network."
             )));
+        let is_draft = !self.can_preview();
+        let is_hidden = matches!(self.export.preview, Previewing::Later);
+        let toggle = is_draft.then(|| {
+            let label = if is_hidden {
+                "Show Markdown preview"
+            } else {
+                "Hide Markdown preview"
+            };
+            let toggle = cx.listener(|this: &mut Self, _, _, cx| this.toggle_preview(cx));
+            let button = ui::secondary_button("toggle-preview", label, cx, toggle)
+                .track_focus(&self.export.toggle_focus)
+                .self_start()
+                .debug_selector(|| "toggle-preview".into());
+            let about = "The review is not complete, so this is a draft.";
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .when(!is_hidden, |part| part.child(text!(id = "draft", about)))
+                .child(button)
+                .into_any_element()
+        });
+        let toggle_focus = is_draft.then(|| self.export.toggle_focus.clone());
         let status = |selector: &'static str, message: &'static str| {
             div()
                 .debug_selector(move || selector.into())
                 .child(text!(id = selector, message))
                 .into_any_element()
         };
+        let mut parts = Vec::new();
         let shown = match &self.export.preview {
             Previewing::Later => {
-                let later =
-                    "The preview appears once there is a goal and every step has a decision.";
-                return vec![(
-                    None,
-                    intro
-                        .child(status("preview-later", later))
-                        .into_any_element(),
-                )];
+                let later = "The final preview appears once there is a goal and every step has a \
+                             decision. Until then you can look at a draft.";
+                let intro = intro.child(status("preview-later", later));
+                parts.push((None, intro.into_any_element()));
+                parts.extend(toggle.map(|toggle| (toggle_focus, toggle)));
+                return parts;
             }
             Previewing::Preparing(..) => {
                 let preparing = "Preparing and checking the bundle…";
-                return vec![(
-                    None,
-                    intro
-                        .child(status("preview-preparing", preparing))
-                        .into_any_element(),
-                )];
+                let intro = intro.child(status("preview-preparing", preparing));
+                parts.push((None, intro.into_any_element()));
+                parts.extend(toggle.map(|toggle| (toggle_focus, toggle)));
+                return parts;
             }
             Previewing::Failed(_, error) => {
                 let check = cx.listener(|this, _, _, cx| this.prepare_preview(Duration::ZERO, cx));
@@ -265,10 +311,10 @@ impl Review {
                 let element = intro
                     .child(notice.debug_selector(|| "preview-problem".into()))
                     .child(again);
-                return vec![(
-                    Some(self.export.next_focus.clone()),
-                    element.into_any_element(),
-                )];
+                let focus = Some(self.export.next_focus.clone());
+                parts.push((focus, element.into_any_element()));
+                parts.extend(toggle.map(|toggle| (toggle_focus, toggle)));
+                return parts;
             }
             Previewing::Ready(shown) => shown,
         };
@@ -313,16 +359,42 @@ impl Review {
         } else {
             &export.next_focus
         };
-        vec![
-            (None, intro.into_any_element()),
+        parts.push((None, intro.into_any_element()));
+        parts.extend(toggle.map(|toggle| (toggle_focus, toggle)));
+        parts.extend([
             (Some(focus.clone()), navigation.into_any_element()),
-            (None, page(shown, cx).into_any_element()),
-        ]
+            // Following its focus would jump to its top on every click in it.
+            (None, self.guide_page(shown, cx).into_any_element()),
+        ]);
+        parts
+    }
+
+    /// The part of the guide on screen, with what scrolls the screen while it has the focus.
+    fn guide_page(&self, shown: &Shown, cx: &Context<Self>) -> Stateful<Div> {
+        const LINE: Pixels = px(48.);
+        let link = theme::colors(cx).link;
+        let page = |this: &Self| this.export.scroll.bounds().size.height * 0.8;
+        page_content(shown, cx)
+            .key_context("Preview")
+            .track_focus(&self.export.guide_focus)
+            .focus(move |style| style.border_color(link))
+            .on_action(cx.listener(|this, _: &ScrollUp, _, cx| {
+                scroll_by(&this.export.scroll, LINE, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ScrollDown, _, cx| {
+                scroll_by(&this.export.scroll, -LINE, cx);
+            }))
+            .on_action(cx.listener(move |this, _: &PageUp, _, cx| {
+                scroll_by(&this.export.scroll, page(this), cx);
+            }))
+            .on_action(cx.listener(move |this, _: &PageDown, _, cx| {
+                scroll_by(&this.export.scroll, -page(this), cx);
+            }))
     }
 }
 
 /// The part of the guide on screen, line by line, with each image below the line that shows it.
-fn page(shown: &Shown, cx: &App) -> Stateful<Div> {
+fn page_content(shown: &Shown, cx: &App) -> Stateful<Div> {
     let colors = theme::colors(cx);
     let guide = &shown.preview.guide()[shown.part];
     let lines = guide.markdown.lines().enumerate().map(|(index, line)| {
@@ -335,7 +407,7 @@ fn page(shown: &Shown, cx: &App) -> Stateful<Div> {
     div()
         .id("guide")
         .role(Role::Group)
-        .aria_label(format!("Preview of {}", guide.name))
+        .aria_label(format!("Preview of {}, read-only", guide.name))
         .debug_selector(|| "guide".into())
         .p(px(16.))
         .bg(colors.surface)

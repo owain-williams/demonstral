@@ -272,6 +272,13 @@ impl Contents {
                 counts["approvalGates"] == gates.count(),
             ),
             (
+                "the number of unresolved items",
+                counts["unresolvedItems"]
+                    == workflow["unresolvedQuestions"]
+                        .as_array()
+                        .map_or(0, Vec::len),
+            ),
+            (
                 "the number of screenshots",
                 counts["screenshots"] == images.count(),
             ),

@@ -15,9 +15,9 @@ use serde::Serialize;
 use crate::{
     Error, Moment, PreviewImage, Result,
     contract::{
-        self, Action, Counts, Event, Evidence, FileEntry, GATE_RULE, Gate, Generator, Image,
-        Incomplete, Manifest, NO_PERMISSION, Notices, Pause, Recording, Review, SCHEMA_VERSION,
-        Screenshot, Statement, Step, Target, Text, Timing, UNTRUSTED, Workflow,
+        self, Action, BranchNote, Counts, Event, Evidence, FileEntry, GATE_RULE, Gate, Generator,
+        Image, Incomplete, Manifest, NO_PERMISSION, Notices, Pause, Recording, Review,
+        SCHEMA_VERSION, Screenshot, Statement, Step, Target, Text, Timing, UNTRUSTED, Workflow,
     },
     files::Files,
     markdown::{self, Section},
@@ -35,8 +35,7 @@ const NOTICES: Notices = Notices {
 };
 /// True of every bundle that this version writes.
 const ALWAYS: [&str; 2] = [
-    "Trigger, prerequisites, input parameters, alternative outcomes, success criterion and \
-     unresolved questions are unspecified, because this version of Demonstral cannot state them.",
+    "Input parameters are unspecified, because this version of Demonstral cannot state them.",
     "Only single clicks with the main mouse button are recorded. Typing, scrolling, dragging and \
      other actions can be missing.",
 ];
@@ -83,9 +82,10 @@ pub fn write(
             .count(),
         approval_gates: steps.iter().filter(|step| step.approval_required).count(),
         screenshots: images.len(),
-        unresolved_items: 0,
+        unresolved_items: session.workflow.unresolved_items(),
     };
     let goal = session.workflow.goal.clone().unwrap_or_default();
+    let details = session.workflow.details();
     let workflow = Workflow {
         schema_version: SCHEMA_VERSION,
         id: session.id,
@@ -95,8 +95,16 @@ pub fn write(
             text: goal,
             source: HUMAN,
         },
+        trigger: statement(&details.trigger, HUMAN),
+        prerequisites: statements(&details.prerequisites),
+        assumptions: statements(&details.assumptions),
+        required_permissions: statements(&details.permissions),
         excluded_steps: counts.excluded_steps,
         steps,
+        success_criterion: statement(&details.success_criterion, HUMAN),
+        manual_verification: statements(&details.verification),
+        unresolved_questions: statements(&details.questions),
+        known_limitations: statements(&details.limitations),
         limitations: limitations(session),
     };
     let workflow_json = json(&workflow)?;
@@ -231,6 +239,16 @@ fn step(
         evidence,
         expected_outcome: statement(&authored.expected_outcome, HUMAN),
         observed_outcome: statement(&authored.observed_outcome, CONFIRMED),
+        branch_notes: authored
+            .branch_notes
+            .iter()
+            .map(|note| BranchNote {
+                condition: note.condition.clone(),
+                outcome: note.outcome.clone(),
+                source: HUMAN,
+                observed: false,
+            })
+            .collect(),
         limitations,
     })
 }
@@ -244,6 +262,15 @@ fn find_event(session: &Session, id: model::EventId) -> Option<&engine::Event> {
 fn statement(text: &Option<String>, source: &'static str) -> Option<Statement> {
     let text = text.clone()?;
     Some(Statement { text, source })
+}
+
+/// `None` if there are none, because that means the author did not specify any.
+fn statements(texts: &[String]) -> Option<Vec<Statement>> {
+    let statements = texts.iter().map(|text| Statement {
+        text: text.clone(),
+        source: HUMAN,
+    });
+    (!texts.is_empty()).then(|| statements.collect())
 }
 
 /// The screenshots that are in the bundle so far.

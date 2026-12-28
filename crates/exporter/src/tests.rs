@@ -15,7 +15,7 @@ use demonstral_engine::{
     Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck, SessionAction,
     SessionState, Shot, Target, WindowContext,
 };
-use demonstral_model::{ApprovalGate, Decision, Workflow};
+use demonstral_model::{ApprovalGate, BranchNote, Decision, Details, Workflow};
 use demonstral_storage::Recording;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -69,6 +69,11 @@ impl Fixture {
         Preview::new(&self.store, self.id, &|| false)
     }
 
+    /// Which can be had before the review is complete.
+    fn draft(&self) -> Result<Preview> {
+        Preview::draft(&self.store, self.id, &|| false)
+    }
+
     fn export(&self, name: &str) -> Result<PathBuf> {
         self.export_over(name, Existing::Keep, &|| false)
     }
@@ -116,6 +121,11 @@ impl Fixture {
         names.sort();
         names
     }
+}
+
+fn guide(preview: &Preview) -> String {
+    let parts = preview.guide().iter();
+    parts.map(|part| &*part.markdown).collect()
 }
 
 fn time() -> SystemTime {
@@ -317,6 +327,11 @@ fn assert_sound(bundle: &Path) {
     assert_eq!(links, screenshots);
     assert_eq!(manifest["counts"]["screenshots"], screenshots.len());
     assert_eq!(manifest["counts"]["steps"], steps.len());
+    let questions = workflow["unresolvedQuestions"].as_array();
+    assert_eq!(
+        manifest["counts"]["unresolvedItems"],
+        questions.map_or(0, Vec::len)
+    );
     let by_step = |key: &str| {
         let ids = steps.iter().flat_map(|step| step[key].as_array().unwrap());
         ids.cloned().collect::<Vec<_>>()
@@ -479,6 +494,111 @@ fn unknown_and_missing_things_are_named() {
     ] {
         assert!(markdown.contains(part), "{part}");
     }
+}
+
+const DETAILS: [(&str, &str); 8] = [
+    ("trigger", "Trigger and context"),
+    ("prerequisites", "Prerequisite"),
+    ("assumptions", "App and version assumption"),
+    ("requiredPermissions", "Required permission"),
+    ("successCriterion", "Final success criterion"),
+    ("manualVerification", "Manual verification"),
+    ("unresolvedQuestions", "Unresolved question"),
+    ("knownLimitations", "Known limitation"),
+];
+
+#[test]
+fn details_the_author_left_empty_are_unspecified() {
+    let fixture = five_steps();
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    let (workflow, markdown) = (json(&bundle, "workflow.json"), markdown(&bundle));
+    for (key, name) in DETAILS {
+        assert_eq!(workflow[key], Value::Null, "{key}");
+        let line = format!("\n- **{name} (human-authored):** Unspecified.\n");
+        assert!(markdown.contains(&line), "{name}: {markdown}");
+    }
+    assert!(markdown.contains("- **Unresolved items:** 0\n"));
+    assert!(!markdown.contains("Branch note"));
+}
+
+#[test]
+fn details_and_branch_notes_are_exported_as_written_by_a_person() {
+    let fixture = five_steps();
+    fixture.edit(|workflow| {
+        let list = |name: &str| vec![format!("{name} one"), format!("- {name} <two>")];
+        workflow.edit_details(|details| {
+            *details = Details {
+                trigger: Some("trigger one".into()),
+                prerequisites: list("prerequisites"),
+                assumptions: list("assumptions"),
+                permissions: list("requiredPermissions"),
+                limitations: list("knownLimitations"),
+                success_criterion: Some("successCriterion one".into()),
+                verification: list("manualVerification"),
+                questions: list("unresolvedQuestions"),
+            };
+        });
+        let id = workflow.steps()[1].id;
+        workflow.edit_step(id, |step| {
+            step.branch_notes.push(BranchNote {
+                condition: "No slot is free".into(),
+                outcome: "Choose *another* date".into(),
+            });
+        });
+    });
+    let draft = guide(&fixture.draft().unwrap());
+    assert!(draft.starts_with("# Unspecified.\n"), "{draft}");
+    assert!(fixture.beside().is_empty() && fixture.state() == SessionState::Review);
+
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    let (workflow, markdown) = (json(&bundle, "workflow.json"), markdown(&bundle));
+    assert_eq!(guide(&fixture.draft().unwrap()), markdown);
+    assert_eq!(guide(&fixture.preview().unwrap()), markdown);
+    for (key, name) in DETAILS {
+        let source = "human-authored";
+        let one = serde_json::json!({"text": format!("{key} one"), "source": source});
+        if workflow[key].is_object() {
+            assert_eq!(workflow[key], one);
+            assert!(markdown.contains(&format!("\n- **{name} (human-authored):** {key} one\n")));
+            continue;
+        }
+        let two = serde_json::json!({"text": format!("- {key} <two>"), "source": source});
+        assert_eq!(workflow[key], serde_json::json!([one, two]));
+        for line in [
+            format!("\n- **{name} 1 (human-authored):** {key} one\n"),
+            format!("\n- **{name} 2 (human-authored):** - {key} &lt;two&gt;\n"),
+        ] {
+            assert!(markdown.contains(&line), "{line}");
+        }
+    }
+    assert!(markdown.contains("- **Unresolved items:** 2\n"));
+
+    let step = &workflow["steps"][1];
+    let note = serde_json::json!({
+        "condition": "No slot is free",
+        "outcome": "Choose *another* date",
+        "source": "human-authored",
+        "observed": false,
+    });
+    assert_eq!(step["branchNotes"], serde_json::json!([note]));
+    assert_eq!(workflow["steps"][0]["branchNotes"], serde_json::json!([]));
+    // What was recorded is still there next to it, and does not mention the note.
+    assert_eq!(step["sourceEventIds"], serde_json::json!(["event-002"]));
+    assert_eq!(step["timing"]["startMs"], 2000);
+    let line = r"- **Branch note 1 (human-authored, not observed):** **If:** No slot is free **Then:** Choose \*another\* date";
+    let (_, section) = markdown.split_once("### step-002").unwrap();
+    let (section, _) = section.split_once("### step-003").unwrap();
+    assert!(section.contains(line), "{section}");
+    assert!(section.contains("**Recorded (event-002):**"));
+    assert!(
+        !serde_json::to_string(&events(&bundle))
+            .unwrap()
+            .contains("slot")
+    );
 }
 
 #[test]
@@ -777,7 +897,7 @@ fn the_preview_is_what_is_exported() {
     fixture.finish_review();
     let bundle = fixture.export("bundle").unwrap();
     let files = files(&bundle);
-    let guide: String = preview.guide().iter().map(|part| &*part.markdown).collect();
+    let guide = guide(&preview);
     assert_eq!(guide.as_bytes(), files["workflow.md"]);
     let names: Vec<_> = preview.guide().iter().map(|part| &*part.name).collect();
     let steps = ["step-001", "step-002", "step-003", "step-004"];
@@ -1028,7 +1148,11 @@ fn every_kind_of_broken_bundle_is_recognised_and_the_item_is_named() {
     };
     contents().check().unwrap();
     type Change = fn(&mut Contents);
-    let cases: [(Change, &str); 17] = [
+    let cases: [(Change, &str); 18] = [
+        (
+            |c| c.manifest["counts"]["unresolvedItems"] = 1.into(),
+            "manifest.json does not agree with the other files on the number of unresolved items",
+        ),
         (
             |c| c.workflow["steps"][1]["id"] = "step-001".into(),
             "step-001 is there twice",

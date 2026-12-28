@@ -184,6 +184,8 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and rev
 | RV-17 | "Apply redaction…" says that it is permanent. Return and Escape do not apply it. Afterwards the areas are solid black in the app and in the file in `assets`, in every step that used the image, and the old file is gone | not yet verified | | | | |
 | RV-18 | After redacting the label Approve, in turn with and without a replacement, searching the session's folder for "Approve" finds nothing, the step shows "human-provided" or "Removed by you", and every step that had it needs review | not yet verified | | | | |
 | RV-19 | Force-quitting straight after confirming a redaction leaves a recording that opens with either the original image and text, or the redacted ones and no original in the folder | not yet verified | | | | |
+| RV-20 | "Show workflow details" opens eight fields and lists. Empty ones say "Unspecified". Entries can be added and removed with the mouse and the keyboard, and are still there after reopening the app | not yet verified | | | | |
+| RV-21 | Adding, changing or removing a branch note returns a reviewed step to "Needs review". The note is labelled "Human-authored, not observed", and the recorded time and evidence stay the same | not yet verified | | | | |
 
 ## Export
 
@@ -200,13 +202,15 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and pre
 | EX-07 | The session is "Completed" after an export, and "In review" after an edit | not yet verified | | | | |
 | EX-08 | Exporting to an external disk, such as one formatted as exFAT, and to a network folder works or fails with a clear message | not yet verified | | | | |
 | EX-09 | The export screen works using only the keyboard with visible focus, and VoiceOver reads each requirement with its state | not yet verified | | | | |
-| EX-10 | The preview shows every part of the guide with sharp final images, including redactions, and matches `workflow.md` and `screenshots/` in the exported folder | not yet verified | | | | |
-| EX-11 | The numbers of steps, screenshots, excluded steps, unresolved items and approval gates are those under `counts` in `manifest.json` | not yet verified | | | | |
-| EX-12 | After an export, "Show in Finder" opens Finder with the folder selected. After moving the folder, it says that it cannot be shown | not yet verified | | | | |
-| EX-13 | Exporting to the same place again asks "Replace the earlier export?". Return and Escape keep the old one. "Replace export" replaces the whole folder, also after Finder has shown it, and no hidden `.demonstral-export-` folder is left | not yet verified | | | | |
-| EX-14 | After adding a file of your own to an exported folder, replacing it says "Not exported" and leaves everything unchanged | not yet verified | | | | |
-| EX-15 | "Cancel export" during the export of a long recording, over an earlier one, leaves the earlier one unchanged | not yet verified | | | | |
-| EX-16 | After deleting an image from the session's `assets`, opening "Export…" names the step and export is not possible | not yet verified | | | | |
+| EX-10 | Before every step has a decision, "Show Markdown preview" shows a draft of the guide with its images. It scrolls with a trackpad and the keyboard, cannot be edited, and disappears after an edit | not yet verified | | | | |
+| EX-11 | Changing a workflow detail asks for the final privacy check again, and the number of unresolved items is the number of unresolved questions on screen, in `manifest.json` and in `workflow.md` | not yet verified | | | | |
+| EX-12 | The preview shows every part of the guide with sharp final images, including redactions, and matches `workflow.md` and `screenshots/` in the exported folder | not yet verified | | | | |
+| EX-13 | The numbers of steps, screenshots, excluded steps, unresolved items and approval gates are those under `counts` in `manifest.json` | not yet verified | | | | |
+| EX-14 | After an export, "Show in Finder" opens Finder with the folder selected. After moving the folder, it says that it cannot be shown | not yet verified | | | | |
+| EX-15 | Exporting to the same place again asks "Replace the earlier export?". Return and Escape keep the old one. "Replace export" replaces the whole folder, also after Finder has shown it, and no hidden `.demonstral-export-` folder is left | not yet verified | | | | |
+| EX-16 | After adding a file of your own to an exported folder, replacing it says "Not exported" and leaves everything unchanged | not yet verified | | | | |
+| EX-17 | "Cancel export" during the export of a long recording, over an earlier one, leaves the earlier one unchanged | not yet verified | | | | |
+| EX-18 | After deleting an image from the session's `assets`, opening "Export…" names the step and export is not possible | not yet verified | | | | |
 
 ## Fixture app
 
