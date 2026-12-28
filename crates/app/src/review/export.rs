@@ -124,6 +124,7 @@ impl Review {
             return;
         }
         self.draft = None;
+        self.annotating = None;
         self.text_edit = None;
         self.export.is_open = true;
         self.open_written_details();

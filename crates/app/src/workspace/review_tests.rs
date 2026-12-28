@@ -26,6 +26,8 @@ use super::{
 };
 use crate::system::fake::FakeMac;
 
+mod annotations;
+
 /// The size of the recorded window, in points.
 const WINDOW: (f64, f64) = (400., 300.);
 const BUTTON: Bounds = Bounds {

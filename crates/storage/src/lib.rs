@@ -3,7 +3,7 @@
 //! ```text
 //! Sessions/<session ID>/
 //! ├── session.json    name, dates and state
-//! ├── workflow.json   what the user authored: goal, steps and review decisions
+//! ├── workflow.json   what the user authored: goal, steps, annotations and review decisions
 //! ├── journal.jsonl   what was observed, in order; changed only to delete or redact
 //! └── assets/         captured images, named by asset ID
 //! ```
@@ -31,7 +31,7 @@ use std::{
 };
 
 use demonstral_engine::{CapturedText, Interruption, SessionAction, SessionState};
-use demonstral_model::{AssetId, EventId, History, StepId, Workflow};
+use demonstral_model::{Annotations, AssetId, EventId, History, Kind, StepId, Workflow};
 use demonstral_policy::{MaskedArea, RedactionRefused, TextRedaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -47,7 +47,7 @@ pub use journal::{Asset, Journal, MissingAsset};
 pub use live::{
     FocusChange, LiveRecording, Observation, Press, Refused, ResumeRefused, Sample, Status,
 };
-pub use picture::CleanImage;
+pub use picture::Pixels;
 pub use recording::Recording;
 pub use removal::Removal;
 
@@ -150,16 +150,48 @@ impl Session {
         let Some(step) = self.workflow.remove_step(id) else {
             return Removal::default();
         };
-        self.history.forget_step(id, &self.workflow);
         let mut events = step.source_events;
         events.retain(|event| {
             let mut others = self.workflow.steps().iter();
             !others.any(|step| step.source_events.contains(event))
         });
-        self.remove(Removal {
+        let removal = self.remove(Removal {
             deleted_events: events,
             ..Removal::default()
-        })
+        });
+        // What was drawn on the images that go goes with them.
+        let assets = &self.journal.assets;
+        let is_there = |image| assets.iter().any(|asset| asset.id == image);
+        self.workflow.forget_images(is_there);
+        self.history.forget_step(id, &self.workflow, is_there);
+        removal
+    }
+
+    /// The events that use an image.
+    fn events_with(&self, image: AssetId) -> Vec<EventId> {
+        let events = self.journal.events.iter();
+        events
+            .filter(|event| event.assets().any(|asset| asset == image))
+            .map(|event| event.id)
+            .collect()
+    }
+
+    /// Changes what is drawn on an image, which itself stays as it is. Applies to every step that
+    /// uses the image, and can be undone. `step` is the one in which the user did it. Returns
+    /// whether that made a difference.
+    pub fn annotate(
+        &mut self,
+        image: AssetId,
+        kind: Kind,
+        step: Option<StepId>,
+        edit: impl FnOnce(&mut Annotations),
+    ) -> bool {
+        let events = self.events_with(image);
+        // Without any, nobody would ever see or remove it.
+        !events.is_empty()
+            && self
+                .history
+                .annotate(&mut self.workflow, kind, step, image, &events, edit)
     }
 
     /// Covers parts of an image for good. Every event that uses it gets a new image, and every
@@ -176,11 +208,10 @@ impl Session {
         }
         self.last_asset.0 += 1;
         let new = self.last_asset;
-        let events = self.journal.events.iter();
-        let affected: Vec<_> = events
-            .filter(|event| event.assets().any(|asset| asset == old))
-            .map(|event| event.id)
-            .collect();
+        let affected = self.events_with(old);
+        // The new image has the same size, so what is drawn on it stays in place.
+        self.workflow.replace_image(old, new);
+        self.history.replace_image(old, new);
         self.workflow.redact(&affected, |_| None);
         self.history
             .redact(&self.workflow, &affected, |_| None, |_| false);
@@ -226,7 +257,15 @@ impl Session {
                 });
             }
         }
-        let affected: Vec<_> = redacted_texts.iter().map(|text| text.event).collect();
+        let mut affected: Vec<_> = redacted_texts.iter().map(|text| text.event).collect();
+        for (image, annotations) in self.workflow.annotated_images() {
+            if annotations
+                .texts()
+                .any(|text| redaction.apply(text).is_some())
+            {
+                affected.extend(self.events_with(image));
+            }
+        }
         self.workflow
             .redact(&affected, |text| redaction.apply(text));
         self.history.redact(
@@ -394,9 +433,8 @@ impl SessionStore {
         fs::read(self.dir(id).join(&image.path)).doing("read the image")
     }
 
-    /// Reads a captured image as a new file that holds its pixels and nothing else that the
-    /// stored file might.
-    pub fn read_clean_image(&self, id: SessionId, image: &Asset) -> Result<CleanImage> {
+    /// Reads the pixels of a captured image, and nothing else that the stored file might hold.
+    pub fn read_pixels(&self, id: SessionId, image: &Asset) -> Result<Pixels> {
         picture::redact(&self.read_image(id, image)?, &[])
             .ok_or_else(|| Error::Damaged(format!("{} is not a readable image", image.id)))
     }
@@ -578,7 +616,8 @@ fn write_redacted_images(dir: &Path, mut assets: Vec<Asset>, removal: &Removal) 
         let file = fs::read(dir.join(&old.path)).doing("read the image to redact")?;
         let redacted = picture::redact(&file, &image.areas)
             .ok_or_else(|| Error::Damaged(format!("{} is not a readable image", image.old)))?;
-        files::replace(&dir.join(ASSETS_DIR), &image.file_name(), &redacted.png).doing(DOING)?;
+        let redacted = redacted.encode().doing(DOING)?;
+        files::replace(&dir.join(ASSETS_DIR), &image.file_name(), &redacted).doing(DOING)?;
         assets.push(image.asset());
     }
     Ok(())

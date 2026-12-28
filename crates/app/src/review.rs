@@ -1,6 +1,7 @@
 //! The review workspace: steps on the left, their evidence in the centre, and what the user
 //! writes and decides about them on the right.
 
+mod annotation;
 mod details;
 mod evidence;
 mod export;
@@ -13,6 +14,7 @@ mod structure;
 use std::{collections::HashMap, ops::Range, sync::Arc, thread, time::Duration};
 
 use demonstral_engine::{Action, Event, Image, Screenshot, SessionState, before_and_after};
+use demonstral_exporter::visible_area;
 use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Kind, Step, StepId};
 use demonstral_storage::{Error, Session, SessionStore};
 use gpui::{
@@ -30,6 +32,7 @@ use crate::{
     theme::{self, TOKENS},
     ui, workspace,
 };
+use annotation::{Annotating, Drawn};
 use details::Details;
 use evidence::Mark;
 use export::Export;
@@ -255,9 +258,13 @@ pub struct Review {
     editor: Option<Editor>,
     /// Those of the selected step only, because each can take up many megabytes.
     pictures: HashMap<AssetId, Picture>,
+    /// The same images with their annotations, for those that have any.
+    drawn: HashMap<AssetId, Drawn>,
     shows_large_images: bool,
     /// Present while an image is being redacted.
     draft: Option<Draft>,
+    /// Present while an image is being annotated.
+    annotating: Option<Annotating>,
     /// Present while a captured text is being replaced or removed.
     text_edit: Option<TextEdit>,
     /// The export screen, which takes the place of the panes while it is open.
@@ -271,6 +278,7 @@ pub struct Review {
     exclusion_focus: FocusHandle,
     deletion_focus: FocusHandle,
     undo_focus: FocusHandle,
+    redo_focus: FocusHandle,
     /// Around the controls that change the order and the grouping.
     structure_focus: FocusHandle,
     details_scroll: ScrollHandle,
@@ -295,6 +303,9 @@ impl Review {
                 for (_, picture) in this.pictures.drain() {
                     drop_picture(picture, cx);
                 }
+                for (_, drawn) in this.drawn.drain() {
+                    drawn.discard(cx);
+                }
                 this.clear_preview(cx);
             }),
         ];
@@ -313,8 +324,10 @@ impl Review {
             inputs,
             editor: None,
             pictures: HashMap::new(),
+            drawn: HashMap::new(),
             shows_large_images: false,
             draft: None,
+            annotating: None,
             text_edit: None,
             export: Export::new(cx),
             list_focus: tab_stop(),
@@ -326,6 +339,7 @@ impl Review {
             exclusion_focus: tab_stop(),
             deletion_focus: tab_stop(),
             undo_focus: tab_stop(),
+            redo_focus: tab_stop(),
             structure_focus: cx.focus_handle(),
             details_scroll: ScrollHandle::new(),
             followed: None,
@@ -491,6 +505,7 @@ impl Review {
             return;
         };
         self.draft = None;
+        self.annotating = None;
         self.text_edit = None;
         self.edit_fields_of(id, cx);
         self.scroll_list_to(index);
@@ -642,6 +657,7 @@ impl Review {
         self.save_removal(removal, cx);
         // What was marked on its images goes with it.
         self.draft = None;
+        self.annotating = None;
         self.text_edit = None;
 
         // The control that had the focus is about the deleted step.
@@ -682,9 +698,21 @@ impl Review {
             return Vec::new();
         };
         let mut obstacles: Vec<_> = step.missing().iter().map(ToString::to_string).collect();
-        let is_loading = |picture: &Picture| matches!(picture, Picture::Loading(_));
-        if self.pictures.values().any(is_loading) {
+        if self.annotating.is_some() {
+            obstacles.push("Choose Done to check the image as it will be exported.".into());
+        } else if self.pictures.keys().any(|id| self.view(*id).is_none()) {
             obstacles.push("Wait until the images are loaded.".into());
+        }
+        let mut annotated = self.pictures.keys().filter_map(|id| self.annotations(*id));
+        if annotated.any(|annotations| annotations.has_blank_label()) {
+            obstacles.push("Write the text of every label on the images, or remove it.".into());
+        }
+        if self
+            .screenshots()
+            .iter()
+            .any(|image| self.cuts_label(image))
+        {
+            obstacles.push("Make room for all of the text of every label on the images.".into());
         }
         if self.has_marked_areas() {
             obstacles.push("Apply or cancel the redaction.".into());
@@ -709,14 +737,18 @@ impl Review {
         })
     }
 
-    /// Loads the images of the selected step, and lets go of any others.
-    fn load_pictures(&mut self, cx: &mut Context<Self>) {
-        let needed: Vec<Screenshot> = self
-            .selected()
+    /// The captured images of the selected step.
+    fn screenshots(&self) -> Vec<Screenshot> {
+        self.selected()
             .into_iter()
             .flat_map(|(_, step)| [Side::Before, Side::After].map(|side| self.image(step, side)))
             .filter_map(|image| image?.screenshot().copied())
-            .collect();
+            .collect()
+    }
+
+    /// Loads the images of the selected step, and lets go of any others.
+    fn load_pictures(&mut self, cx: &mut Context<Self>) {
+        let needed = self.screenshots();
         let is_needed = |id: &AssetId| needed.iter().any(|screenshot| screenshot.asset == *id);
         for (_, picture) in self.pictures.extract_if(|id, _| !is_needed(id)) {
             drop_picture(picture, cx);
@@ -834,7 +866,7 @@ impl Review {
                     .debug_selector(|| "undecided".into())
                     .child(text!(id = "undecided", summary)),
             )
-            .children(self.undo_button(cx))
+            .children(self.undo_buttons(cx))
             .children(self.next_undecided().map(|next| {
                 ui::secondary_button(
                     "next-undecided",
@@ -1059,8 +1091,10 @@ impl Review {
             .when(!is_side_by_side, |images| images.flex_col())
             .gap(px(16.))
             .children([Side::Before, Side::After].into_iter().filter_map(|side| {
-                // An image that is being redacted gets all the room.
-                if self.draft.as_ref().is_some_and(|draft| draft.side != side) {
+                // An image that is being redacted or annotated gets all the room.
+                let draft = self.draft.as_ref().map(|draft| draft.side);
+                let annotating = self.annotating.as_ref().map(|annotating| annotating.side);
+                if draft.or(annotating).is_some_and(|shown| shown != side) {
                     return None;
                 }
                 let frame = self.frame(step, side, cx);
@@ -1145,12 +1179,13 @@ impl Review {
         let name = side.name();
         let image = self.image(step, side);
         let draft = self.draft.as_ref();
-        let can_redact = image
+        let annotating = self.annotating.as_ref();
+        let can_change = image
             .as_ref()
             .and_then(Image::screenshot)
             .filter(|screenshot| {
                 let picture = self.pictures.get(&screenshot.asset);
-                draft.is_none() && matches!(picture, Some(Picture::Shown(_)))
+                !self.is_on_image() && matches!(picture, Some(Picture::Shown(_)))
             });
         let frame = div()
             .flex()
@@ -1160,16 +1195,23 @@ impl Review {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
                     .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
                             .font_weight(FontWeight::BOLD)
                             .child(text!(id = name, name)),
                     )
-                    .children(can_redact.map(|image| self.redact_button(side, *image, cx))),
+                    .children(can_change.map(|image| self.annotate_button(side, *image, cx)))
+                    .children(can_change.map(|image| self.redact_button(side, *image, cx))),
             )
             .children(draft.map(|draft| self.redaction_controls(draft, cx)))
+            .children(annotating.map(|annotating| self.annotation_controls(annotating, cx)))
+            .when(annotating.is_some(), |frame| {
+                frame.on_action(cx.listener(|this, _: &workspace::Back, window, cx| {
+                    this.stop_annotating(window, cx);
+                }))
+            })
             .when(draft.is_some(), |frame| {
                 // Escape cancels this first, and only then leaves the screen.
                 frame.on_action(cx.listener(|this, _: &workspace::Back, window, cx| {
@@ -1202,22 +1244,38 @@ impl Review {
                 return frame.child(placeholder(format!("{name} image unavailable: {reason}.")));
             }
         };
-        let picture = match self.pictures.get(&screenshot.asset) {
-            Some(Picture::Problem(problem)) => {
+        // Redacting is about all of the captured image, and annotating has to reach all of it.
+        let is_whole = self.is_on_image();
+        let annotations = self.annotations(screenshot.asset);
+        let size = (screenshot.width, screenshot.height);
+        let shown = match &annotations {
+            Some(annotations) if !is_whole => {
+                visible_area(size, annotations).map(|visible| screenshot.cropped(visible))
+            }
+            _ => Some(*screenshot),
+        };
+        let view = self.view(screenshot.asset);
+        let (screenshot, picture) = match (shown, view) {
+            (Some(shown), Some(Ok(picture))) => (shown, Some(picture)),
+            (Some(shown), None) => (shown, None),
+            (_, Some(Err(problem))) => {
                 return frame.child(placeholder(format!(
                     "{name} image cannot be shown: {problem}."
                 )));
             }
-            Some(Picture::Shown(picture)) => Some(picture.clone()),
-            Some(Picture::Loading(_)) | None => None,
+            (None, _) => {
+                return frame.child(placeholder(format!(
+                    "{name} image cannot be shown: nothing of it is inside its crop."
+                )));
+            }
         };
 
         // The target may be gone or elsewhere afterwards, so it is marked there only if that is
         // the only image there is.
         let has_before =
             matches!(self.image(step, Side::Before), Some(before) if before.screenshot().is_some());
-        // It would cover what the user is looking at while redacting.
-        let mark = (draft.is_none() && (side == Side::Before || !has_before))
+        // It would cover what the user is working on.
+        let mark = (!is_whole && (side == Side::Before || !has_before))
             .then(|| {
                 // Of the event that the image belongs to.
                 let events = self.events(step);
@@ -1226,7 +1284,7 @@ impl Review {
                     Side::Before => targets.next(),
                     Side::After => targets.next_back(),
                 }?;
-                evidence::mark(target, screenshot)
+                evidence::mark(target, &screenshot)
             })
             .flatten();
         let marked = match mark {
@@ -1244,7 +1302,11 @@ impl Review {
         } else {
             ""
         };
-        let caption = SharedString::from(caption + marked + redacted);
+        let annotated = match &annotations {
+            Some(annotations) if draft.is_none() => annotation::summary(annotations),
+            _ => String::new(),
+        };
+        let caption = SharedString::from(caption + marked + redacted + &annotated);
         let (width, height) = (screenshot.width as f32, screenshot.height as f32);
         // Never larger than it was on screen.
         let natural = px(width / screenshot.mapping.scale as f32);
@@ -1268,10 +1330,14 @@ impl Review {
                                 img(picture).size_full().object_fit(ObjectFit::Fill)
                             }))
                             .children(mark.map(|mark| highlight(mark, cx)))
-                            .children(draft.map(|draft| self.marked_areas(draft, cx))),
+                            .children(draft.map(|draft| self.marked_areas(draft, cx)))
+                            .children(
+                                annotating.map(|annotating| self.annotation_layer(annotating, cx)),
+                            ),
                     ),
             )
             .children(draft.map(|draft| self.redaction_status(draft)))
+            .children(annotating.map(|annotating| self.annotation_status(annotating)))
             .child(
                 div()
                     .id((name, 2_usize))
@@ -1749,6 +1815,8 @@ fn scroller(id: &'static str, scroll: &ScrollHandle, parts: Vec<Part>) -> Statef
 
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_annotation(window, cx);
+        self.draw_annotations(cx);
         let Some(step) = self.selected().map(|(_, step)| step.clone()) else {
             return self.empty(cx);
         };

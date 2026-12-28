@@ -428,3 +428,37 @@ fn cancelling_or_failing_leaves_the_old_file_and_nothing_else() {
         assert_eq!(fixture.beside(), [name]);
     }
 }
+
+#[test]
+fn every_format_has_the_annotations_and_nothing_outside_a_crop() {
+    let fixture = one_large_image();
+    annotate_first_image(&fixture, |all| {
+        draw_everything(all);
+        // It is drawn as it is written, and does not refer to an input.
+        all.marks.push(Mark::Label {
+            at: Spot { x: 20, y: 50 },
+            text: "{{date}}".into(),
+        });
+    });
+    fixture.finish_review();
+    let folder = fixture.export("folder").unwrap();
+    let expanded = unzip(&fixture.export_as("export.zip", Format::Zip).unwrap());
+    assert_sound(expanded.path());
+    assert_eq!(files(expanded.path()), files(&folder));
+    assert!(!has_pixel(expanded.path(), SECRET_PIXEL));
+
+    let text = fixture.export_as("export.md", Format::Text).unwrap();
+    let text = fs::read_to_string(text).unwrap();
+    let left_out = "Before, taken at 901 ms. Cropped by the author. Image left out: \
+                    `screenshots/step-001-before.png`, 170 × 65 pixels.";
+    assert!(text.contains(left_out), "{text}");
+    let guide = markdown(&folder);
+    let described = |text: &str| {
+        let lines = text.lines().filter(|line| line.contains(" annotation "));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(described(&text), described(&guide));
+    // Four before and four after. The one outside the crop is not there.
+    assert_eq!(described(&text).len(), 8);
+    assert!(described(&text)[3].ends_with(r": \\{{date}}"), "{text}");
+}

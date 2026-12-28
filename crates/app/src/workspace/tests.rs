@@ -483,7 +483,7 @@ fn renders_in_light_and_dark() {
 
     type Show = fn(&mut Workspace, SessionId, &mut Window, &mut Context<Workspace>);
     let session: Show = |workspace, id, window, cx| workspace.show_session(id, window, cx);
-    let screens: [(&str, &Path, SessionId, Show); 21] = [
+    let screens: [(&str, &Path, SessionId, Show); 23] = [
         ("empty", empty.path(), draft, |_, _, _, _| {}),
         ("library", root.path(), draft, |_, _, _, _| {}),
         ("new", root.path(), draft, |workspace, _, window, cx| {
@@ -500,6 +500,8 @@ fn renders_in_light_and_dark() {
         ("review-structure", root.path(), review, session),
         ("redact-image", root.path(), review, session),
         ("redact-text", root.path(), review, session),
+        ("annotate-image", root.path(), review, session),
+        ("annotated-image", root.path(), review, session),
         ("review-narrow", root.path(), review, session),
         ("export", root.path(), review, session),
         ("export-narrow", root.path(), review, session),
@@ -521,6 +523,7 @@ fn renders_in_light_and_dark() {
             "review" | "review-fallback" | "redact-image" | "redact-text" | "interrupted" => {
                 (1280., 800.)
             }
+            "annotate-image" | "annotated-image" => (1280., 1000.),
             "review-tall" => (1600., 4400.),
             "review-structure" => (1280., 1600.),
             "review-narrow" => (600., 2600.),
@@ -568,6 +571,20 @@ fn renders_in_light_and_dark() {
                     review.update(cx, |review, cx| match what {
                         "image" => review.mark_two_areas(window, cx),
                         _ => review.redact_first_label(window, cx),
+                    });
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+            if name.starts_with("annotate") {
+                cx.update_window(window.into(), |workspace, window, cx| {
+                    let workspace = workspace.downcast::<Workspace>().unwrap();
+                    let review = workspace.read(cx).review(cx).unwrap();
+                    review.update(cx, |review, cx| {
+                        review.annotate_everything(window, cx);
+                        if name == "annotated-image" {
+                            review.finish_annotating(window, cx);
+                        }
                     });
                 })
                 .unwrap();

@@ -1,14 +1,17 @@
-//! Undo for one editing session. Only in memory: closing a demonstration forgets it.
+//! Undo and redo for one editing session. Only in memory: closing a demonstration forgets it.
 //!
-//! What was deleted or redacted is taken out of every earlier version too, so that no undo can
-//! bring it back.
+//! What was deleted or redacted is taken out of every earlier version too, and what was undone
+//! before that is forgotten, so that neither undo nor redo can bring it back.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
-use crate::{Decision, Details, EventId, Step, StepId, Workflow};
+use crate::{
+    AnnotationId, Annotations, AssetId, Decision, Details, EventId, Step, StepId, Workflow,
+    replace_key,
+};
 
 /// What kind of change it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +25,17 @@ pub enum Kind {
     Split,
     Move,
     Add,
+    /// Adding or removing an annotation, or moving it with the pointer.
+    Annotation,
+    /// Typing in an annotation, or moving it with the keyboard. Doing so to one of them without
+    /// interruption is one change.
+    Adjusting(AssetId, AnnotationId),
+}
+
+impl Kind {
+    fn is_continuous(self) -> bool {
+        matches!(self, Self::Typing(_) | Self::Adjusting(..))
+    }
 }
 
 /// Every change since the demonstration was opened, without a limit.
@@ -29,6 +43,9 @@ pub enum Kind {
 pub struct History {
     /// The oldest first.
     changes: Vec<Change>,
+    /// What was undone since the last change, the most recent last. `before` is what redoing it
+    /// brings back.
+    undone: Vec<Change>,
     /// Whether more typing in the same text still belongs to the last change.
     is_typing: bool,
 }
@@ -41,15 +58,18 @@ struct Change {
     /// The steps between which it moved content: the ones that were combined, or the one that was
     /// split and what became of it.
     mixed: Vec<StepId>,
+    /// The events of the image it is about, if it changed annotations.
+    events: Vec<EventId>,
     before: Version,
 }
 
-/// Versions share the details and the steps in which they do not differ.
+/// Versions share the details, the steps and the annotations in which they do not differ.
 #[derive(Clone, Debug)]
 struct Version {
     goal: Option<String>,
     details: Arc<Details>,
     steps: Vec<Arc<Step>>,
+    annotations: Arc<BTreeMap<AssetId, Annotations>>,
 }
 
 impl Version {
@@ -65,6 +85,7 @@ impl Version {
         };
         self.goal == later.goal
             && self.details == later.details
+            && self.annotations == later.annotations
             && self.steps.len() == later.steps.len()
             && self
                 .steps
@@ -79,6 +100,11 @@ impl History {
     /// What `undo` would reverse.
     pub fn last(&self) -> Option<Kind> {
         self.changes.last().map(|change| change.kind)
+    }
+
+    /// What `redo` would bring back.
+    pub fn last_undone(&self) -> Option<Kind> {
+        self.undone.last().map(|change| change.kind)
     }
 
     /// Makes later typing a change of its own.
@@ -96,7 +122,7 @@ impl History {
         change: impl FnOnce(&mut Workflow) -> T,
     ) -> T {
         let is_continued = self.is_typing
-            && matches!(kind, Kind::Typing(_))
+            && kind.is_continuous()
             && self
                 .changes
                 .last()
@@ -112,9 +138,11 @@ impl History {
                 kind,
                 step,
                 mixed: Vec::new(),
+                events: Vec::new(),
                 before,
             });
-            self.is_typing = matches!(kind, Kind::Typing(_));
+            self.undone.clear();
+            self.is_typing = kind.is_continuous();
         }
         result
     }
@@ -145,6 +173,26 @@ impl History {
         Some([first, second])
     }
 
+    /// Changes the annotations of an image as `Workflow::annotate` does. `step` is the one in which
+    /// the user did it.
+    pub fn annotate(
+        &mut self,
+        workflow: &mut Workflow,
+        kind: Kind,
+        step: Option<StepId>,
+        image: AssetId,
+        events: &[EventId],
+        edit: impl FnOnce(&mut Annotations),
+    ) -> bool {
+        let has_changed = self.change(workflow, kind, step, |workflow| {
+            workflow.annotate(image, events, edit)
+        });
+        if has_changed && let Some(change) = self.changes.last_mut() {
+            change.events = events.into();
+        }
+        has_changed
+    }
+
     fn mixed(&mut self, steps: &[StepId]) {
         if let Some(change) = self.changes.last_mut() {
             change.mixed = steps.into();
@@ -156,10 +204,34 @@ impl History {
     /// not issued again. Returns the step it was about, which can be gone, or `None` if there is
     /// nothing to undo.
     pub fn undo(&mut self, workflow: &mut Workflow) -> Option<Option<StepId>> {
-        let Change {
-            kind, step, before, ..
-        } = self.changes.pop()?;
+        let change = self.changes.pop()?;
+        let step = change.step;
+        let undone = self.go_to(change, workflow);
+        self.undone.push(undone);
+        Some(step)
+    }
+
+    /// Brings back what the last `undo` reversed, in the same way. Not possible any more after
+    /// another change, a redaction or a deletion.
+    pub fn redo(&mut self, workflow: &mut Workflow) -> Option<Option<StepId>> {
+        let undone = self.undone.pop()?;
+        let step = undone.step;
+        let change = self.go_to(undone, workflow);
+        self.changes.push(change);
+        Some(step)
+    }
+
+    /// Goes to the version of a change. Returns the change that goes back from there.
+    fn go_to(&mut self, change: Change, workflow: &mut Workflow) -> Change {
         self.is_typing = false;
+        let current = self.version(workflow);
+        let Change {
+            kind,
+            step,
+            mixed,
+            events,
+            before,
+        } = change;
         let now: HashMap<_, _> = workflow.steps.iter().map(|step| (step.id, step)).collect();
         let steps = before.steps.iter().map(|earlier| {
             let is_changed = step == Some(earlier.id);
@@ -173,26 +245,63 @@ impl History {
                 // If it was included since, that was undone before this.
                 _ => unreviewed(earlier.decision()),
             };
-            Step::clone(earlier).with_decision(decision)
+            let mut step = Step::clone(earlier).with_decision(decision);
+            // Its images do not look like what was reviewed.
+            if decision == Decision::Reviewed && step.has_any_of(&events) {
+                step.reopen();
+            }
+            step
         });
         workflow.steps = steps.collect();
         workflow.goal = before.goal;
         workflow.details = Arc::unwrap_or_clone(before.details);
+        workflow.annotations = Arc::unwrap_or_clone(before.annotations);
         workflow.count(true);
-        Some(step)
+        Change {
+            kind,
+            step,
+            mixed,
+            events,
+            before: current,
+        }
     }
 
     /// Forgets everything about a step that was deleted for good. Before it was combined or split,
     /// what it said was part of other steps, so nothing from before that can be undone any more.
-    pub fn forget_step(&mut self, id: StepId, workflow: &Workflow) {
+    /// Also forgets the annotations of images that were deleted with it, for which `is_there`
+    /// returns false.
+    pub fn forget_step(
+        &mut self,
+        id: StepId,
+        workflow: &Workflow,
+        is_there: impl Fn(AssetId) -> bool,
+    ) {
         let is_mixed = |change: &Change| change.mixed.contains(&id);
         if let Some(last) = self.changes.iter().rposition(is_mixed) {
             self.changes.drain(..=last);
         }
         for change in &mut self.changes {
             change.before.steps.retain(|step| step.id != id);
+            let annotations = &mut change.before.annotations;
+            if annotations.keys().any(|image| !is_there(*image)) {
+                Arc::make_mut(annotations).retain(|image, _| is_there(*image));
+            }
         }
         self.forget_same(workflow);
+    }
+
+    /// Follows `Workflow::replace_image`. Do this before `redact`.
+    pub fn replace_image(&mut self, old: AssetId, new: AssetId) {
+        for change in &mut self.changes {
+            if change.before.annotations.contains_key(&old) {
+                replace_key(Arc::make_mut(&mut change.before.annotations), old, new);
+            }
+            if let Kind::Adjusting(image, _) = &mut change.kind
+                && *image == old
+            {
+                *image = new;
+            }
+        }
     }
 
     /// Follows `Workflow::redact`, after that has changed `workflow`. `is_part` says whether a text
@@ -208,6 +317,9 @@ impl History {
         let mut goal = workflow.goal.clone();
         // The next later version, and what that was made from.
         let mut details = (None, Arc::new(workflow.details.clone()));
+        let mut annotations = workflow.annotations.clone();
+        // What the annotations of the next later version were made from, and those.
+        let mut last_annotations: Option<[Arc<BTreeMap<_, _>>; 2]> = None;
         // The next later version of each step, and what that was made from.
         let mut later: HashMap<StepId, (Option<Arc<Step>>, Arc<Step>)> = workflow
             .steps
@@ -230,6 +342,22 @@ impl History {
                 details = (Some(before.details.clone()), Arc::new(new));
             }
             before.details = details.1.clone();
+            match &last_annotations {
+                Some([original, done]) if Arc::ptr_eq(original, &before.annotations) => {
+                    before.annotations = done.clone();
+                }
+                _ => {
+                    let original = before.annotations.clone();
+                    let mut new = BTreeMap::clone(&original);
+                    for (image, earlier) in &mut new {
+                        earlier.rewrite_earlier(&rewrite, &is_part, annotations.get(image));
+                        // Also for a version before one without annotations.
+                        annotations.insert(*image, earlier.clone());
+                    }
+                    before.annotations = Arc::new(new);
+                    last_annotations = Some([original, before.annotations.clone()]);
+                }
+            }
             for step in &mut before.steps {
                 let known = later.get(&step.id);
                 if let Some((Some(original), done)) = known
@@ -257,6 +385,7 @@ impl History {
     /// Drops the changes that make no difference any more.
     fn forget_same(&mut self, workflow: &Workflow) {
         self.is_typing = false;
+        self.undone.clear();
         let mut later = self.version(workflow);
         let mut kept = Vec::new();
         for change in std::mem::take(&mut self.changes).into_iter().rev() {
@@ -275,6 +404,10 @@ impl History {
             Some(last) if *last.details == workflow.details => last.details.clone(),
             _ => Arc::new(workflow.details.clone()),
         };
+        let annotations = match last {
+            Some(last) if *last.annotations == workflow.annotations => last.annotations.clone(),
+            _ => Arc::new(workflow.annotations.clone()),
+        };
         let known: HashMap<_, _> = last
             .into_iter()
             .flat_map(|version| &version.steps)
@@ -288,6 +421,7 @@ impl History {
             goal: workflow.goal.clone(),
             details,
             steps: steps.collect(),
+            annotations,
         }
     }
 }
@@ -303,7 +437,7 @@ fn unreviewed(decision: Decision) -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ApprovalGate, BranchNote, CannotCombine, Requirement};
+    use crate::{ApprovalGate, BranchNote, CannotCombine, Mark, Requirement, Spot};
 
     fn e(id: u64) -> EventId {
         EventId(id)
@@ -500,10 +634,19 @@ mod tests {
             assert!(workflow.remaining().contains(&Requirement::Confirmation));
 
             let (issued, mut revision) = (workflow.last_step, workflow.revision);
+            let changed = content(&workflow);
             while history.undo(&mut workflow).is_some() {
                 assert!(workflow.revision > revision);
                 revision = workflow.revision;
             }
+            assert_eq!(content(&workflow), original);
+            while history.redo(&mut workflow).is_some() {
+                assert!(workflow.revision > revision);
+                revision = workflow.revision;
+            }
+            assert_eq!(content(&workflow), changed);
+            assert_eq!(undecided(&workflow), affected);
+            while history.undo(&mut workflow).is_some() {}
             assert_eq!(content(&workflow), original);
             // Going back is a change as well, and never brings an old confirmation back.
             assert!(workflow.remaining().contains(&Requirement::Confirmation));
@@ -582,7 +725,7 @@ mod tests {
             workflow.move_step(id[1], 0)
         });
         workflow.remove_step(id[1]);
-        history.forget_step(id[1], &workflow);
+        history.forget_step(id[1], &workflow, |_| true);
         assert!(!all(&history).contains("Secret") && !all(&history).contains("Do 2"));
         // Only the title of the other step is left to undo.
         assert_eq!(history.undo(&mut workflow), Some(Some(id[0])));
@@ -603,7 +746,7 @@ mod tests {
             workflow.move_step(id[3], 0)
         });
         workflow.remove_step(second);
-        history.forget_step(second, &workflow);
+        history.forget_step(second, &workflow, |_| true);
         assert!(!all(&history).contains("EventId(2)"));
         assert!(history.undo(&mut workflow).is_some());
         assert_eq!(ids(&workflow), [5, 3, 4]);
@@ -777,5 +920,125 @@ mod tests {
         assert_eq!(first.authored().instruction, "Click 1. Enter step-002");
         assert!(workflow.step(second).unwrap().needs_input());
         assert!(workflow.remaining().contains(&Requirement::TextEntries));
+    }
+
+    fn label(text: &str) -> Mark {
+        Mark::Label {
+            at: Spot { x: 1, y: 2 },
+            text: text.into(),
+        }
+    }
+
+    fn put(history: &mut History, workflow: &mut Workflow, image: u64, text: &str) {
+        let step = Some(workflow.steps()[0].id);
+        assert!(history.annotate(
+            workflow,
+            Kind::Annotation,
+            step,
+            AssetId(image),
+            // Used by the first two steps.
+            &[e(1), e(2)],
+            |all| all.marks = vec![label(text)],
+        ));
+    }
+
+    fn texts(workflow: &Workflow, image: u64) -> Vec<&str> {
+        let annotations = workflow.annotations(AssetId(image)).into_iter();
+        annotations.flat_map(Annotations::texts).collect()
+    }
+
+    #[test]
+    fn annotations_are_undone_and_redone_and_reopen_every_step_with_the_image() {
+        let (mut workflow, id) = reviewed();
+        let mut history = History::default();
+        put(&mut history, &mut workflow, 1, "One");
+        put(&mut history, &mut workflow, 1, "Two");
+        let review = |workflow: &mut Workflow| {
+            for id in &id {
+                workflow.decide(*id, Decision::Reviewed).unwrap();
+            }
+        };
+        for (is_undo, expected) in [
+            (true, vec!["One"]),
+            (true, vec![]),
+            (false, vec!["One"]),
+            (false, vec!["Two"]),
+        ] {
+            review(&mut workflow);
+            let step = if is_undo {
+                history.undo(&mut workflow)
+            } else {
+                history.redo(&mut workflow)
+            };
+            assert_eq!(step, Some(Some(id[0])));
+            assert_eq!(texts(&workflow, 1), expected);
+            assert_eq!(undecided(&workflow), [1, 2]);
+        }
+        assert_eq!(history.redo(&mut workflow), None);
+
+        // Any other change takes the place of what was undone.
+        history.undo(&mut workflow);
+        assert_eq!(history.last_undone(), Some(Kind::Annotation));
+        put(&mut history, &mut workflow, 1, "Three");
+        assert_eq!(history.redo(&mut workflow), None);
+        assert_eq!(texts(&workflow, 1), ["Three"]);
+    }
+
+    #[test]
+    fn adjusting_one_annotation_without_a_break_is_one_change() {
+        let (mut workflow, id) = reviewed();
+        let mut history = History::default();
+        put(&mut history, &mut workflow, 1, "");
+        for (mark, text) in [(0, "a"), (0, "ab"), (1, "c"), (1, "cd")] {
+            let kind = Kind::Adjusting(AssetId(1), AnnotationId::Mark(mark));
+            let write = |all: &mut Annotations| all.marks = vec![label(text)];
+            history.annotate(&mut workflow, kind, Some(id[0]), AssetId(1), &[e(1)], write);
+        }
+        history.undo(&mut workflow);
+        assert_eq!(texts(&workflow, 1), ["ab"]);
+        history.undo(&mut workflow);
+        assert_eq!(texts(&workflow, 1), [""]);
+    }
+
+    #[test]
+    fn neither_undo_nor_redo_brings_back_a_removed_annotation() {
+        let (mut workflow, id) = reviewed();
+        let mut history = History::default();
+        for text in ["For Zanzi", "For Zanzibar", "Other"] {
+            put(&mut history, &mut workflow, 1, text);
+        }
+        put(&mut history, &mut workflow, 2, "Zanzibar");
+        put(&mut history, &mut workflow, 3, "Zanzibar again");
+        history.undo(&mut workflow);
+        assert!(history.last_undone().is_some());
+
+        let rewrite = |text: &str| {
+            text.contains("Zanzibar")
+                .then(|| text.replace("Zanzibar", "X"))
+        };
+        workflow.replace_image(AssetId(1), AssetId(9));
+        workflow.redact(&[e(1), e(2)], rewrite);
+        history.replace_image(AssetId(1), AssetId(9));
+        history.redact(&workflow, &[e(1), e(2)], rewrite, |text| {
+            text.contains("Zanz")
+        });
+        assert!(!all(&history).contains("Zanz"), "{history:?}");
+        assert!(!all(&history).contains("AssetId(1)"));
+        assert_eq!(history.redo(&mut workflow), None);
+        assert_eq!(texts(&workflow, 2), ["X"]);
+        assert_eq!(texts(&workflow, 9), ["Other"]);
+
+        // The second image goes with its step.
+        workflow.remove_step(id[1]);
+        let is_there = |image| image != AssetId(2);
+        workflow.forget_images(is_there);
+        history.forget_step(id[1], &workflow, is_there);
+        assert!(!all(&history).contains("AssetId(2)"), "{history:?}");
+        history.undo(&mut workflow);
+        // The unfinished version is the same as the finished one now.
+        assert_eq!(texts(&workflow, 9), ["For X"]);
+        history.undo(&mut workflow);
+        assert_eq!(workflow.annotated_images().count(), 0);
+        assert_eq!(history.undo(&mut workflow), None);
     }
 }

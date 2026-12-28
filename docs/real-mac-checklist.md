@@ -212,6 +212,11 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and rev
 | RV-25 | "Show inputs" lets you add, change and remove an input of each of the six types with the mouse and with the keyboard only, with visible focus. VoiceOver reads the name, the chosen type and both checkboxes. All are still there after reopening the app | not yet verified | | | | |
 | RV-26 | Below a text entry, "Use {{name}}" writes "Enter {{name}}." as the instruction, and the step can then be marked reviewed | not yet verified | | | | |
 | RV-27 | After changing the name of an input that is in use, the screen says what still has the old name. "Change to {{name}}" updates it, and the reviewed steps it changes say "Needs review" | not yet verified | | | | |
+| RV-28 | Highlights, arrows, labels and a crop can be added, moved, changed and removed with a mouse, a trackpad and the keyboard. They follow the pointer exactly and without lag, also with "Larger images", after scrolling and on a Retina display | not yet verified | | | | |
+| RV-29 | After reopening the app, annotations are where they were and can still be changed, and the files in `assets` have not changed | not yet verified | | | | |
+| RV-30 | Changing an annotation returns every step that uses the image to "Needs review". Command-Z and Shift-Command-Z, Edit > Undo and Redo and both buttons reverse it and make it again | not yet verified | | | | |
+| RV-31 | After redacting an annotated and cropped image, the annotations are in the same place, the marked areas are solid black, and the old file is gone | not yet verified | | | | |
+| RV-32 | VoiceOver reads each annotation with its kind, place and text | not yet verified | | | | |
 
 ## Export
 
@@ -245,6 +250,8 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and pre
 | EX-24 | Exporting a ZIP or text-only file over an earlier one of the same demonstration asks first. Over any other file, or a text-only export that you have edited, it says "Not exported" and leaves it unchanged | not yet verified | | | | |
 | EX-25 | "Show in Finder" selects an exported ZIP or Markdown file. The save dialog suggests a name with the right ending, and a name typed without it gets it | not yet verified | | | | |
 | EX-26 | The format can be chosen using only the keyboard with visible focus, and VoiceOver reads which one is chosen | not yet verified | | | | |
+| EX-27 | Exported images have the annotations exactly as on the review screen and in the preview, sharp on a Retina display, and `workflow.md` describes them as human-authored | not yet verified | | | | |
+| EX-28 | An exported cropped image opens in Preview with the size of the crop, and nothing outside the crop is in it | not yet verified | | | | |
 
 ## Fixture app
 

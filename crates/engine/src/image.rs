@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use demonstral_model::AssetId;
+use demonstral_model::{Area, AssetId};
 use serde::{Deserialize, Serialize};
 
 use crate::{Bounds, Point};
@@ -101,6 +101,15 @@ impl Screenshot {
             x: window.x + place.x,
             y: window.y + place.y,
         })
+    }
+
+    /// The same for only this part of the image, which has to be inside it.
+    pub fn cropped(mut self, part: Area) -> Self {
+        // Older recordings have no place for the window, because the image begins there.
+        self.window = Some(self.window.unwrap_or(self.mapping.origin));
+        self.mapping.origin = self.mapping.to_screen(part.x.into(), part.y.into());
+        (self.width, self.height) = (part.width, part.height);
+        self
     }
 }
 
@@ -390,6 +399,36 @@ mod tests {
                 assert_eq!(point(12.5, 40.0), Some((12.5 * scale, 40.0 * scale)));
                 assert_eq!(point(401.0, 40.0), None);
             }
+        }
+    }
+
+    #[test]
+    fn a_target_is_found_in_a_cropped_image() {
+        let origin = ScreenPoint { x: -100.0, y: 20.0 };
+        for window in [None, Some(origin)] {
+            let screenshot = Screenshot {
+                asset: AssetId(1),
+                scope: Scope::Window(1),
+                taken_from_ms: 0,
+                taken_until_ms: 0,
+                width: 400,
+                height: 300,
+                mapping: Mapping { origin, scale: 2.0 },
+                window,
+            };
+            let cropped = screenshot.cropped(Area {
+                x: 50,
+                y: 30,
+                width: 100,
+                height: 80,
+            });
+            assert_eq!((cropped.width, cropped.height), (100, 80));
+            assert_eq!(cropped.pixel_at(Point { x: 0.0, y: 0.0 }), (-50.0, -30.0));
+            assert_eq!(
+                cropped.pixel_of(Point { x: 30.0, y: 20.0 }),
+                Some((10.0, 10.0))
+            );
+            assert_eq!(cropped.pixel_of(Point { x: 20.0, y: 20.0 }), None);
         }
     }
 

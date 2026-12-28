@@ -1,23 +1,24 @@
 //! Changing which steps there are and their order, and undoing changes. None of it changes the
 //! recorded events.
 
-use demonstral_model::{CannotCombine, Decision, EventId, Kind, Step, StepId};
+use demonstral_model::{CannotCombine, Decision, EventId, History, Kind, Step, StepId, Workflow};
 use demonstral_storage::Session;
 use gpui::{AnyElement, Context, Div, Focusable, Stateful, Window, div, prelude::*, px, text};
 
 use super::{Field, Part, Review, redaction};
 use crate::{theme, ui};
 
-/// What the undo button and VoiceOver call it.
+/// What the buttons to undo and redo it call it.
 fn name(kind: Kind) -> &'static str {
     match kind {
-        Kind::Typing(_) => "Undo typing",
-        Kind::Edit => "Undo edit",
-        Kind::Exclusion => "Undo exclusion change",
-        Kind::Combine => "Undo combine",
-        Kind::Split => "Undo split",
-        Kind::Move => "Undo move",
-        Kind::Add => "Undo added step",
+        Kind::Typing(_) => "typing",
+        Kind::Edit => "edit",
+        Kind::Exclusion => "exclusion change",
+        Kind::Combine => "combine",
+        Kind::Split => "split",
+        Kind::Move => "move",
+        Kind::Add => "added step",
+        Kind::Annotation | Kind::Adjusting(..) => "annotation",
     }
 }
 
@@ -102,7 +103,7 @@ impl Review {
 
     fn add_after(&mut self, id: StepId, window: &mut Window, cx: &mut Context<Self>) {
         let add = |session: &mut Session| {
-            let add = |workflow: &mut demonstral_model::Workflow| workflow.insert_step_after(id);
+            let add = |workflow: &mut Workflow| workflow.insert_step_after(id);
             session
                 .history
                 .change(&mut session.workflow, Kind::Add, Some(id), add)
@@ -153,6 +154,20 @@ impl Review {
 
     /// Reverses the last change of this session that was not permanent.
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_through_history(History::undo, window, cx);
+    }
+
+    /// Makes the change again that was undone last, unless there was another one since.
+    pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_through_history(History::redo, window, cx);
+    }
+
+    fn go_through_history(
+        &mut self,
+        go: impl FnOnce(&mut History, &mut Workflow) -> Option<Option<StepId>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_undo() {
             return;
         }
@@ -164,12 +179,13 @@ impl Review {
                 .find(|field| editor.input(*field).focus_handle(cx).is_focused(window))
         });
         let place = self.focused_place(window, cx);
+        let label = self.is_in_annotation_label(window, cx);
         let details = self.session.workflow.details().clone();
         let selected = self.selected().map(|(index, step)| (index, step.id));
         let Session {
             history, workflow, ..
         } = &mut self.session;
-        let Some(about) = history.undo(workflow) else {
+        let Some(about) = go(history, workflow) else {
             return;
         };
         let steps = self.session.workflow.steps();
@@ -212,6 +228,12 @@ impl Review {
             _ if self.undo_focus.is_focused(window) && self.session.history.last().is_some() => {
                 self.undo_focus.clone()
             }
+            _ if self.redo_focus.is_focused(window)
+                && self.session.history.last_undone().is_some() =>
+            {
+                self.redo_focus.clone()
+            }
+            _ if let Some(focus) = self.annotation_focus(label, cx) => focus,
             _ => self.list_focus.clone(),
         };
         window.focus(&focus, cx);
@@ -225,6 +247,7 @@ impl Review {
         if self.editor.as_ref().is_some_and(|editor| editor.step == id) {
             self.edit_fields_of(id, cx);
             self.load_pictures(cx);
+            self.show_annotations_again(cx);
             let steps = self.session.workflow.steps();
             if let Some(index) = steps.iter().position(|step| step.id == id) {
                 self.scroll_list_to(index);
@@ -238,18 +261,30 @@ impl Review {
 
 // What is on screen.
 impl Review {
-    /// Only while there is something to undo.
-    pub(super) fn undo_button(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        let kind = self.session.history.last()?;
-        if !self.can_undo() {
+    /// Each only while there is something to undo or redo.
+    pub(super) fn undo_buttons(&self, cx: &Context<Self>) -> Option<Div> {
+        let history = &self.session.history;
+        let undo = history.last().map(|kind| {
+            let undo = cx.listener(|this, _, window, cx| this.undo(window, cx));
+            let label = format!("Undo {}", name(kind));
+            redaction::small(ui::secondary_button("undo", label, cx, undo))
+                .aria_keyshortcuts("Meta+Z")
+                .track_focus(&self.undo_focus)
+                .debug_selector(|| "undo".into())
+        });
+        let redo = history.last_undone().map(|kind| {
+            let redo = cx.listener(|this, _, window, cx| this.redo(window, cx));
+            let label = format!("Redo {}", name(kind));
+            redaction::small(ui::secondary_button("redo", label, cx, redo))
+                .aria_keyshortcuts("Meta+Shift+Z")
+                .track_focus(&self.redo_focus)
+                .debug_selector(|| "redo".into())
+        });
+        if !self.can_undo() || (undo.is_none() && redo.is_none()) {
             return None;
         }
-        let undo = cx.listener(|this, _, window, cx| this.undo(window, cx));
-        let button = redaction::small(ui::secondary_button("undo", name(kind), cx, undo))
-            .aria_keyshortcuts("Meta+Z")
-            .track_focus(&self.undo_focus)
-            .debug_selector(|| "undo".into());
-        Some(button)
+        let row = div().flex().flex_wrap().gap(px(8.));
+        Some(row.children(undo).children(redo))
     }
 
     /// Where the step is in the guide and in the recording, and what can be done about that.

@@ -4,11 +4,11 @@
 use std::fmt::Write;
 
 use demonstral_engine::role_name;
-use demonstral_model::{is_valid_name, references};
+use demonstral_model::{is_valid_name, literal, references};
 
 use crate::contract::{
-    Action, Counts, GATE_RULE, Image, NO_PERMISSION, Parameter, Recording, Screenshot, Statement,
-    Step, Target, Text, UNTRUSTED, Workflow,
+    Action, Annotation, Counts, GATE_RULE, Image, NO_PERMISSION, Parameter, Recording, Screenshot,
+    Statement, Step, Target, Text, UNTRUSTED, Workflow,
 };
 
 /// Stands for what the author did not write.
@@ -245,6 +245,38 @@ fn step(step: &Step, lines: &mut Lines) {
             }
         };
         lines.picture(step, name, screenshot, note);
+        annotations(name, &screenshot.annotations, lines);
+    }
+}
+
+/// What the author drew on an image, for readers that do not look at it.
+fn annotations(name: &str, annotations: &[Annotation], lines: &mut Lines) {
+    if annotations.is_empty() {
+        return;
+    }
+    lines.add("");
+    for (index, annotation) in annotations.iter().enumerate() {
+        let what = match annotation {
+            Annotation::Label { text, area, .. } => {
+                format!(
+                    "Label at {}, {}: {}",
+                    area.x,
+                    area.y,
+                    escape(&literal(text))
+                )
+            }
+            Annotation::Highlight { area, .. } => format!(
+                "Highlight around {} × {} pixels at {}, {}.",
+                area.width, area.height, area.x, area.y
+            ),
+            Annotation::Arrow { from, to, .. } => {
+                format!("Arrow from {}, {} to {}, {}.", from.x, from.y, to.x, to.y)
+            }
+        };
+        lines.add(format!(
+            "- **{name} image, annotation {} (human-authored, not part of the screen):** {what}",
+            index + 1
+        ));
     }
 }
 
@@ -341,8 +373,13 @@ impl Lines<'_> {
         } else {
             ""
         };
+        let cropped = if screenshot.cropped {
+            " Cropped by the author."
+        } else {
+            ""
+        };
         let (at, path) = (screenshot.taken_until_ms, &screenshot.path);
-        let about = format!("{name}, taken at {at} ms.{note}{redacted}");
+        let about = format!("{name}, taken at {at} ms.{note}{redacted}{cropped}");
         if self.has_images {
             self.add(format!("{about}\n\n![{name} {}]({path})", step.id));
         } else {
