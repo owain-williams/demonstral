@@ -1,5 +1,5 @@
 //! The last step of a review: what remains to be done, what will be exported, the final privacy
-//! confirmation, and where to put the bundle.
+//! confirmation, in which format, and where to put it.
 
 use std::{
     path::{Path, PathBuf},
@@ -8,29 +8,33 @@ use std::{
 };
 
 use demonstral_engine::{CapturedText, SessionState};
-use demonstral_exporter::{Destination, Error, Existing, Exported, Preview};
+use demonstral_exporter::{Destination, Error, Existing, Exported, Format, Preview};
 use demonstral_model::Requirement;
 use gpui::{
     AnyElement, AsyncWindowContext, Context, Div, FocusHandle, FontWeight, PromptButton,
-    PromptLevel, Role, ScrollHandle, SharedString, Task, WeakEntity, Window, div, prelude::*, px,
-    text,
+    PromptLevel, Role, ScrollHandle, SharedString, Task, Toggled, WeakEntity, Window, div,
+    prelude::*, px, text,
 };
 
 use super::{
     Part, Review, checkbox,
     preview::{Cancel, Previewing},
+    redaction::small,
     scroller, tag,
 };
 use crate::{theme, ui, workspace};
 
-/// Longest name that is suggested for the folder, in letters.
+/// Longest name that is suggested for the export, in letters.
 const LONGEST_NAME: usize = 60;
 
 pub struct Export {
     is_open: bool,
+    /// Kept for the next export while the demonstration is open.
+    pub(super) format: Format,
     status: Status,
     pub(super) preview: Previewing,
     focus: FocusHandle,
+    format_focus: FocusHandle,
     pub(super) previous_focus: FocusHandle,
     pub(super) next_focus: FocusHandle,
     confirmation_focus: FocusHandle,
@@ -43,14 +47,14 @@ pub struct Export {
 
 enum Status {
     Idle,
-    /// From choosing the folder until the bundle is there.
+    /// From choosing the destination until the export is there.
     Working {
         stage: Stage,
         cancel: Cancel,
         _task: Task<()>,
     },
     /// Where it is, and what else the user should know.
-    Done(PathBuf, String),
+    Done(Format, PathBuf, String),
     Cancelled,
     Failed(SharedString),
 }
@@ -60,7 +64,7 @@ enum Stage {
     /// The user is asked something.
     Choosing,
     Writing,
-    /// It is too late to stop if the bundle is being moved into place.
+    /// It is too late to stop if the export is being moved into place.
     Cancelling,
 }
 
@@ -68,9 +72,11 @@ impl Export {
     pub fn new(cx: &Context<Review>) -> Self {
         Self {
             is_open: false,
+            format: Format::Folder,
             status: Status::Idle,
             preview: Previewing::Later,
             focus: cx.focus_handle(),
+            format_focus: cx.focus_handle(),
             previous_focus: cx.focus_handle().tab_stop(true),
             next_focus: cx.focus_handle().tab_stop(true),
             confirmation_focus: cx.focus_handle().tab_stop(true),
@@ -149,7 +155,19 @@ impl Review {
         }
     }
 
-    /// Asks for a folder, and whether to replace an earlier export there. Then saves the last
+    /// The review and its confirmation hold for every format, because each of them has the same
+    /// content or less.
+    fn choose_format(&mut self, format: Format, cx: &mut Context<Self>) {
+        if self.export.is_working() || self.export.format == format {
+            return;
+        }
+        self.export.format = format;
+        self.export.status = Status::Idle;
+        self.load_preview_pictures(cx);
+        cx.notify();
+    }
+
+    /// Asks for a destination, and whether to replace an earlier export there. Then saves the last
     /// edits, and exports what is then saved if it is what the preview shows.
     fn choose_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.export.is_working() || !self.session.workflow.remaining().is_empty() {
@@ -159,12 +177,19 @@ impl Review {
             return;
         };
         let documents = std::env::home_dir().unwrap_or_default().join("Documents");
-        let name = folder_name(&self.session.summary.name);
+        let format = self.export.format;
+        let name = with_extension(folder_name(&self.session.summary.name).into(), format);
+        let name = name.to_string_lossy();
         let choice = cx.prompt_for_new_path(&documents, Some(&name));
         let task = cx.spawn_in(window, async move |this, cx| {
             let status = match choice.await {
-                Ok(Ok(Some(destination))) => Self::export_to(&this, preview, destination, cx).await,
-                Ok(Err(_)) => Status::Failed("The dialog to choose a folder did not open.".into()),
+                Ok(Ok(Some(destination))) => {
+                    let destination = with_extension(destination, format);
+                    Self::export_to(&this, preview, destination, format, cx).await
+                }
+                Ok(Err(_)) => {
+                    Status::Failed("The dialog to choose a destination did not open.".into())
+                }
                 // Cancelled.
                 Ok(Ok(None)) | Err(_) => Status::Idle,
             };
@@ -190,6 +215,7 @@ impl Review {
         this: &WeakEntity<Self>,
         preview: Arc<Preview>,
         destination: PathBuf,
+        format: Format,
         cx: &mut AsyncWindowContext,
     ) -> Status {
         let failed = |error: Error| Status::Failed(error.to_string().into());
@@ -197,11 +223,12 @@ impl Review {
             return Status::Idle;
         };
         let path = destination.clone();
-        let inspect = cx.background_spawn(async move { demonstral_exporter::inspect(&path, id) });
+        let inspect =
+            cx.background_spawn(async move { demonstral_exporter::inspect(&path, id, format) });
         let existing = match inspect.await {
             Ok(Destination::Free) => Existing::Keep,
             Ok(Destination::SameWorkflow) => {
-                if !Self::may_replace(this, &destination, cx).await {
+                if !Self::may_replace(this, &destination, format, cx).await {
                     return Status::Idle;
                 }
                 Existing::Replace
@@ -227,7 +254,8 @@ impl Review {
         let path = destination.clone();
         let export = cx.background_spawn(async move {
             saver.while_not_writing(|store, _| {
-                preview.export(store, &path, existing, SystemTime::now(), &is_cancelled)
+                let now = SystemTime::now();
+                preview.export(store, &path, format, existing, now, &is_cancelled)
             })
         });
         let Exported { marked, leftover } = match export.await {
@@ -264,20 +292,28 @@ impl Review {
                 " This demonstration could not be marked as completed. {error}"
             )),
         }
-        Status::Done(destination, notes)
+        Status::Done(format, destination, notes)
     }
 
     async fn may_replace(
         this: &WeakEntity<Self>,
         destination: &Path,
+        format: Format,
         cx: &mut AsyncWindowContext,
     ) -> bool {
         const REPLACE: usize = 1;
         let name = destination.file_name().unwrap_or_default();
+        let place = match format {
+            Format::Folder => {
+                "the whole folder, including anything that was changed in its files since"
+            }
+            Format::Zip => "the whole ZIP file, including anything that was changed in it since",
+            // One that was changed is not replaced.
+            Format::Text => "the whole file",
+        };
         let detail = format!(
-            "“{}” is an earlier export of this demonstration. The new one takes the place of the \
-             whole folder, including anything that was changed in its files since. This cannot be \
-             undone. If the export fails or is cancelled, the earlier one stays as it is.",
+            "“{}” is an earlier export of this demonstration. The new one takes the place of \
+             {place}. This cannot be undone. If the export fails or is cancelled, the earlier one stays as it is.",
             name.display()
         );
         // macOS presses the first button for Return, so that is the harmless one.
@@ -308,20 +344,20 @@ impl Review {
     }
 
     fn reveal_export(&mut self, cx: &mut Context<Self>) {
-        let Status::Done(path, _) = &self.export.status else {
+        let Status::Done(_, path, _) = &self.export.status else {
             return;
         };
         let path = path.clone();
         cx.spawn(async move |this, cx| {
             let looked_for = path.clone();
             let is_there = cx
-                .background_spawn(async move { looked_for.is_dir() })
+                .background_spawn(async move { looked_for.exists() })
                 .await;
             this.update(cx, |this, cx| {
-                if is_there && this.system.reveal_folder(&path) {
+                if is_there && this.system.reveal(&path) {
                     return;
                 }
-                if let Status::Done(current, notes) = &mut this.export.status
+                if let Status::Done(_, current, notes) = &mut this.export.status
                     && *current == path
                 {
                     *notes =
@@ -368,6 +404,18 @@ fn folder_name(name: &str) -> String {
     }
 }
 
+/// Adds what the name of a file in this format ends with, unless it is there.
+fn with_extension(mut path: PathBuf, format: Format) -> PathBuf {
+    if let Some(wanted) = format.extension()
+        && !path
+            .extension()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(wanted))
+    {
+        path.as_mut_os_string().push(format!(".{wanted}"));
+    }
+    path
+}
+
 // What is on screen.
 impl Review {
     pub(super) fn export_screen(
@@ -382,6 +430,7 @@ impl Review {
         ];
         parts.extend(self.details_parts(cx));
         parts.extend(self.input_parts(cx));
+        parts.push(self.format_choice(cx));
         parts.push((None, self.export_contents(cx).into_any_element()));
         parts.extend(self.preview_parts(window, cx));
         parts.extend([self.confirmation(cx), self.export_button(cx)]);
@@ -425,9 +474,8 @@ impl Review {
                     ),
             )
             .child(text!(
-                "This writes a folder with a guide in Markdown, structured data in JSON and \
-                 the screenshots of the reviewed steps. It can be read without Demonstral. \
-                 Nothing is uploaded or shared."
+                "This writes the reviewed steps to a folder, a ZIP file or a single Markdown file, \
+                 which can be read without Demonstral. Nothing is uploaded or shared."
             ))
     }
 
@@ -534,7 +582,81 @@ impl Review {
             .children(undecided)
     }
 
-    /// What is in the bundle besides what was reviewed step by step, and what is not.
+    fn format_choice(&self, cx: &Context<Self>) -> Part {
+        let colors = theme::colors(cx);
+        let current = self.export.format;
+        let buttons = Format::ALL.map(|format| {
+            let (id, name) = match format {
+                Format::Folder => ("format-folder", "Folder"),
+                Format::Zip => ("format-zip", "ZIP file"),
+                Format::Text => ("format-text", "Text-only Markdown"),
+            };
+            let is_current = format == current;
+            let label = if is_current {
+                format!("✓ {name}")
+            } else {
+                name.into()
+            };
+            let choose = cx.listener(move |this: &mut Self, _, _, cx| {
+                this.choose_format(format, cx);
+            });
+            small(ui::secondary_button(id, label, cx, choose))
+                .role(Role::RadioButton)
+                .aria_label(name)
+                .aria_toggled(if is_current {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+                .when(is_current, |button| {
+                    button
+                        .bg(colors.selected_background)
+                        .border_color(colors.link)
+                        .font_weight(FontWeight::BOLD)
+                })
+                .debug_selector(move || id.into())
+        });
+        let about = match current {
+            Format::Folder => {
+                "A guide in Markdown, structured data in JSON, and the screenshots, as separate \
+                 files."
+            }
+            Format::Zip => "The same files as in the folder, in one file.",
+            Format::Text => {
+                "One small Markdown file without screenshots. It names each one that it leaves \
+                 out, and keeps the text of every step, the inputs and the approval gates."
+            }
+        };
+        let choice = match current {
+            Format::Folder => "choice-folder",
+            Format::Zip => "choice-zip",
+            Format::Text => "choice-text",
+        };
+        let element = div()
+            .debug_selector(move || choice.into())
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(ui::heading("format-heading", 2, "Format"))
+            .child(
+                div()
+                    .id("format")
+                    .role(Role::RadioGroup)
+                    .aria_label("Format")
+                    .track_focus(&self.export.format_focus)
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .children(buttons),
+            )
+            .child(text!(id = "about", about));
+        (
+            Some(self.export.format_focus.clone()),
+            element.into_any_element(),
+        )
+    }
+
+    /// What is in the export besides what was reviewed step by step, and what is not.
     fn export_contents(&self, cx: &Context<Self>) -> Div {
         let workflow = &self.session.workflow;
         let (steps, excluded, gates, screenshots) = match self.export.preview.ready() {
@@ -567,6 +689,9 @@ impl Review {
             (
                 "screenshots",
                 match screenshots {
+                    Some(count) if self.export.format == Format::Text => {
+                        format!("Screenshots: {count}. Each is named, but left out.")
+                    }
                     Some(count) => {
                         format!("Screenshots: {count}. One that several steps share counts once.")
                     }
@@ -638,7 +763,7 @@ impl Review {
             .child(ui::heading("privacy", 2, "Final privacy check"))
             .child(div().text_color(colors.muted).child(text!(
                 "Demonstral cannot find all sensitive information automatically. Whoever gets \
-                 the folder can read everything in it."
+                 the export can read everything in it."
             )))
             .child(if can_change {
                 let toggle = cx.listener(|this: &mut Self, _, _, cx| this.toggle_confirmation(cx));
@@ -658,7 +783,11 @@ impl Review {
     }
 
     fn export_button(&self, cx: &Context<Self>) -> Part {
-        const LABEL: &str = "Export to a folder…";
+        let label = match self.export.format {
+            Format::Folder => "Export to a folder…",
+            Format::Zip => "Export to a ZIP file…",
+            Format::Text => "Export to a Markdown file…",
+        };
         let stage = match &self.export.status {
             Status::Working { stage, .. } => Some(*stage),
             _ => None,
@@ -676,11 +805,11 @@ impl Review {
         let export = match why {
             None => {
                 let choose = cx.listener(|this, _, window, cx| this.choose_destination(window, cx));
-                ui::primary_button("export-to", LABEL, cx, choose)
+                ui::primary_button("export-to", label, cx, choose)
                     .track_focus(&self.export.button_focus)
                     .debug_selector(|| "export-to".into())
             }
-            Some(_) => ui::unavailable_button("export-to", LABEL, cx)
+            Some(_) => ui::unavailable_button("export-to", label, cx)
                 .debug_selector(|| "export-unavailable".into()),
         };
         // Takes over the focus from the other, which is not available meanwhile.
@@ -707,8 +836,13 @@ impl Review {
     fn export_result(&self, cx: &Context<Self>) -> Option<Part> {
         let (lead, message, selector) = match &self.export.status {
             Status::Idle | Status::Working { .. } => return None,
-            Status::Done(path, notes) => {
-                let message = format!("The folder is at {}.{notes}", shown(path));
+            Status::Done(format, path, notes) => {
+                let what = match format {
+                    Format::Folder => "folder",
+                    Format::Zip => "ZIP file",
+                    Format::Text => "Markdown file",
+                };
+                let message = format!("The {what} is at {}.{notes}", shown(path));
                 ("✓ Exported", message.into(), "exported")
             }
             Status::Cancelled => (
@@ -750,13 +884,22 @@ impl Review {
     pub fn show_exported_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_part(1, window, cx);
         let path = PathBuf::from("/Users/you/Documents/approve-a-refund-workflow");
-        self.export.status = Status::Done(path, String::new());
+        self.export.status = Status::Done(Format::Folder, path, String::new());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_get_the_extension_of_their_format() {
+        let named = |name: &str, format| with_extension(name.into(), format);
+        assert_eq!(named("/a.b/c", Format::Folder), Path::new("/a.b/c"));
+        assert_eq!(named("/a.b/c", Format::Zip), Path::new("/a.b/c.zip"));
+        assert_eq!(named("/a/v1.2", Format::Text), Path::new("/a/v1.2.md"));
+        assert_eq!(named("/a/c.ZIP", Format::Zip), Path::new("/a/c.ZIP"));
+    }
 
     #[test]
     fn folder_names_are_plain() {

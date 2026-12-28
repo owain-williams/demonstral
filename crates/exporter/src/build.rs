@@ -20,8 +20,8 @@ use crate::{
         SCHEMA_VERSION, Screenshot, Statement, Step, Target, Text, Timing, UNTRUSTED, Workflow,
     },
     files::Files,
-    markdown::{self, Section},
-    screenshot_path,
+    markdown::{self, Alone, Section},
+    screenshot_path, text_only,
 };
 
 const HUMAN: &str = "human-authored";
@@ -47,6 +47,8 @@ pub struct Built {
     pub counts: Counts,
     /// `workflow.md`, in parts.
     pub guide: Vec<Section>,
+    /// A text-only export, in parts.
+    pub text: Vec<Section>,
     pub images: Vec<PreviewImage>,
     pub manifest: Vec<u8>,
     pub workflow: Vec<u8>,
@@ -106,15 +108,22 @@ pub fn write(
         manual_verification: statements(&details.verification),
         unresolved_questions: statements(&details.questions),
         known_limitations: statements(&details.limitations),
-        limitations: limitations(session, &included),
+        limitations: limitations(session, &included, true),
     };
     let workflow_json = json(&workflow)?;
     files.add("workflow.json", &workflow_json)?;
-    let guide = markdown::workflow(&workflow, &counts);
-    let text: String = guide.iter().map(|section| &*section.markdown).collect();
-    files.add("workflow.md", text.as_bytes())?;
+    let guide = markdown::workflow(&workflow, &counts, None);
+    files.add("workflow.md", markdown::join(&guide).as_bytes())?;
     let events = events(session, &included)?;
     files.add("events.jsonl", &events)?;
+
+    let recording = recording(session, &workflow);
+    let alone = Alone {
+        recording: &recording,
+        limitations: &limitations(session, &included, false),
+    };
+    let text = markdown::workflow(&workflow, &counts, Some(&alone));
+    let text = text_only::seal(text, workflow.id);
 
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
@@ -133,7 +142,7 @@ pub fn write(
             final_privacy_confirmation: true,
         },
         counts,
-        recording: recording(session, &workflow),
+        recording,
         limitations: workflow.limitations,
         files: files.listed(),
     };
@@ -144,6 +153,7 @@ pub fn write(
         revision: workflow.revision,
         counts,
         guide,
+        text,
         images,
         manifest: manifest_json,
         workflow: workflow_json,
@@ -530,7 +540,15 @@ fn recording(session: &Session, workflow: &Workflow) -> Recording {
     }
 }
 
-fn limitations(session: &Session, included: &[&model::Step]) -> Vec<String> {
+/// `has_manifest` is whether it is there to be referred to.
+fn limitations(session: &Session, included: &[&model::Step], has_manifest: bool) -> Vec<String> {
+    let listed = |under: &str| {
+        if has_manifest {
+            format!("The manifest lists when, under recording.{under}.")
+        } else {
+            "“Gaps in the recording” lists when.".into()
+        }
+    };
     let mut limitations: Vec<String> = ALWAYS.map(String::from).into();
     // All of them: a combined step can have events from before and after those of another.
     let recorded = included.iter().flat_map(|step| &step.source_events);
@@ -546,18 +564,16 @@ fn limitations(session: &Session, included: &[&model::Step]) -> Vec<String> {
             .push("The recording ended unexpectedly, so the last actions can be missing.".into());
     }
     if !session.journal.incomplete.is_empty() {
-        limitations.push(
-            "Some clicks or text entries can be missing. The manifest lists when, under \
-             recording.incomplete."
-                .into(),
-        );
+        limitations.push(format!(
+            "Some clicks or text entries can be missing. {}",
+            listed("incomplete")
+        ));
     }
     if !session.journal.gaps().is_empty() {
-        limitations.push(
-            "Recording was paused or suspended. What happened then was not recorded. The manifest \
-             lists when, under recording.pauses."
-                .into(),
-        );
+        limitations.push(format!(
+            "Recording was paused or suspended. What happened then was not recorded. {}",
+            listed("pauses")
+        ));
     }
     limitations
 }

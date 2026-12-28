@@ -240,6 +240,11 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and pre
 | EX-19 | After moving, combining and adding steps, `workflow.md` has them in the order of the guide, names the recorded events of each, and marks the added one as human-authored | not yet verified | | | | |
 | EX-20 | Two inputs with the same name, an unknown `{{name}}` in a step and an unconfirmed example each block the export, and the export screen names the input or the step | not yet verified | | | | |
 | EX-21 | Changing an input asks for the final privacy check again. `workflow.md` and `workflow.json` have every input with its type, whether it is required, description, options and confirmed example | not yet verified | | | | |
+| EX-22 | "ZIP file" under Format exports one `.zip`. Opening it in Finder gives a folder with the same files as a folder export, and only `exportedAt` in `manifest.json` differs | not yet verified | | | | |
+| EX-23 | "Text-only Markdown" exports one `.md` file that matches the preview, has no images and names each one that is left out, and has the approval gates and the gaps in the recording | not yet verified | | | | |
+| EX-24 | Exporting a ZIP or text-only file over an earlier one of the same demonstration asks first. Over any other file, or a text-only export that you have edited, it says "Not exported" and leaves it unchanged | not yet verified | | | | |
+| EX-25 | "Show in Finder" selects an exported ZIP or Markdown file. The save dialog suggests a name with the right ending, and a name typed without it gets it | not yet verified | | | | |
+| EX-26 | The format can be chosen using only the keyboard with visible focus, and VoiceOver reads which one is chosen | not yet verified | | | | |
 
 ## Fixture app
 

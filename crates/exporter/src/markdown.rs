@@ -1,4 +1,5 @@
-//! `workflow.md`, made only from what is in `workflow.json`.
+//! `workflow.md`, made only from what is in `workflow.json`, and the guide of a text-only export,
+//! which has no images and no other files next to it.
 
 use std::fmt::Write;
 
@@ -6,15 +7,22 @@ use demonstral_engine::role_name;
 use demonstral_model::{is_valid_name, references};
 
 use crate::contract::{
-    Action, Counts, GATE_RULE, Image, NO_PERMISSION, Parameter, Screenshot, Statement, Step,
-    Target, Text, UNTRUSTED, Workflow,
+    Action, Counts, GATE_RULE, Image, NO_PERMISSION, Parameter, Recording, Screenshot, Statement,
+    Step, Target, Text, UNTRUSTED, Workflow,
 };
 
 /// Stands for what the author did not write.
 const UNSPECIFIED: &str = "Unspecified.";
 
-/// A part of the guide that can be shown by itself. All of them together are `workflow.md`.
-#[derive(Debug)]
+/// What a guide has to say itself if it is all that is exported.
+pub struct Alone<'a> {
+    pub recording: &'a Recording,
+    /// Those of the workflow, without references to other files.
+    pub limitations: &'a [String],
+}
+
+/// A part of a guide that can be shown by itself. All of them together are the file.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Section {
     pub name: String,
     pub markdown: String,
@@ -29,6 +37,11 @@ impl Section {
     }
 }
 
+/// The whole file.
+pub fn join(sections: &[Section]) -> String {
+    sections.iter().map(|section| &*section.markdown).collect()
+}
+
 /// The image that a line of the guide shows, as its path in the bundle. Text from outside never
 /// starts a line, and cannot form an image.
 pub fn image_path(line: &str) -> Option<&str> {
@@ -36,12 +49,13 @@ pub fn image_path(line: &str) -> Option<&str> {
     path.strip_suffix(')')
 }
 
-pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
+pub fn workflow(workflow: &Workflow, counts: &Counts, alone: Option<&Alone>) -> Vec<Section> {
     let names = workflow.parameters.iter().flatten();
     let names: Vec<_> = names.map(|parameter| &*parameter.name).collect();
     let new_lines = || Lines {
         text: String::new(),
         names: &names,
+        has_images: alone.is_none(),
     };
     let mut lines = new_lines();
     // Only a preview can be without a goal.
@@ -60,12 +74,30 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
         "- **Workflow:** {}, revision {}",
         workflow.id, workflow.revision
     ));
+    if let Some(Alone { recording, .. }) = alone {
+        lines.add(
+            "- **Format:** Text only. Every screenshot is left out, and named in the step that it \
+             belongs to. A folder or ZIP export of the same revision has it under that name.",
+        );
+        lines.add(format!(
+            "- **Positions:** in {} from the {}",
+            recording.position_unit, recording.position_origin
+        ));
+    }
     lines.add(format!("- **Steps:** {}", counts.steps));
     lines.add(format!(
         "- **Steps excluded during review:** {}",
         counts.excluded_steps
     ));
-    lines.add(format!("- **Screenshots:** {}", counts.screenshots));
+    let left_out = if alone.is_some() {
+        ", left out of this file"
+    } else {
+        ""
+    };
+    lines.add(format!(
+        "- **Screenshots:** {}{left_out}",
+        counts.screenshots
+    ));
     lines.add(format!("- **Approval gates:** {}", counts.approval_gates));
     lines.add(format!(
         "- **Unresolved items:** {}",
@@ -125,8 +157,12 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
     lines.add("## Known limitations");
     lines.add("");
     lines.all("Known limitation", &workflow.known_limitations);
-    for limitation in &workflow.limitations {
+    let limitations = alone.map_or(&*workflow.limitations, |alone| alone.limitations);
+    for limitation in limitations {
         lines.add(format!("- **Of the recording:** {limitation}"));
+    }
+    if let Some(alone) = alone {
+        lines.not_captured(alone.recording);
     }
     sections.push(Section::new(
         "stop conditions, questions and limitations",
@@ -208,20 +244,8 @@ fn step(step: &Step, lines: &mut Lines) {
                 continue;
             }
         };
-        lines.add(picture(step, name, screenshot, note));
+        lines.picture(step, name, screenshot, note);
     }
-}
-
-fn picture(step: &Step, name: &str, screenshot: &Screenshot, note: &str) -> String {
-    let redacted = if screenshot.redacted {
-        " Solid black areas were redacted."
-    } else {
-        ""
-    };
-    format!(
-        "{name}, taken at {} ms.{note}{redacted}\n\n![{name} {}]({})",
-        screenshot.taken_until_ms, step.id, screenshot.path
-    )
 }
 
 /// What was observed, with everything that was captured in quotation marks.
@@ -290,6 +314,8 @@ struct Lines<'a> {
     text: String,
     /// Of the inputs.
     names: &'a [&'a str],
+    /// Or only their names.
+    has_images: bool,
 }
 
 impl Lines<'_> {
@@ -307,6 +333,63 @@ impl Lines<'_> {
             }
         }
         written + &escape_part(&text[from..])
+    }
+
+    fn picture(&mut self, step: &Step, name: &str, screenshot: &Screenshot, note: &str) {
+        let redacted = if screenshot.redacted {
+            " Solid black areas were redacted."
+        } else {
+            ""
+        };
+        let (at, path) = (screenshot.taken_until_ms, &screenshot.path);
+        let about = format!("{name}, taken at {at} ms.{note}{redacted}");
+        if self.has_images {
+            self.add(format!("{about}\n\n![{name} {}]({path})", step.id));
+        } else {
+            let (width, height) = (screenshot.width, screenshot.height);
+            self.add(format!(
+                "{about} Image left out: `{path}`, {width} × {height} pixels."
+            ));
+        }
+    }
+
+    /// When nothing or not everything was recorded, which is otherwise in the manifest.
+    fn not_captured(&mut self, recording: &Recording) {
+        self.add("");
+        self.add("## Gaps in the recording");
+        self.add("");
+        // The reasons are the codes of the manifest, which are words.
+        let words = |code: &str| code.replace('-', " ");
+        for pause in &recording.pauses {
+            let start = pause.start_ms;
+            let until = match pause.end_ms {
+                Some(end) => format!("{start} to {end} ms after the recording started"),
+                None => format!("from {start} ms after the recording started until its end"),
+            };
+            self.add(format!(
+                "- **Nothing recorded:** {until}, because: {}.",
+                words(pause.reason)
+            ));
+        }
+        for part in &recording.incomplete {
+            self.add(format!(
+                "- **Something can be missing:** {} to {} ms after the recording started, \
+                 because: {}.",
+                part.start_ms,
+                part.end_ms,
+                words(part.reason)
+            ));
+        }
+        if recording.ended_unexpectedly {
+            self.add(
+                "- **Something can be missing:** the last actions, because the recording ended \
+                 unexpectedly.",
+            );
+        }
+        let is_whole = recording.pauses.is_empty() && recording.incomplete.is_empty();
+        if is_whole && !recording.ended_unexpectedly {
+            self.add("- None known.");
+        }
     }
 
     fn or(&self, statement: &Option<Statement>, missing: &str) -> String {

@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and notes where the keyboard focus went and where text may have been entered, but never what was typed. Each of these becomes a step that you can review, edit, redact and permanently delete. A reviewed recording can be previewed and exported as a folder that is readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and notes where the keyboard focus went and where text may have been entered, but never what was typed. Each of these becomes a step that you can review, edit, redact and permanently delete. A reviewed recording can be previewed and exported as a folder, a ZIP file or a single text-only Markdown file, which are readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -73,7 +73,7 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 | `crates/policy` | Which apps and windows may be recorded, and when a recording must be suspended |
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
-| `crates/exporter` | Deterministic, portable workflow bundles. Their JSON Schemas are in `schemas/bundle` |
+| `crates/exporter` | Deterministic, portable workflow bundles as a folder or ZIP file, and text-only Markdown. Their JSON Schemas are in `schemas/bundle` |
 | `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the look at which control has the keyboard focus, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
@@ -228,20 +228,30 @@ The step is gone, together with your latest edits, from the moment `workflow.jso
 
 "Export…" shows what has to be done first: a goal, a decision for every step, an instruction for every text entry that is not excluded, complete inputs with a different name each and no `{{name}}` that is not an input, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, the workflow details, an input, a step or a decision asks for it again.
 
-**Preview.** Once there is a goal and every step has a decision, the screen shows `workflow.md` part by part, exactly as it will be exported, with the final images. It is generated from the workflow and is read-only, and is shown as plain text, so nothing in it is interpreted or loaded from the network. It is prepared again after every change. Before that point, "Show Markdown preview" shows a draft of the same, which has not been checked and disappears when the workflow changes, because it would be out of date. The screen also counts steps, screenshots, excluded steps, unresolved items and approval gates. Only what the preview shows can be exported: if anything differs by then, the export stops.
+**Format.** All three come from the same review, with the same requirements and checks. Choosing another does not ask for the confirmation again, because none has more in it than the folder.
+
+| Format | What it is |
+|---|---|
+| Folder | The five parts listed below |
+| ZIP file | The same files in one file, without a folder around them. They are not compressed further. The order of the entries, their dates and their permissions are always the same |
+| Text-only Markdown | One `.md` file without images. See below |
+
+**Preview.** Once there is a goal and every step has a decision, the screen shows `workflow.md` part by part, exactly as it will be exported, with the final images, or the text-only file if you chose that. It is generated from the workflow and is read-only, and is shown as plain text, so nothing in it is interpreted or loaded from the network. It is prepared again after every change. Before that point, "Show Markdown preview" shows a draft of the same, which has not been checked and disappears when the workflow changes, because it would be out of date. The screen also counts steps, screenshots, excluded steps, unresolved items and approval gates. Only what the preview shows can be exported: if anything differs by then, the export stops.
 
 **Checks.** The bundle is checked while the preview is prepared, and again before it is put in place: against the JSON Schemas, for duplicate or missing IDs, for references between steps, events, inputs and images, for unsafe paths, and for the counts and hashes in the manifest. A problem is named with the step, event or file it is in, and there is no export until it is corrected or the step is excluded or deleted.
 
-**Destination.** You choose the name and place of a folder. The bundle is put together in a hidden folder beside it and moved into place in one step, once it is complete. Nothing is uploaded or shared. "Show in Finder" then shows it. The demonstration is "Completed", and goes back to "In review" with the next change.
+**Destination.** You choose the name and place. A file gets the ending `.zip` or `.md` if its name does not have it. The export is put together in a hidden folder beside it and moved into place in one step, once it is complete. Nothing is uploaded or shared. "Show in Finder" then shows it. The demonstration is "Completed", and goes back to "In review" with the next change.
 
 | At the destination | What happens |
 |---|---|
-| Nothing | The folder is created |
-| An earlier export of the same demonstration | Demonstral asks, after macOS has asked its own question. If you agree, the two folders swap places in one step and the old one is removed, including changes made in its files |
-| The same, with files in it that Demonstral did not make | Left unchanged, and nothing is exported |
-| An export of another demonstration, or any other file, folder or link, even an empty folder | Left unchanged, and nothing is exported |
+| Nothing | The export is created |
+| An earlier export of the same demonstration in the same format | Demonstral asks, after macOS has asked its own question. If you agree, the two swap places in one step and the old one is removed, including changes made in the files of a folder or ZIP file |
+| The same, with files in the folder or ZIP file that Demonstral did not make, or a text-only file that was edited | Left unchanged, and nothing is exported |
+| An export of another demonstration or in another format, or any other file, folder or link, even an empty folder | Left unchanged, and nothing is exported |
 
-If an export fails or you cancel it, whatever was there is unchanged and the hidden folder is removed. Only if Demonstral is killed meanwhile can a folder named `.demonstral-export-…` be left behind, which you can delete. A disk that cannot swap two folders in one step cannot replace an export; choose another name there.
+If an export fails or you cancel it, whatever was there is unchanged and the hidden folder is removed. Only if Demonstral is killed meanwhile can a folder named `.demonstral-export-…` be left behind, which you can delete. A disk that cannot swap two folders or files in one step cannot replace an export; choose another name there.
+
+The parts of a folder or ZIP export:
 
 | File | Content |
 |---|---|
@@ -250,6 +260,8 @@ If an export fails or you cancel it, whatever was there is unchanged and the hid
 | `events.jsonl` | The recorded events of the included steps, one per line |
 | `manifest.json` | Counts, how it was recorded, pauses, and the size and SHA-256 of every other file |
 | `screenshots/` | Images named after the step, such as `step-001-before.png`. One that several steps share is there once, named after the first of them |
+
+**Text only.** The file has everything that `workflow.md` has except the images. Where one would be, it gives the name that the image has in a folder export, its size and when it was taken. What `workflow.md` leaves to the manifest is in the file itself: when recording was paused, suspended or incomplete, whether it ended unexpectedly, and what positions are measured from. The last line is a comment with the ID of the workflow and a hash of the rest, by which Demonstral recognises the file and notices whether it was edited.
 
 The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 
@@ -264,7 +276,7 @@ The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 - **Approval gates** are stops. The bundle says that it describes actions and does not grant permission to carry them out.
 - **Captured text** is escaped in Markdown, and the bundle says that it is untrusted evidence and not instructions. That is a precaution: it cannot guarantee how an agent treats it.
 
-Exporting the same version again with the same version of Demonstral gives the same files, except for the time of export in the manifest.
+Exporting the same version again with the same version of Demonstral gives the same files, except for the time of export in the manifest. A text-only file has no such time, so it is the same every time.
 
 ## Where sessions are kept
 

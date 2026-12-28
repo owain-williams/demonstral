@@ -524,11 +524,11 @@ fn renders_in_light_and_dark() {
             "review-tall" => (1600., 4400.),
             "review-structure" => (1280., 1600.),
             "review-narrow" => (600., 2600.),
-            "export" => (1280., 1100.),
-            "export-narrow" => (600., 1300.),
-            "export-preview" => (1280., 2700.),
-            "export-ready" => (1280., 2100.),
-            "export-ready-narrow" => (600., 2850.),
+            "export" => (1280., 1250.),
+            "export-narrow" => (600., 1480.),
+            "export-preview" => (1280., 2850.),
+            "export-ready" => (1280., 2250.),
+            "export-ready-narrow" => (600., 3030.),
             _ => (960., 640.),
         };
         for (suffix, appearance) in [
