@@ -106,19 +106,21 @@ impl Recorder {
         self.status.state.is_active()
     }
 
-    pub fn pause_or_resume(&mut self, cx: &mut Context<Self>) {
-        let now = cx.background_executor().now();
+    /// Never resumes, even if the guard has suspended the recording since the button was
+    /// drawn. A suspension that needs an explicit Resume is then left as it is.
+    pub fn pause(&mut self, cx: &mut Context<Self>) {
         self.refused = None;
-        let changed = if can_pause(self.live.status(now).state) {
-            self.live.pause(now).is_ok()
-        } else {
-            let resumed = self.live.resume(now);
-            if let Err(ResumeRefused::Unsafe(reason)) = resumed {
-                self.refused = Some(reason);
-            }
-            resumed.is_ok()
+        let paused = self.live.pause(cx.background_executor().now());
+        self.changed(paused.is_ok(), cx);
+    }
+
+    pub fn resume(&mut self, cx: &mut Context<Self>) {
+        let resumed = self.live.resume(cx.background_executor().now());
+        self.refused = match resumed {
+            Err(ResumeRefused::Unsafe(reason)) => Some(reason),
+            _ => None,
         };
-        self.changed(changed, cx);
+        self.changed(resumed.is_ok(), cx);
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
@@ -178,6 +180,11 @@ impl Recorder {
     #[cfg(test)]
     pub fn status(&self) -> &Status {
         &self.status
+    }
+
+    #[cfg(test)]
+    pub fn live(&self) -> &LiveRecording {
+        &self.live
     }
 
     #[cfg(test)]
@@ -262,16 +269,17 @@ fn figures(status: &Status, cx: &App) -> Div {
         }))
 }
 
-fn controls(recorder: &Entity<Recorder>, cx: &App) -> Div {
-    let toggle = |label, button: fn(_, _, &App, _) -> _| {
-        let recorder = recorder.clone();
-        button("pause-or-resume", label, cx, move |cx: &mut App| {
-            recorder.update(cx, |recorder, cx| recorder.pause_or_resume(cx));
-        })
-    };
+/// `toggle_focus` keeps the focus when Pause and Resume replace each other. They have
+/// different IDs, so that a click begun on one can never end on the other.
+fn controls(recorder: &Entity<Recorder>, toggle_focus: &FocusHandle, cx: &App) -> Div {
+    let target = recorder.clone();
     let toggle = match recorder.read(cx).status.state {
-        state if can_pause(state) => toggle("Pause", control),
-        SessionState::Paused(_) => toggle("Resume", main_control),
+        state if can_pause(state) => control("pause", "Pause", cx, move |cx| {
+            target.update(cx, |recorder, cx| recorder.pause(cx));
+        }),
+        SessionState::Paused(_) => main_control("resume", "Resume", cx, move |cx| {
+            target.update(cx, |recorder, cx| recorder.resume(cx));
+        }),
         // Already stopping.
         _ => return div(),
     };
@@ -279,7 +287,7 @@ fn controls(recorder: &Entity<Recorder>, cx: &App) -> Div {
     div()
         .flex()
         .gap(px(12.))
-        .child(toggle)
+        .child(toggle.track_focus(toggle_focus))
         .child(control("stop", "Stop", cx, move |cx| {
             stopped.update(cx, |recorder, cx| recorder.stop(cx));
         }))
@@ -308,12 +316,16 @@ fn main_control(
 /// What the app's own window shows during a recording.
 pub struct RecordingScreen {
     recorder: Entity<Recorder>,
+    toggle_focus: FocusHandle,
 }
 
 impl RecordingScreen {
     pub fn new(recorder: Entity<Recorder>, cx: &mut Context<Self>) -> Self {
         cx.observe(&recorder, |_, _, cx| cx.notify()).detach();
-        Self { recorder }
+        Self {
+            recorder,
+            toggle_focus: cx.focus_handle().tab_stop(true),
+        }
     }
 
     pub fn recorder(&self) -> &Entity<Recorder> {
@@ -345,7 +357,7 @@ impl Render for RecordingScreen {
                     )),
             )
             .child(figures(&recorder.status, cx))
-            .child(controls(&self.recorder, cx))
+            .child(controls(&self.recorder, &self.toggle_focus, cx))
             .child(div().max_w(px(640.)).text_color(muted).child(text!(
                 "The recorder panel has the same controls and stays above other apps. Closing \
                  the panel, closing this window or quitting Demonstral stops the recording and \
@@ -359,6 +371,7 @@ impl Render for RecordingScreen {
 pub struct Panel {
     recorder: Entity<Recorder>,
     focus_handle: FocusHandle,
+    toggle_focus: FocusHandle,
 }
 
 impl Panel {
@@ -416,6 +429,7 @@ impl Panel {
         Self {
             recorder,
             focus_handle,
+            toggle_focus: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -455,7 +469,7 @@ impl Panel {
                     ),
             )
             .child(figures(&recorder.status, cx))
-            .child(controls(&self.recorder, cx))
+            .child(controls(&self.recorder, &self.toggle_focus, cx))
             .into_any_element()
     }
 }

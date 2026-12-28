@@ -103,12 +103,12 @@ About ten times a second during a recording, Demonstral checks whether the chose
 | Reason | How recording goes on |
 |---|---|
 | Another window is active, including Demonstral's own main window | By itself, on returning to the chosen window |
-| It is unclear whose window is active. For now this includes every menu, sheet and dialog | By itself, once only the chosen window is in use |
+| It is unclear whose window is active. For now this includes every open menu, and any sheet, dialog or other window in front of the chosen one, whichever app it belongs to | By itself, once only the chosen window is in use |
 | A macOS permission was turned off | Press Resume, once it is on again |
 | The chosen window closed | It cannot; press Stop |
 | A secure field has focus | Press Resume, once it does not |
 | An app turned on secure keyboard entry | Press Resume, once it is off |
-| The checks failed, or none finished for a second | Press Resume, once they work |
+| The checks failed, for example because the app cannot report which control has focus, or none finished for a second | Press Resume, once they work |
 
 Resume is refused, with the reason, while the cause remains. A manual pause never ends by itself, and pressing Pause while suspended prevents an automatic resume. A recording starts out suspended, until the chosen window is active. All that is kept of a suspension is when it started and ended, and the kind of reason.
 

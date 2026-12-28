@@ -40,7 +40,7 @@ fn click(selector: &'static str, cx: &mut VisualTestContext) {
 }
 
 /// Presses and releases a key, which is what activates a focused button.
-fn press(key: &'static str, cx: &mut VisualTestContext) {
+pub fn press(key: &'static str, cx: &mut VisualTestContext) {
     let keystroke = Keystroke::parse(key).unwrap();
     cx.simulate_event(KeyDownEvent {
         keystroke: keystroke.clone(),

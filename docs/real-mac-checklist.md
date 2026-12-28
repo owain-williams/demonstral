@@ -97,6 +97,8 @@ Start the fixture with `./scripts/fixture`, choose Fixture Controls and start re
 | AS-11 | Clicking the panel's buttons does not itself suspend the recording. Resume in Demonstral's main window waits, and recording resumes on returning to the chosen window | not yet verified | | | | |
 | AS-12 | AS-01, AS-02 and AS-05 give the same results with a browser window, using a password field on a local test page. Note any popup, find bar or suggestion list that suspends | not yet verified | | | | |
 | AS-13 | All text fits in the panel for each reason, and VoiceOver reads the state and the reason | not yet verified | | | | |
+| AS-14 | Opening a menu bar extra such as Wi-Fi or Control Centre over Fixture Controls, a system dialog in front of it, and a notification on it each suspend, and recording resumes when they are gone. The recorder panel, the Dock and the menu bar do not suspend, also when the panel is over the window | not yet verified | | | | |
+| AS-15 | Try several ordinary apps, including a browser and one built with Electron. Note any that always suspends because it cannot report focus, or because a tool floats above it | not yet verified | | | | |
 
 ## Fixture app
 

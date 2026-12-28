@@ -80,15 +80,15 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 
 ## The guard during a recording
 
-`Guard` in `crates/platform/src/guard.rs` applies the choices above to a running recording. It checks permissions, whether the window exists, the active window, focus and secure input, with a pause of 100 ms between checks. `crates/policy/src/surroundings.rs` decides which results suspend. **No run with Accessibility granted has been made, so none of this is verified on a real Mac**; see AS-01 to AS-13 in the checklist.
+`Guard` in `crates/platform/src/guard.rs` applies the choices above to a running recording. It checks permissions, whether the window exists, the active window, focus and secure input, with a pause of 100 ms between checks. `crates/policy/src/surroundings.rs` decides which results suspend. **No run with Accessibility granted has been made, so none of this is verified on a real Mac**; see AS-01 to AS-15 in the checklist.
 
 - **It polls.** A change is noticed at the next check, so later capture code must not rely on the last result alone: check again before accepting an interaction or image.
 - **A slow app:** Demonstral waits at most 0.25 seconds for each accessibility reply. If no check finishes for a second, recording suspends and needs an explicit Resume.
-- **Menus, sheets and popups:** all count as unknown ownership. The guard looks for an open menu of the app, or a window of the app at least 40 points wide and high in front of the selected one. A browser's suggestion list or find bar may therefore suspend too. Tying them to their window comes later.
-- **Secure fields without accessibility data:** an app that does not report which control has focus is not treated as unsafe. Only system secure input can then reveal a password field.
+- **Menus, sheets and popups:** all count as unknown ownership. The guard looks for an open menu of any app, or any window at least 40 points wide and high that overlaps the selected one from in front. The owner does not matter, because a system dialog can appear without its app becoming active. Only Demonstral's own windows, the Dock and the menu bar are ignored. A browser's suggestion list or find bar, a notification, or a tool that floats above other windows may therefore suspend too. Tying them to their window comes later.
+- **Secure fields without accessibility data:** an app that cannot report which control has focus cannot be recorded: the check counts as failed, so recording suspends and Resume is refused. If the app reports a control but not that it is secure, only system secure input can reveal a password field.
 - **Screen Recording:** only the permission check is used, which may lag behind (17). Error -3801 can be used once screenshots exist.
 - **A closed window** that macOS keeps in its window list is recognised by its accessibility element having become invalid.
-- **Panels of other apps** that take the keyboard without becoming the active app, such as Spotlight, are not noticed unless they turn on secure input.
+- **Panels of other apps** that take the keyboard without becoming the active app, such as Spotlight, are noticed only if they overlap the selected window, are at the menu level or turn on secure input.
 
 ## Sandboxing
 

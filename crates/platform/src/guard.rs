@@ -16,6 +16,8 @@ use crate::{
 
 /// The window level of open menus.
 const MENU: i32 = 101;
+/// The levels of the Dock and the menu bar, which are always there and belong to no window.
+const FURNITURE: [i32; 2] = [20, 24];
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
@@ -84,12 +86,11 @@ impl Guard {
             .and_then(|active| Ok((active, self.focus()?)));
         match checked {
             Ok((active, focus)) => {
-                surroundings.active =
-                    if active.permits_capture() && is_covered(&windows, self.id, self.pid) {
-                        WindowOwnership::Unknown
-                    } else {
-                        active
-                    };
+                surroundings.active = if active.permits_capture() && is_covered(&windows, self.id) {
+                    WindowOwnership::Unknown
+                } else {
+                    active
+                };
                 surroundings.focus = focus;
             }
             // The permission check can be slower to notice.
@@ -140,16 +141,8 @@ impl Guard {
     fn focus(&self) -> Result<Focus, Refused> {
         // The control can disappear between the two questions, so ask once more.
         for _ in 0..2 {
-            let focus = match self.app.element(Attribute::FocusedElement) {
-                Ok(focused) => match focused.secure() {
-                    Secure::Yes => Focus::Secure,
-                    Secure::No => Focus::Ordinary,
-                    Secure::Unknown => Focus::Unknown,
-                },
-                Err(AXError::NoValue | AXError::AttributeUnsupported) => Focus::Ordinary,
-                Err(AXError::APIDisabled) => return Err(Refused),
-                Err(_) => Focus::Unknown,
-            };
+            let focused = self.app.element(Attribute::FocusedElement);
+            let focus = focus(focused.map(|focused| focused.secure()))?;
             if focus != Focus::Unknown {
                 return Ok(focus);
             }
@@ -159,25 +152,43 @@ impl Guard {
 }
 
 /// macOS refused Accessibility for lack of permission.
+#[derive(Debug, PartialEq, Eq)]
 struct Refused;
+
+/// What asking an app for its focused control says about focus.
+fn focus(focused: Result<Secure, AXError>) -> Result<Focus, Refused> {
+    match focused {
+        Ok(Secure::Yes) => Ok(Focus::Secure),
+        Ok(Secure::No) => Ok(Focus::Ordinary),
+        // Nothing has focus.
+        Err(AXError::NoValue) => Ok(Focus::Ordinary),
+        Err(AXError::APIDisabled) => Err(Refused),
+        // Includes an app that never reports focus, where a secure field would go unnoticed.
+        Ok(Secure::Unknown) | Err(_) => Ok(Focus::Unknown),
+    }
+}
 
 fn is_gone(window: &Element) -> bool {
     window.text(Attribute::Role) == Err(AXError::InvalidUIElement)
 }
 
-/// Whether the app has a menu open, or a window in front of the selected one, such as a
-/// sheet or popup. Nothing here can tell whether that belongs to the selected window.
-/// `windows` is front to back.
-fn is_covered(windows: &[Window], id: u32, pid: i32) -> bool {
+/// Whether any app has a menu open, or a window in front of the selected one, such as a
+/// sheet, popup or system dialog. A dialog can take over without its app becoming active,
+/// so it does not matter whose it is. Nothing here can tell whether it belongs to the
+/// selected window. `windows` is front to back.
+fn is_covered(windows: &[Window], id: u32) -> bool {
     let Some(index) = windows.iter().position(|window| window.id == id) else {
         return true;
     };
     let selected = windows[index].frame;
+    // The recorder panel is at the level of menus, and stays in front.
+    let own = std::process::id() as i32;
     windows[..index].iter().any(|window| {
         // Tooltips and status bars are smaller than any window or list of choices.
         let is_large = window.frame.size.width >= SMALLEST && window.frame.size.height >= SMALLEST;
-        window.pid == pid
+        window.pid != own
             && window.alpha > 0.0
+            && !FURNITURE.contains(&window.layer)
             && (window.layer == MENU || is_large && overlap(window.frame, selected))
     })
 }
@@ -197,6 +208,7 @@ mod tests {
     use super::*;
 
     const APP: i32 = 7;
+    const OTHER: i32 = 8;
 
     fn window(
         id: u32,
@@ -219,27 +231,63 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_sheet_or_popup_of_the_app_covers_the_window() {
+    fn a_menu_or_window_in_front_covers_the_window_whoever_owns_it() {
         // On a display left of the main one.
         let selected = window(1, APP, 0, (-900.0, 100.0, 500.0, 400.0));
-        let covered = |front: Window| is_covered(&[front, selected.clone()], 1, APP);
+        let covered = |front: Window| is_covered(&[front, selected.clone()], 1);
+        let on_top = (-800.0, 130.0, 300.0, 200.0);
 
-        // A sheet, and a menu with one item in the menu bar.
-        assert!(covered(window(2, APP, 0, (-800.0, 130.0, 300.0, 200.0))));
-        assert!(covered(window(2, APP, MENU, (0.0, 24.0, 120.0, 30.0))));
+        for pid in [APP, OTHER] {
+            // A sheet or dialog, a system dialog, and a menu with one item elsewhere.
+            assert!(covered(window(2, pid, 0, on_top)));
+            assert!(covered(window(2, pid, 8, on_top)));
+            assert!(covered(window(2, pid, MENU, (0.0, 24.0, 120.0, 30.0))));
 
-        // Beside the window, a tooltip on it, another app's window, and an invisible one.
-        assert!(!covered(window(2, APP, 0, (-400.0, 100.0, 300.0, 200.0))));
-        assert!(!covered(window(2, APP, 0, (-800.0, 130.0, 200.0, 20.0))));
-        assert!(!covered(window(2, 8, 0, (-800.0, 130.0, 300.0, 200.0))));
-        let mut invisible = window(2, APP, 0, (-800.0, 130.0, 300.0, 200.0));
-        invisible.alpha = 0.0;
-        assert!(!covered(invisible));
+            // Beside the window, a tooltip on it, and an invisible window.
+            assert!(!covered(window(2, pid, 0, (-400.0, 100.0, 300.0, 200.0))));
+            assert!(!covered(window(2, pid, 0, (-800.0, 130.0, 200.0, 20.0))));
+            let mut invisible = window(2, pid, 0, on_top);
+            invisible.alpha = 0.0;
+            assert!(!covered(invisible));
 
-        // Behind it.
-        let behind = window(2, APP, 0, (-800.0, 130.0, 300.0, 200.0));
-        assert!(!is_covered(&[selected.clone(), behind], 1, APP));
+            // Behind it.
+            let behind = window(2, pid, 0, on_top);
+            assert!(!is_covered(&[selected.clone(), behind], 1));
+        }
         // Not on screen at all.
-        assert!(is_covered(&[], 1, APP));
+        assert!(is_covered(&[], 1));
+    }
+
+    #[test]
+    fn the_recorder_panel_dock_and_menu_bar_do_not_cover_the_window() {
+        let everywhere = (0.0, 0.0, 1920.0, 1080.0);
+        let selected = window(1, APP, 0, everywhere);
+        let own = std::process::id() as i32;
+        for front in [
+            window(2, own, MENU, (1500.0, 50.0, 320.0, 360.0)),
+            window(2, OTHER, 20, everywhere),
+            window(2, OTHER, 24, (0.0, 0.0, 1920.0, 44.0)),
+            window(2, OTHER, 25, (1700.0, 0.0, 144.0, 30.0)),
+        ] {
+            assert!(
+                !is_covered(&[front.clone(), selected.clone()], 1),
+                "{front:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn focus_is_safe_only_if_the_app_can_report_it() {
+        for (focused, expected) in [
+            (Ok(Secure::Yes), Ok(Focus::Secure)),
+            (Ok(Secure::No), Ok(Focus::Ordinary)),
+            (Ok(Secure::Unknown), Ok(Focus::Unknown)),
+            (Err(AXError::NoValue), Ok(Focus::Ordinary)),
+            (Err(AXError::AttributeUnsupported), Ok(Focus::Unknown)),
+            (Err(AXError::CannotComplete), Ok(Focus::Unknown)),
+            (Err(AXError::APIDisabled), Err(Refused)),
+        ] {
+            assert_eq!(focus(focused), expected, "{focused:?}");
+        }
     }
 }
