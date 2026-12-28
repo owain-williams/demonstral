@@ -1,0 +1,314 @@
+//! What was recorded for a step, in words and in pixels.
+
+use std::{io, sync::Arc};
+
+use demonstral_engine::{
+    Action, Event, Image, LabelSource, NoImage, Screenshot, SecureFieldCheck, Target, role_name,
+};
+use demonstral_storage::Error;
+use gpui::RenderImage;
+use image::{Frame, ImageFormat};
+
+use crate::ui;
+
+/// What was observed, as names and values. Images are described separately.
+pub fn facts(event: &Event) -> Vec<(&'static str, String)> {
+    let time = ("Recorded at", ui::format_moment(event.at_ms));
+    let click = match &event.action {
+        Action::Checkpoint { label } => {
+            let label = label.clone().unwrap_or_else(|| "No label".into());
+            return vec![("Action", "Checkpoint".into()), time, ("Label", label)];
+        }
+        Action::Click(click) => click,
+    };
+    let title = click.window.title.as_deref().unwrap_or("Untitled window");
+    let mut facts = vec![
+        ("Action", "Click".into()),
+        time,
+        ("App", click.window.app.clone()),
+        ("Window", title.into()),
+    ];
+    match &click.target {
+        Target::Accessibility {
+            role,
+            label,
+            bounds,
+        } => {
+            facts.push(("Target", role_name(role)));
+            facts.push(match label {
+                Some(label) => {
+                    let source = match label.source {
+                        LabelSource::Title => "title",
+                        LabelSource::Description => "description",
+                    };
+                    ("Label", format!("“{}” (from its {source})", label.text))
+                }
+                None => ("Label", "Not available".into()),
+            });
+            let position = match bounds {
+                Some(bounds) => format!(
+                    "{:.0} × {:.0} points at {:.0}, {:.0} in the window",
+                    bounds.width, bounds.height, bounds.x, bounds.y
+                ),
+                None => "Not available, so the target is not outlined".into(),
+            };
+            facts.push(("Position", position));
+            facts.push(("Source", "macOS Accessibility".into()));
+        }
+        Target::Fallback {
+            at,
+            secure_field_check: SecureFieldCheck::Unavailable,
+        } => {
+            facts.push(("Target", "Could not be identified".into()));
+            facts.push((
+                "Position",
+                format!("Point {:.0}, {:.0} in the window", at.x, at.y),
+            ));
+            facts.push((
+                "Source",
+                "Fallback evidence. The point shows where the click was, and does not identify \
+                 the control."
+                    .into(),
+            ));
+            facts.push((
+                "Check",
+                "Secure-field check unavailable. Make sure that this was not a password field."
+                    .into(),
+            ));
+        }
+    }
+    facts
+}
+
+pub fn target(event: &Event) -> Option<&Target> {
+    match &event.action {
+        Action::Click(click) => Some(&click.target),
+        Action::Checkpoint { .. } => None,
+    }
+}
+
+/// When a screenshot was taken, and whether it can be relied on.
+pub fn caption(image: &Image) -> Option<String> {
+    let taken = |screenshot: &Screenshot| {
+        let at = ui::format_moment(screenshot.taken_until_ms);
+        format!("Taken at {at}")
+    };
+    match image {
+        Image::Captured(screenshot) => Some(taken(screenshot)),
+        Image::DidNotSettle(screenshot) => Some(format!(
+            "{}. Did not settle: this may not be the final result.",
+            taken(screenshot)
+        )),
+        Image::Unavailable(_) => None,
+    }
+}
+
+pub fn no_image(reason: NoImage) -> &'static str {
+    match reason {
+        NoImage::NotSupported => "this version of Demonstral could not take screenshots",
+        NoImage::SystemTooOld => "screenshots of a single window need macOS 14.2 or later",
+        NoImage::Failed => "macOS did not provide a screenshot",
+        NoImage::Busy => "too many images were still being saved",
+        NoImage::NotInTime => "none was taken close enough to the click",
+        NoImage::NextInteraction => "the window was used again first",
+        NoImage::Paused => "recording paused or was suspended first",
+        NoImage::Stopped => "recording stopped first",
+    }
+}
+
+/// Where to mark the target on an image, as fractions of its width and height. That way it
+/// fits at any size the image is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    Area {
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+    },
+    /// The control is unknown, so only the click itself can be shown.
+    Point { left: f32, top: f32 },
+}
+
+/// `None` if the position is unknown or not in the image.
+pub fn mark(target: &Target, screenshot: &Screenshot) -> Option<Mark> {
+    let across = |x: f64| (x / f64::from(screenshot.width)) as f32;
+    let down = |y: f64| (y / f64::from(screenshot.height)) as f32;
+    match target {
+        Target::Accessibility { bounds, .. } => {
+            let area = screenshot.area_of((*bounds)?)?;
+            Some(Mark::Area {
+                left: across(area.x),
+                top: down(area.y),
+                width: across(area.width),
+                height: down(area.height),
+            })
+        }
+        Target::Fallback { at, .. } => {
+            let (x, y) = screenshot.pixel_of(*at)?;
+            Some(Mark::Point {
+                left: across(x),
+                top: down(y),
+            })
+        }
+    }
+}
+
+/// Decodes a saved image for display. The error completes "The image cannot be shown: …".
+/// Can take a while.
+pub fn decode(
+    file: Result<Vec<u8>, Error>,
+    screenshot: &Screenshot,
+) -> Result<Arc<RenderImage>, &'static str> {
+    let file = file.map_err(|error| match error {
+        Error::Io(_, error) if error.kind() == io::ErrorKind::NotFound => {
+            "its file is missing from this demonstration"
+        }
+        _ => "its file could not be read",
+    })?;
+    let mut pixels = image::load_from_memory_with_format(&file, ImageFormat::Png)
+        .map_err(|_| "its file is damaged")?
+        .into_rgba8();
+    // Otherwise the target would be marked in the wrong place.
+    if pixels.dimensions() != (screenshot.width, screenshot.height) {
+        return Err("its file does not have the size that was recorded");
+    }
+    // GPUI wants BGRA.
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Ok(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
+}
+
+#[cfg(test)]
+mod tests {
+    use demonstral_engine::{
+        Bounds, Click, Label, Mapping, Point, Scope, ScreenPoint, WindowContext,
+    };
+    use demonstral_model::{AssetId, EventId};
+
+    use super::*;
+
+    fn event(target: Target) -> Event {
+        let none = Image::Unavailable(NoImage::NotInTime);
+        Event {
+            id: EventId(1),
+            at_ms: 4210,
+            action: Action::Click(Box::new(Click {
+                window: WindowContext {
+                    app: "Fixture".into(),
+                    title: Some("Fixture Controls".into()),
+                },
+                target,
+                before: none,
+                after: none,
+            })),
+            evidence: Vec::new(),
+        }
+    }
+
+    fn screenshot(width: u32, height: u32) -> Screenshot {
+        Screenshot {
+            asset: AssetId(1),
+            scope: Scope::Window(1),
+            taken_from_ms: 3900,
+            taken_until_ms: 4000,
+            width,
+            height,
+            mapping: Mapping {
+                origin: ScreenPoint { x: -1440., y: 25. },
+                scale: 2.,
+            },
+        }
+    }
+
+    #[test]
+    fn a_labelled_control_is_described_with_its_source() {
+        let facts = facts(&event(Target::Accessibility {
+            role: "AXButton".into(),
+            label: Some(Label {
+                text: "Approve".into(),
+                source: LabelSource::Title,
+            }),
+            bounds: None,
+        }));
+        let expected = [
+            ("Action", "Click"),
+            ("Recorded at", "0:04.2"),
+            ("App", "Fixture"),
+            ("Window", "Fixture Controls"),
+            ("Target", "button"),
+            ("Label", "“Approve” (from its title)"),
+            ("Position", "Not available, so the target is not outlined"),
+            ("Source", "macOS Accessibility"),
+        ];
+        assert_eq!(facts, expected.map(|(name, value)| (name, value.into())));
+    }
+
+    #[test]
+    fn fallback_evidence_names_no_control_and_flags_the_missing_check() {
+        let facts = facts(&event(Target::Fallback {
+            at: Point { x: 12.5, y: 40. },
+            secure_field_check: SecureFieldCheck::Unavailable,
+        }));
+        assert!(facts.iter().all(|(name, _)| *name != "Label"));
+        let value = |wanted| &facts.iter().find(|(name, _)| *name == wanted).unwrap().1;
+        assert_eq!(value("Target"), "Could not be identified");
+        assert!(value("Source").starts_with("Fallback evidence"));
+        assert!(value("Check").starts_with("Secure-field check unavailable"));
+    }
+
+    #[test]
+    fn a_mark_is_a_fraction_of_the_image() {
+        let screenshot = screenshot(800, 600);
+        let control = |bounds| Target::Accessibility {
+            role: "AXButton".into(),
+            label: None,
+            bounds,
+        };
+        let bounds = |x| Bounds {
+            x,
+            y: 30.,
+            width: 100.,
+            height: 60.,
+        };
+        let expected = Mark::Area {
+            left: 0.5,
+            top: 0.1,
+            width: 0.25,
+            height: 0.2,
+        };
+        assert_eq!(
+            mark(&control(Some(bounds(200.))), &screenshot),
+            Some(expected)
+        );
+        assert_eq!(mark(&control(Some(bounds(400.))), &screenshot), None);
+        assert_eq!(mark(&control(None), &screenshot), None);
+        let point = Target::Fallback {
+            at: Point { x: 100., y: 150. },
+            secure_field_check: SecureFieldCheck::Unavailable,
+        };
+        let expected = Mark::Point {
+            left: 0.25,
+            top: 0.5,
+        };
+        assert_eq!(mark(&point, &screenshot), Some(expected));
+    }
+
+    #[test]
+    fn an_image_that_is_not_as_recorded_is_never_shown() {
+        let mut file = io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut file, ImageFormat::Png)
+            .unwrap();
+        let file = file.into_inner();
+        let shown = decode(Ok(file.clone()), &screenshot(4, 2)).unwrap();
+        assert_eq!(shown.as_bytes(0).unwrap()[..4], [30, 20, 10, 255]);
+
+        let problem = |file, screenshot| decode(file, &screenshot).err().unwrap();
+        assert!(problem(Ok(file.clone()), screenshot(2, 4)).contains("size"));
+        assert!(problem(Ok(file[..20].to_vec()), screenshot(4, 2)).contains("damaged"));
+        let missing = Error::Io("read", io::ErrorKind::NotFound.into());
+        assert!(problem(Err(missing), screenshot(4, 2)).contains("missing"));
+    }
+}

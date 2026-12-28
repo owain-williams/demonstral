@@ -1,0 +1,248 @@
+//! A step: what the user wrote about it, and what they decided.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{EventId, StepId};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Step {
+    pub id: StepId,
+    /// Changed only through `Workflow::edit_step`, so that no edit escapes review.
+    #[serde(flatten)]
+    authored: Authored,
+    /// The recorded events this step describes. Empty for a step the user added.
+    pub source_events: Vec<EventId>,
+    #[serde(default)]
+    decision: Decision,
+}
+
+/// What the user can write about a step. Only the first instruction is made from what was
+/// recorded; nothing else here was observed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Authored {
+    #[serde(default)]
+    pub title: Option<String>,
+    pub instruction: String,
+    #[serde(default)]
+    pub rationale: Option<String>,
+    /// What should happen. Human-authored, and never evidence that it did.
+    #[serde(default)]
+    pub expected_outcome: Option<String>,
+    /// What did happen, as confirmed by a person.
+    #[serde(default)]
+    pub observed_outcome: Option<String>,
+    #[serde(default)]
+    pub approval_gate: Option<ApprovalGate>,
+}
+
+/// A point at which an agent must stop until a person approves.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalGate {
+    pub name: String,
+    pub instruction: String,
+}
+
+/// Whether a step may be handed off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Decision {
+    #[default]
+    NeedsReview,
+    Reviewed,
+    Excluded,
+}
+
+/// Something a step must have before it can be marked as reviewed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Missing {
+    Instruction,
+    GateName,
+    GateInstruction,
+}
+
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Instruction => "Write an instruction.",
+            Self::GateName => "Name the approval gate.",
+            Self::GateInstruction => "Say what the approval gate asks for.",
+        })
+    }
+}
+
+impl Step {
+    pub(crate) fn new(id: StepId, instruction: String, source_events: Vec<EventId>) -> Self {
+        Self {
+            id,
+            authored: Authored {
+                instruction,
+                ..Authored::default()
+            },
+            source_events,
+            decision: Decision::default(),
+        }
+    }
+
+    pub fn authored(&self) -> &Authored {
+        &self.authored
+    }
+
+    pub fn decision(&self) -> Decision {
+        self.decision
+    }
+
+    /// What to call the step where there is room for one line.
+    pub fn heading(&self) -> &str {
+        let authored = &self.authored;
+        authored.title.as_deref().unwrap_or(&authored.instruction)
+    }
+
+    /// Everything that stands in the way of marking it as reviewed.
+    pub fn missing(&self) -> Vec<Missing> {
+        let gate = self.authored.approval_gate.as_ref();
+        [
+            (self.authored.instruction.is_empty(), Missing::Instruction),
+            (
+                gate.is_some_and(|gate| gate.name.is_empty()),
+                Missing::GateName,
+            ),
+            (
+                gate.is_some_and(|gate| gate.instruction.is_empty()),
+                Missing::GateInstruction,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(is_missing, what)| is_missing.then_some(what))
+        .collect()
+    }
+
+    pub(crate) fn edit(&mut self, edit: impl FnOnce(&mut Authored)) -> bool {
+        let mut authored = self.authored.clone();
+        edit(&mut authored);
+        authored.tidy();
+        if authored == self.authored {
+            return false;
+        }
+        self.authored = authored;
+        if self.decision == Decision::Reviewed {
+            self.decision = Decision::NeedsReview;
+        }
+        true
+    }
+
+    pub(crate) fn decide(&mut self, decision: Decision) -> Result<bool, Vec<Missing>> {
+        if decision == Decision::Reviewed {
+            let missing = self.missing();
+            if !missing.is_empty() {
+                return Err(missing);
+            }
+        }
+        let changed = self.decision != decision;
+        self.decision = decision;
+        Ok(changed)
+    }
+}
+
+impl Authored {
+    /// Drops space around every text. A blank optional text counts as none.
+    fn tidy(&mut self) {
+        for optional in [
+            &mut self.title,
+            &mut self.rationale,
+            &mut self.expected_outcome,
+            &mut self.observed_outcome,
+        ] {
+            *optional = optional.as_deref().and_then(text);
+        }
+        self.instruction = self.instruction.trim().into();
+        if let Some(gate) = &mut self.approval_gate {
+            gate.name = gate.name.trim().into();
+            gate.instruction = gate.instruction.trim().into();
+        }
+    }
+}
+
+pub(crate) fn text(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Workflow;
+
+    fn workflow() -> (Workflow, StepId) {
+        let mut workflow = Workflow::default();
+        let id = workflow.add_step("Click Approve", vec![EventId(1)]);
+        (workflow, id)
+    }
+
+    #[test]
+    fn any_real_edit_of_a_reviewed_step_needs_review_again() {
+        let edits: [fn(&mut Authored); 6] = [
+            |step| step.title = Some("Approve".into()),
+            |step| step.instruction = "Press Approve".into(),
+            |step| step.rationale = Some("It is due".into()),
+            |step| step.expected_outcome = Some("It is approved".into()),
+            |step| step.observed_outcome = Some("It was approved".into()),
+            |step| step.approval_gate = Some(ApprovalGate::default()),
+        ];
+        for edit in edits {
+            let (mut workflow, id) = workflow();
+            assert_eq!(workflow.undecided().count(), 1);
+            assert_eq!(workflow.decide(id, Decision::Reviewed), Ok(true));
+            assert_eq!(workflow.undecided().count(), 0);
+            // Neither of these changes what was reviewed.
+            assert!(!workflow.edit_step(id, |step| step.instruction.push(' ')));
+            assert!(!workflow.edit_step(id, |step| step.title = Some("  ".into())));
+            assert_eq!(workflow.step(id).unwrap().decision(), Decision::Reviewed);
+
+            assert!(workflow.edit_step(id, edit));
+            let step = workflow.step(id).unwrap();
+            assert_eq!(step.decision(), Decision::NeedsReview);
+            assert_eq!(step.source_events, [EventId(1)]);
+        }
+    }
+
+    #[test]
+    fn an_excluded_step_is_included_only_on_request() {
+        let (mut workflow, id) = workflow();
+        workflow.decide(id, Decision::Excluded).unwrap();
+        assert!(workflow.edit_step(id, |step| step.title = Some("Approve".into())));
+        assert_eq!(workflow.step(id).unwrap().decision(), Decision::Excluded);
+        workflow.decide(id, Decision::NeedsReview).unwrap();
+        assert_eq!(workflow.undecided().next().unwrap().id, id);
+    }
+
+    #[test]
+    fn an_incomplete_step_cannot_be_reviewed() {
+        let (mut workflow, id) = workflow();
+        workflow.edit_step(id, |step| {
+            step.instruction = " ".into();
+            step.approval_gate = Some(ApprovalGate::default());
+        });
+        assert_eq!(
+            workflow.decide(id, Decision::Reviewed),
+            Err(vec![
+                Missing::Instruction,
+                Missing::GateName,
+                Missing::GateInstruction
+            ])
+        );
+        assert_eq!(workflow.step(id).unwrap().decision(), Decision::NeedsReview);
+        assert_eq!(workflow.decide(id, Decision::Excluded), Ok(true));
+    }
+
+    #[test]
+    fn steps_saved_before_reviews_existed_need_review() {
+        let json = r#"{"id":"step-001","instruction":"Click","sourceEvents":["event-001"]}"#;
+        let step: Step = serde_json::from_str(json).unwrap();
+        assert_eq!(step, Step::new(StepId(1), "Click".into(), vec![EventId(1)]));
+    }
+}

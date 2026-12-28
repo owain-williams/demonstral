@@ -21,7 +21,8 @@ use crate::{
 /// Version 2 added lifecycle records to the journal, and version 3 clicks and records of
 /// incomplete stretches, and version 4 screenshots of clicks.
 const SESSION_VERSION: u32 = 4;
-const WORKFLOW_VERSION: u32 = 1;
+/// Version 2 added review decisions, outcomes, rationales and approval gates to steps.
+const WORKFLOW_VERSION: u32 = 2;
 
 const SESSION_FILE: &str = "session.json";
 const WORKFLOW_FILE: &str = "workflow.json";

@@ -639,7 +639,7 @@ fn a_click_becomes_one_saved_step(cx: &mut TestAppContext) {
     let [step] = session.workflow.steps() else {
         panic!("{:?}", session.workflow);
     };
-    assert_eq!(step.instruction, "Click “Approve” (button)");
+    assert_eq!(step.authored().instruction, "Click “Approve” (button)");
     assert_eq!(step.source_events, [event.id]);
     assert!(test.main.debug_bounds("step-0").is_some(), "it is listed");
 }

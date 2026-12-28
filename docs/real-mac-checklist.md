@@ -136,6 +136,24 @@ Record Fixture Controls as under Clicks, and wait 3 seconds after each click unl
 | SS-09 | On a Retina display, on one at scale 1, and on one left of or above the main one, the scale and origin in `journal.jsonl` match the display, and a target's bounds times the scale give its place in the image | not yet verified | | | | |
 | SS-10 | The mouse and the recorded app stay smooth with a window that fills a large display. Note any image that is unavailable because others were being saved | not yet verified | | | | |
 
+## Review
+
+Record a few clicks in Fixture Controls as under Screenshots, press Stop and review the result.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| RV-01 | A finished recording opens with steps on the left, evidence in the centre and details on the right, readable in light and dark. In a small window they are stacked and everything can be reached | not yet verified | | | | |
+| RV-02 | Selecting each step shows its own action, time, target and images, and the images are sharp. "Larger images" makes small text in them readable | not yet verified | | | | |
+| RV-03 | After clicking Approve, the outline is exactly around the Approve button in the image from before. Repeat on a display at scale 1 and on a Retina display | not yet verified | | | | |
+| RV-04 | RV-03 gives the same result with the window on a display left of or above the main one | not yet verified | | | | |
+| RV-05 | After clicking the "Mystery" box, the marker is on the clicked point and is labelled "Click point", and the step says "Secure-field check unavailable" | not yet verified | | | | |
+| RV-06 | A step without an image says why, and one from Fixture Motion says "Did not settle" | not yet verified | | | | |
+| RV-07 | The goal, all text of a step and an approval gate are still there after quitting straight after typing, and after reopening the app. `journal.jsonl` has not changed | not yet verified | | | | |
+| RV-08 | Steps can be marked reviewed, excluded and included again. Editing a reviewed step returns it to "Needs review", and the list of undecided steps follows | not yet verified | | | | |
+| RV-09 | Text fields wrap, and accept accented characters, dictation and an input method such as Japanese in the middle of wrapped text | not yet verified | | | | |
+| RV-10 | After `chmod 500` on the session's folder, an edit says that it is not saved, and leaving asks first. "Try again" works after `chmod 700` | not yet verified | | | | |
+| RV-11 | Everything works using only the keyboard, with visible focus that is scrolled into view, and VoiceOver reads steps with their decision, images, details and fields | not yet verified | | | | |
+
 ## Fixture app
 
 Build and launch with `./scripts/fixture`. The controls are described in [`fixture/README.md`](../fixture/README.md).

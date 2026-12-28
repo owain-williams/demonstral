@@ -5,6 +5,8 @@ use std::fmt;
 use demonstral_model::AssetId;
 use serde::{Deserialize, Serialize};
 
+use crate::{Bounds, Point};
+
 /// A screenshot that belongs to an interaction, or why there is none.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +63,50 @@ pub struct Screenshot {
     pub width: u32,
     pub height: u32,
     pub mapping: Mapping,
+}
+
+/// Part of an image, in pixels from its top left corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelArea {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Screenshot {
+    /// Where something in the window is in the image. Leaves out what falls outside the image,
+    /// and is `None` if nothing is left.
+    pub fn area_of(&self, bounds: Bounds) -> Option<PixelArea> {
+        let (left, top) = self.pixel(bounds.x, bounds.y);
+        let (right, bottom) = self.pixel(bounds.x + bounds.width, bounds.y + bounds.height);
+        let (x, y) = (left.max(0.0), top.max(0.0));
+        let width = right.min(self.width.into()) - x;
+        let height = bottom.min(self.height.into()) - y;
+        (width > 0.0 && height > 0.0).then_some(PixelArea {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    /// Where a point in the window is in the image, as x and y. `None` if it is outside.
+    pub fn pixel_of(&self, at: Point) -> Option<(f64, f64)> {
+        let (x, y) = self.pixel(at.x, at.y);
+        let is_inside =
+            (0.0..=self.width.into()).contains(&x) && (0.0..=self.height.into()).contains(&y);
+        is_inside.then_some((x, y))
+    }
+
+    /// The image starts at the top left of the window, which is what targets are relative to.
+    fn pixel(&self, x: f64, y: f64) -> (f64, f64) {
+        let origin = self.mapping.origin;
+        self.mapping.to_pixel(ScreenPoint {
+            x: origin.x + x,
+            y: origin.y + y,
+        })
+    }
 }
 
 /// What a screenshot shows, and all it shows.
@@ -180,6 +226,52 @@ mod tests {
             y: 35.0,
         };
         assert_eq!(retina_on_the_left.to_pixel(button), (80.0, 20.0));
+    }
+
+    #[test]
+    fn a_target_is_found_in_the_image_on_every_kind_of_display() {
+        for scale in [1.0, 2.0] {
+            for (x, y) in [(0.0, 0.0), (-1920.0, 130.0), (200.0, -1080.5)] {
+                let screenshot = Screenshot {
+                    asset: AssetId(1),
+                    scope: Scope::Window(1),
+                    taken_from_ms: 0,
+                    taken_until_ms: 0,
+                    width: (400.0 * scale) as u32,
+                    height: (300.0 * scale) as u32,
+                    mapping: Mapping {
+                        origin: ScreenPoint { x, y },
+                        scale,
+                    },
+                };
+                let area = |x, y, width, height| {
+                    screenshot.area_of(Bounds {
+                        x,
+                        y,
+                        width,
+                        height,
+                    })
+                };
+                let pixels = |x, y, width, height| {
+                    Some(PixelArea {
+                        x: x * scale,
+                        y: y * scale,
+                        width: width * scale,
+                        height: height * scale,
+                    })
+                };
+                assert_eq!(area(20.0, 40.0, 80.0, 30.0), pixels(20.0, 40.0, 80.0, 30.0));
+                // Scrolled partly, or entirely, out of the window.
+                assert_eq!(
+                    area(-10.0, 290.0, 50.0, 30.0),
+                    pixels(0.0, 290.0, 40.0, 10.0)
+                );
+                assert_eq!(area(0.0, 300.0, 50.0, 30.0), None);
+                let point = |x, y| screenshot.pixel_of(Point { x, y });
+                assert_eq!(point(12.5, 40.0), Some((12.5 * scale, 40.0 * scale)));
+                assert_eq!(point(401.0, 40.0), None);
+            }
+        }
     }
 
     #[test]

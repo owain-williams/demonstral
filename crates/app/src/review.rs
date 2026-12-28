@@ -1,0 +1,1465 @@
+//! The review workspace: steps on the left, their evidence in the centre, and what the user
+//! writes and decides about them on the right.
+
+mod evidence;
+mod saver;
+
+use std::{collections::HashMap, ops::Range, sync::Arc, thread, time::Duration};
+
+use demonstral_engine::{Action, Event, Image, Screenshot, SessionState};
+use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Step, StepId};
+use demonstral_storage::{Session, SessionStore};
+use gpui::{
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
+    ObjectFit, Pixels, RenderImage, Role, ScrollHandle, ScrollStrategy, SharedString, Stateful,
+    Subscription, Task, Toggled, UniformListScrollHandle, Window, actions, div, img, point,
+    prelude::*, px, relative, text, uniform_list,
+};
+
+use crate::{
+    library::recording_availability,
+    text_input::{Edited, TextInput},
+    theme::{self, TOKENS},
+    ui, workspace,
+};
+use evidence::Mark;
+use saver::Saver;
+
+/// How long to wait for more typing before saving.
+const SAVE_DELAY: Duration = Duration::from_millis(400);
+
+/// Below this the three panes do not fit side by side, and are stacked instead.
+const WIDE: (Pixels, Pixels) = (px(900.), px(560.));
+const LIST_WIDTH: Pixels = px(232.);
+const DETAILS_WIDTH: Pixels = px(320.);
+const ROW_HEIGHT: Pixels = px(84.);
+/// Narrowest centre pane in which two images next to each other can still be made out.
+const SIDE_BY_SIDE: Pixels = px(440.);
+/// How many undecided steps are listed by ID. The list itself marks all of them.
+const MOST_LISTED: usize = 8;
+
+actions!(
+    review,
+    [
+        PreviousStep,
+        NextStep,
+        FirstStep,
+        LastStep,
+        ScrollUp,
+        ScrollDown,
+        PageUp,
+        PageDown,
+    ]
+);
+
+pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
+    let (steps, evidence) = (Some("StepList"), Some("Evidence"));
+    [
+        KeyBinding::new("up", PreviousStep, steps),
+        KeyBinding::new("down", NextStep, steps),
+        KeyBinding::new("home", FirstStep, steps),
+        KeyBinding::new("end", LastStep, steps),
+        KeyBinding::new("up", ScrollUp, evidence),
+        KeyBinding::new("down", ScrollDown, evidence),
+        KeyBinding::new("pageup", PageUp, evidence),
+        KeyBinding::new("pagedown", PageDown, evidence),
+    ]
+}
+
+/// A text the user can write about a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    Title,
+    Instruction,
+    Rationale,
+    Expected,
+    Observed,
+    GateName,
+    GateInstruction,
+}
+
+impl Field {
+    const ALL: [Self; 7] = [
+        Self::Title,
+        Self::Instruction,
+        Self::Rationale,
+        Self::Expected,
+        Self::Observed,
+        Self::GateName,
+        Self::GateInstruction,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Title => "Title (optional)",
+            Self::Instruction => "Instruction",
+            Self::Rationale => "Rationale (optional)",
+            Self::Expected => "Expected outcome",
+            Self::Observed => "Observed outcome",
+            Self::GateName => "Gate name",
+            Self::GateInstruction => "What to approve",
+        }
+    }
+
+    /// Only where the label does not say enough: the more fields fit next to the evidence, the
+    /// better.
+    fn hint(self) -> Option<&'static str> {
+        match self {
+            Self::Title | Self::Rationale | Self::Expected => None,
+            Self::Instruction => Some("What to do. It starts from what was recorded."),
+            Self::Observed => Some("What you confirm did happen."),
+            Self::GateName => Some("Such as “Confirm the price”."),
+            Self::GateInstruction => Some("What the person has to check before going on."),
+        }
+    }
+
+    /// Where the text comes from, for those that could be mistaken for a recorded result.
+    fn origin(self, is_empty: bool) -> Option<&'static str> {
+        match self {
+            Self::Expected => Some("Human-authored"),
+            Self::Observed if is_empty => Some("Not confirmed yet"),
+            Self::Observed => Some("Human-confirmed"),
+            _ => None,
+        }
+    }
+
+    fn selector(self) -> &'static str {
+        match self {
+            Self::Title => "field-title",
+            Self::Instruction => "field-instruction",
+            Self::Rationale => "field-rationale",
+            Self::Expected => "field-expected",
+            Self::Observed => "field-observed",
+            Self::GateName => "field-gate-name",
+            Self::GateInstruction => "field-gate-instruction",
+        }
+    }
+
+    fn read(self, step: &Authored) -> &str {
+        let gate = step.approval_gate.as_ref();
+        match self {
+            Self::Title => step.title.as_deref(),
+            Self::Instruction => Some(&*step.instruction),
+            Self::Rationale => step.rationale.as_deref(),
+            Self::Expected => step.expected_outcome.as_deref(),
+            Self::Observed => step.observed_outcome.as_deref(),
+            Self::GateName => gate.map(|gate| &*gate.name),
+            Self::GateInstruction => gate.map(|gate| &*gate.instruction),
+        }
+        .unwrap_or_default()
+    }
+
+    /// Blank texts are tidied up by the model.
+    fn write(self, step: &mut Authored, text: String) {
+        match self {
+            Self::Title => step.title = Some(text),
+            Self::Instruction => step.instruction = text,
+            Self::Rationale => step.rationale = Some(text),
+            Self::Expected => step.expected_outcome = Some(text),
+            Self::Observed => step.observed_outcome = Some(text),
+            Self::GateName | Self::GateInstruction => {
+                // The fields are shown only while there is a gate.
+                if let Some(gate) = &mut step.approval_gate {
+                    if self == Self::GateName {
+                        gate.name = text;
+                    } else {
+                        gate.instruction = text;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The fields of the selected step.
+struct Editor {
+    step: StepId,
+    /// In the order of `Field::ALL`.
+    inputs: Vec<Entity<TextInput>>,
+    _edits: Vec<Subscription>,
+}
+
+impl Editor {
+    fn input(&self, field: Field) -> &Entity<TextInput> {
+        &self.inputs[field as usize]
+    }
+}
+
+enum Picture {
+    Loading(#[expect(dead_code, reason = "dropping it cancels loading")] Task<()>),
+    Shown(Arc<RenderImage>),
+    /// Completes "The image cannot be shown: …".
+    Problem(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Saving {
+    Saved,
+    Waiting,
+    Failed(SharedString),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Before,
+    After,
+}
+
+impl Side {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Before => "Before",
+            Self::After => "After",
+        }
+    }
+}
+
+/// One element of a scrolling pane, and what has the keyboard focus in it, if anything can.
+type Part = (Option<FocusHandle>, AnyElement);
+
+pub struct Review {
+    store: SessionStore,
+    session: Session,
+    saver: Arc<Saver>,
+    saving: Saving,
+    /// Replacing this puts off saving.
+    _autosave: Task<()>,
+    goal: Entity<TextInput>,
+    editor: Option<Editor>,
+    /// Those of the selected step only, because each can take up many megabytes.
+    pictures: HashMap<AssetId, Picture>,
+    shows_large_images: bool,
+    list_focus: FocusHandle,
+    list_scroll: UniformListScrollHandle,
+    evidence_focus: FocusHandle,
+    evidence_scroll: ScrollHandle,
+    gate_focus: FocusHandle,
+    decision_focus: FocusHandle,
+    exclusion_focus: FocusHandle,
+    details_scroll: ScrollHandle,
+    /// What was last scrolled into view because it got the focus.
+    followed: Option<FocusHandle>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Review {
+    pub fn new(store: SessionStore, session: Session, cx: &mut Context<Self>) -> Self {
+        let goal = session.workflow.goal.clone().unwrap_or_default();
+        let goal = cx.new(|cx| TextInput::wrapped("Goal", &goal, cx));
+        let subscriptions = vec![
+            cx.subscribe(&goal, |this, goal, _: &Edited, cx| {
+                if this.session.workflow.set_goal(goal.read(cx).text()) {
+                    this.changed(cx);
+                }
+            }),
+            cx.on_app_quit(|this, _| {
+                // GPUI gives the returned future only a moment, so wait here.
+                if this.saver.is_waiting() {
+                    thread::scope(|scope| {
+                        // Nobody is left to tell if this fails.
+                        scope.spawn(|| this.saver.save().ok());
+                    });
+                }
+                async {}
+            }),
+            // GPUI keeps images on the GPU until told otherwise.
+            cx.on_release(|this, cx| {
+                for (_, picture) in this.pictures.drain() {
+                    drop_picture(picture, cx);
+                }
+            }),
+        ];
+        let tab_stop = || cx.focus_handle().tab_stop(true);
+        let mut review = Self {
+            saver: Arc::new(Saver::new(store.clone(), session.id)),
+            store,
+            saving: Saving::Saved,
+            _autosave: Task::ready(()),
+            goal,
+            editor: None,
+            pictures: HashMap::new(),
+            shows_large_images: false,
+            list_focus: tab_stop(),
+            list_scroll: UniformListScrollHandle::new(),
+            evidence_focus: tab_stop(),
+            evidence_scroll: ScrollHandle::new(),
+            gate_focus: tab_stop(),
+            decision_focus: tab_stop(),
+            exclusion_focus: tab_stop(),
+            details_scroll: ScrollHandle::new(),
+            followed: None,
+            session,
+            _subscriptions: subscriptions,
+        };
+        let workflow = &review.session.workflow;
+        let first = workflow
+            .undecided()
+            .next()
+            .or(workflow.steps().first())
+            .map(|step| step.id);
+        if let Some(first) = first {
+            review.select(first, cx);
+        }
+        review
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn saving(&self) -> &Saving {
+        &self.saving
+    }
+
+    /// Saves everything now. Returns whether that worked.
+    pub fn save(&self, cx: &mut Context<Self>) -> Task<bool> {
+        if !self.saver.is_waiting() && self.saving == Saving::Saved {
+            return Task::ready(true);
+        }
+        let saver = self.saver.clone();
+        let save = cx.background_spawn(async move { saver.save() });
+        cx.spawn(async move |this, cx| {
+            let saved = save.await;
+            this.update(cx, |this, cx| {
+                match saved {
+                    Ok(()) => {
+                        // Storage does the same.
+                        if this.session.summary.state == SessionState::Completed {
+                            this.session.summary.state = SessionState::Review;
+                        }
+                        this.session.modified = std::time::SystemTime::now();
+                        // Otherwise there were more edits meanwhile, and another save follows.
+                        if !this.saver.is_waiting() {
+                            this.saving = Saving::Saved;
+                        }
+                    }
+                    Err(error) => this.saving = Saving::Failed(error.to_string().into()),
+                }
+                cx.notify();
+                this.saving == Saving::Saved
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    /// The workflow was edited.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.saver.put(self.session.workflow.clone());
+        // A failure stays on screen until a save works.
+        if self.saving == Saving::Saved {
+            self.saving = Saving::Waiting;
+        }
+        self._autosave = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            if let Ok(save) = this.update(cx, |this, cx| this.save(cx)) {
+                save.await;
+            }
+        });
+        cx.notify();
+    }
+
+    fn selected(&self) -> Option<(usize, &Step)> {
+        let id = self.editor.as_ref()?.step;
+        let steps = self.session.workflow.steps();
+        let index = steps.iter().position(|step| step.id == id)?;
+        Some((index, &steps[index]))
+    }
+
+    pub fn select_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let step = self.session.workflow.steps().get(index);
+        if let Some(id) = step.map(|step| step.id) {
+            self.select(id, cx);
+        }
+    }
+
+    fn select(&mut self, id: StepId, cx: &mut Context<Self>) {
+        if self.editor.as_ref().is_some_and(|editor| editor.step == id) {
+            return;
+        }
+        let steps = self.session.workflow.steps();
+        let Some(index) = steps.iter().position(|step| step.id == id) else {
+            return;
+        };
+        let authored = steps[index].authored();
+        let inputs: Vec<_> = Field::ALL
+            .into_iter()
+            .map(|field| cx.new(|cx| TextInput::wrapped(field.label(), field.read(authored), cx)))
+            .collect();
+        let edits = Field::ALL
+            .into_iter()
+            .zip(&inputs)
+            .map(|(field, input)| {
+                cx.subscribe(input, move |this, input, _: &Edited, cx| {
+                    let text = input.read(cx).text().to_string();
+                    this.edit(id, |step| field.write(step, text), cx);
+                })
+            })
+            .collect();
+        self.editor = Some(Editor {
+            step: id,
+            inputs,
+            _edits: edits,
+        });
+        self.list_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
+        for scroll in [&self.evidence_scroll, &self.details_scroll] {
+            scroll.set_offset(point(px(0.), px(0.)));
+        }
+        self.load_pictures(cx);
+        cx.notify();
+    }
+
+    fn edit(&mut self, id: StepId, edit: impl FnOnce(&mut Authored), cx: &mut Context<Self>) {
+        if self.session.workflow.edit_step(id, edit) {
+            self.changed(cx);
+        }
+    }
+
+    fn decide(&mut self, decision: Decision, cx: &mut Context<Self>) {
+        let Some(id) = self.editor.as_ref().map(|editor| editor.step) else {
+            return;
+        };
+        if decision == Decision::Reviewed && !self.obstacles().is_empty() {
+            return;
+        }
+        if self.session.workflow.decide(id, decision) == Ok(true) {
+            self.changed(cx);
+        }
+    }
+
+    fn toggle_gate(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        // What was typed before the gate was turned off comes back with it.
+        let text = |field| editor.input(field).read(cx).text().to_string();
+        let gate = ApprovalGate {
+            name: text(Field::GateName),
+            instruction: text(Field::GateInstruction),
+        };
+        self.edit(
+            editor.step,
+            |step| {
+                step.approval_gate = match step.approval_gate {
+                    Some(_) => None,
+                    None => Some(gate),
+                };
+            },
+            cx,
+        );
+    }
+
+    /// The next undecided step after the selected one, starting again from the top.
+    fn next_undecided(&self) -> Option<StepId> {
+        let (index, _) = self.selected()?;
+        let steps = self.session.workflow.steps();
+        let (before, after) = steps.split_at(index);
+        after[1..]
+            .iter()
+            .chain(before)
+            .find(|step| step.decision() == Decision::NeedsReview)
+            .map(|step| step.id)
+    }
+
+    /// Why the selected step cannot be marked as reviewed yet.
+    fn obstacles(&self) -> Vec<String> {
+        let Some((_, step)) = self.selected() else {
+            return Vec::new();
+        };
+        let mut obstacles: Vec<_> = step.missing().iter().map(ToString::to_string).collect();
+        let is_loading = |picture: &Picture| matches!(picture, Picture::Loading(_));
+        if self.pictures.values().any(is_loading) {
+            obstacles.push("Wait until the images are loaded.".into());
+        }
+        obstacles
+    }
+
+    /// The recorded events of a step, in the order they happened.
+    fn events(&self, step: &Step) -> Vec<&Event> {
+        let events = &self.session.journal.events;
+        let find = |id| events.binary_search_by_key(id, |event| event.id).ok();
+        let sources = step.source_events.iter();
+        sources.filter_map(find).map(|at| &events[at]).collect()
+    }
+
+    /// The image from before the first event of a step, or from after its last.
+    fn image(&self, step: &Step, side: Side) -> Option<&Image> {
+        let events = self.events(step);
+        let event = match side {
+            Side::Before => events.first(),
+            Side::After => events.last(),
+        };
+        match (&event?.action, side) {
+            (Action::Click(click), Side::Before) => Some(&click.before),
+            (Action::Click(click), Side::After) => Some(&click.after),
+            (Action::Checkpoint { .. }, _) => None,
+        }
+    }
+
+    /// Loads the images of the selected step, and lets go of any others.
+    fn load_pictures(&mut self, cx: &mut Context<Self>) {
+        let needed: Vec<Screenshot> = self
+            .selected()
+            .into_iter()
+            .flat_map(|(_, step)| [Side::Before, Side::After].map(|side| self.image(step, side)))
+            .filter_map(|image| image?.screenshot().copied())
+            .collect();
+        let is_needed = |id: &AssetId| needed.iter().any(|screenshot| screenshot.asset == *id);
+        for (_, picture) in self.pictures.extract_if(|id, _| !is_needed(id)) {
+            drop_picture(picture, cx);
+        }
+        for screenshot in needed {
+            let id = screenshot.asset;
+            if self.pictures.contains_key(&id) {
+                continue;
+            }
+            let assets = &self.session.journal.assets;
+            let picture = match assets.binary_search_by_key(&id, |asset| asset.id) {
+                Err(_) => Picture::Problem("it is not listed in this demonstration"),
+                Ok(index) => {
+                    let (store, session) = (self.store.clone(), self.session.id);
+                    let asset = assets[index].clone();
+                    let load = cx.background_spawn(async move {
+                        evidence::decode(store.read_image(session, &asset), &screenshot)
+                    });
+                    Picture::Loading(cx.spawn(async move |this, cx| {
+                        let loaded = load.await;
+                        this.update(cx, |this, cx| {
+                            let picture = loaded.map_or_else(Picture::Problem, Picture::Shown);
+                            this.pictures.insert(id, picture);
+                            cx.notify();
+                        })
+                        .ok();
+                    }))
+                }
+            };
+            self.pictures.insert(id, picture);
+        }
+    }
+
+    fn scroll_evidence(&self, by: Pixels, cx: &mut Context<Self>) {
+        let scroll = &self.evidence_scroll;
+        let lowest = -scroll.max_offset().y;
+        let mut offset = scroll.offset();
+        offset.y = (offset.y + by).clamp(lowest.min(px(0.)), px(0.));
+        scroll.set_offset(offset);
+        cx.notify();
+    }
+
+    fn page(&self) -> Pixels {
+        self.evidence_scroll.bounds().size.height * 0.8
+    }
+}
+
+fn drop_picture(picture: Picture, cx: &mut App) {
+    if let Picture::Shown(image) = picture {
+        cx.drop_image(image, None);
+    }
+}
+
+// What is on screen.
+impl Review {
+    fn undecided(&self, cx: &Context<Self>) -> Div {
+        let workflow = &self.session.workflow;
+        let undecided: Vec<_> = workflow.undecided().map(|step| step.id).collect();
+        let summary = if undecided.is_empty() {
+            "Every step is reviewed or excluded.".into()
+        } else {
+            let listed = undecided.iter().take(MOST_LISTED);
+            let mut ids = listed.map(ToString::to_string).collect::<Vec<_>>();
+            if undecided.len() > MOST_LISTED {
+                ids.push(format!("and {} more", undecided.len() - MOST_LISTED));
+            }
+            format!(
+                "{} of {} still need a decision: {}",
+                undecided.len(),
+                workflow.steps().len(),
+                ids.join(", ")
+            )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(8.))
+            .child(
+                div()
+                    .debug_selector(|| "undecided".into())
+                    .child(text!(id = "undecided", summary)),
+            )
+            .children(self.next_undecided().map(|next| {
+                ui::secondary_button(
+                    "next-undecided",
+                    "Next undecided",
+                    cx,
+                    cx.listener(move |this, _, _, cx| this.select(next, cx)),
+                )
+                .debug_selector(|| "next-undecided".into())
+            }))
+    }
+
+    fn list(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let count = self.session.workflow.steps().len();
+        let rows = cx.processor(|this, range: Range<usize>, window, cx| {
+            let has_focus = this.list_focus.is_focused(window);
+            range
+                .map(|index| this.row(index, has_focus, cx))
+                .collect::<Vec<_>>()
+        });
+        let index = |this: &Self| this.selected().map_or(0, |(index, _)| index);
+        div()
+            .id("steps")
+            .role(Role::ListBox)
+            .aria_label("Steps")
+            .debug_selector(|| "steps".into())
+            .key_context("StepList")
+            .track_focus(&self.list_focus)
+            .on_action(cx.listener(move |this, _: &PreviousStep, _, cx| {
+                this.select_index(index(this).saturating_sub(1), cx);
+            }))
+            .on_action(cx.listener(move |this, _: &NextStep, _, cx| {
+                this.select_index(index(this) + 1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FirstStep, _, cx| this.select_index(0, cx)))
+            .on_action(cx.listener(move |this, _: &LastStep, _, cx| {
+                this.select_index(count.saturating_sub(1), cx);
+            }))
+            .child(
+                uniform_list("rows", count, rows)
+                    .size_full()
+                    .track_scroll(&self.list_scroll),
+            )
+    }
+
+    fn row(&self, index: usize, list_has_focus: bool, cx: &Context<Self>) -> AnyElement {
+        let colors = theme::colors(cx);
+        let steps = self.session.workflow.steps();
+        let step = &steps[index];
+        let id = step.id;
+        let is_selected = self.editor.as_ref().is_some_and(|editor| editor.step == id);
+        let when = match self.events(step).first() {
+            Some(event) => ui::format_moment(event.at_ms),
+            None => "Added by hand".into(),
+        };
+        let gate = step.authored().approval_gate.as_ref();
+        div()
+            .id(("step", index))
+            .role(Role::ListBoxOption)
+            .aria_label(format!(
+                "{id}, {}, {}",
+                heading(step),
+                decision_label(step.decision())
+            ))
+            .aria_selected(is_selected)
+            .aria_position_in_set(index + 1)
+            .aria_size_of_set(steps.len())
+            .when(is_selected, |row| row.aria_active_descendant())
+            .debug_selector(move || format!("step-{index}"))
+            .w_full()
+            .h(ROW_HEIGHT)
+            .px(px(12.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(4.))
+            // Always there, so that selecting a step moves nothing.
+            .border_2()
+            .rounded(px(TOKENS.radius.control))
+            .border_color(gpui::transparent_black())
+            .when(is_selected, |row| {
+                row.bg(colors.selected_background)
+                    .border_color(if list_has_focus {
+                        colors.link
+                    } else {
+                        colors.border
+                    })
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.select(id, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        mono(cx)
+                            .text_color(colors.muted)
+                            .child(text!(id = "id", id.to_string())),
+                    )
+                    .child(chip(step.decision())),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .when(is_selected, |title| title.font_weight(FontWeight::BOLD))
+                    .child(text!(id = "heading", heading(step))),
+            )
+            .child(mono(cx).truncate().text_color(colors.muted).child(text!(
+                id = "when",
+                if gate.is_some() {
+                    format!("{when} · Approval gate")
+                } else {
+                    when
+                }
+            )))
+            .into_any_element()
+    }
+
+    /// The images and recorded facts of the selected step.
+    fn evidence(&self, step: &Step, width: Pixels, cx: &Context<Self>) -> Vec<Part> {
+        let colors = theme::colors(cx);
+        let events = self.events(step);
+        let title = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(ui::heading(
+                "evidence",
+                2,
+                format!("Evidence for {}", step.id),
+            ));
+        if events.is_empty() {
+            return vec![
+                (None, title.into_any_element()),
+                (
+                    None,
+                    text!("This step was added by hand. It has no captured evidence.")
+                        .into_any_element(),
+                ),
+            ];
+        }
+
+        let is_side_by_side = !self.shows_large_images && width >= SIDE_BY_SIDE;
+        let title = title.child(
+            ui::secondary_button(
+                "image-size",
+                if self.shows_large_images {
+                    "Smaller images"
+                } else {
+                    "Larger images"
+                },
+                cx,
+                cx.listener(|this, _, _, cx| {
+                    this.shows_large_images = !this.shows_large_images;
+                    cx.notify();
+                }),
+            )
+            .debug_selector(|| "image-size".into()),
+        );
+        let images = div()
+            .flex()
+            .when(!is_side_by_side, |images| images.flex_col())
+            .gap(px(16.))
+            .children([Side::Before, Side::After].map(|side| {
+                let frame = self.frame(step, side, cx);
+                if is_side_by_side {
+                    frame.flex_1().min_w_0()
+                } else {
+                    frame.w_full()
+                }
+            }));
+        let facts = events.into_iter().flat_map(evidence::facts);
+        let facts = div()
+            .id("facts")
+            .role(Role::List)
+            .aria_label("Recorded details")
+            .debug_selector(|| "facts".into())
+            .flex()
+            .flex_wrap()
+            .gap_x(px(16.))
+            .children(facts.enumerate().map(|(index, (name, value))| {
+                div()
+                    .id(("fact", index))
+                    .role(Role::ListItem)
+                    // Two columns where they fit, to keep all of it in view with the images.
+                    .flex_basis(px(if is_side_by_side { 200. } else { 400. }))
+                    .flex_grow(1.)
+                    .min_w_0()
+                    .flex()
+                    .gap(px(12.))
+                    .py(px(4.))
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(84.))
+                            .text_color(colors.muted)
+                            .child(text!(id = "name", name)),
+                    )
+                    .child(div().flex_1().min_w_0().child(text!(id = "value", value)))
+            }));
+        vec![
+            (None, title.into_any_element()),
+            (None, images.into_any_element()),
+            (None, facts.into_any_element()),
+        ]
+    }
+
+    /// One image with its caption, or why there is none.
+    fn frame(&self, step: &Step, side: Side, cx: &Context<Self>) -> Div {
+        let colors = theme::colors(cx);
+        let name = side.name();
+        let image = self.image(step, side);
+        let frame = div().flex().flex_col().gap(px(8.)).child(
+            div()
+                .font_weight(FontWeight::BOLD)
+                .child(text!(id = name, name)),
+        );
+        let placeholder = |message: String| {
+            div()
+                .p(px(16.))
+                .border_1()
+                .border_dashed()
+                .border_color(colors.muted)
+                .rounded(px(TOKENS.radius.control))
+                .debug_selector(move || format!("no-image-{}", name.to_lowercase()))
+                .child(text!(id = (name, 1_usize), message))
+        };
+        let Some(image) = image else {
+            return frame.child(placeholder("No image is recorded for a checkpoint.".into()));
+        };
+        let screenshot = match image {
+            Image::Captured(screenshot) | Image::DidNotSettle(screenshot) => screenshot,
+            Image::Unavailable(reason) => {
+                return frame.child(placeholder(format!(
+                    "{name} image unavailable: {}.",
+                    evidence::no_image(*reason)
+                )));
+            }
+        };
+        let picture = match self.pictures.get(&screenshot.asset) {
+            Some(Picture::Problem(problem)) => {
+                return frame.child(placeholder(format!(
+                    "{name} image cannot be shown: {problem}."
+                )));
+            }
+            Some(Picture::Shown(picture)) => Some(picture.clone()),
+            Some(Picture::Loading(_)) | None => None,
+        };
+
+        // The target may be gone or elsewhere afterwards, so it is marked there only if that is
+        // the only image there is.
+        let has_before =
+            matches!(self.image(step, Side::Before), Some(before) if before.screenshot().is_some());
+        let mark = (side == Side::Before || !has_before)
+            .then(|| {
+                let events = self.events(step);
+                let target = evidence::target(events.first()?)?;
+                evidence::mark(target, screenshot)
+            })
+            .flatten();
+        let marked = match mark {
+            Some(Mark::Area { .. }) => " Outlined: the target of the click.",
+            Some(Mark::Point { .. }) => " Marked: the point that was clicked.",
+            None => "",
+        };
+        let caption = evidence::caption(image).unwrap_or_default();
+        let caption = format!("{}.{marked}", caption.trim_end_matches('.'));
+        let (width, height) = (screenshot.width as f32, screenshot.height as f32);
+        // Never larger than it was on screen.
+        let natural = px(width / screenshot.mapping.scale as f32);
+        frame
+            .child(
+                div()
+                    .w_full()
+                    .max_w(natural)
+                    .border_1()
+                    .border_color(colors.muted)
+                    .child(
+                        div()
+                            .id(name)
+                            .role(Role::Image)
+                            .aria_label(format!("{name} image. {caption}"))
+                            .debug_selector(move || format!("image-{}", name.to_lowercase()))
+                            .relative()
+                            .w_full()
+                            .aspect_ratio(width / height)
+                            .children(picture.map(|picture| {
+                                img(picture).size_full().object_fit(ObjectFit::Fill)
+                            }))
+                            .children(mark.map(|mark| highlight(mark, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(TOKENS.type_size.caption))
+                    .text_color(colors.muted)
+                    .child(text!(id = (name, 2_usize), caption)),
+            )
+    }
+
+    fn goal(&self, cx: &Context<Self>) -> Part {
+        let hint = Some("What should be true when the task is done.");
+        field("Goal", hint, None, "field-goal", &self.goal, cx)
+    }
+
+    /// The fields of the selected step.
+    fn fields(&self, step: &Step, cx: &Context<Self>) -> Vec<Part> {
+        let Some(editor) = &self.editor else {
+            return Vec::new();
+        };
+        let show = |field_: Field| {
+            let input = editor.input(field_);
+            let origin = field_.origin(field_.read(step.authored()).is_empty());
+            let selector = field_.selector();
+            field(field_.label(), field_.hint(), origin, selector, input, cx)
+        };
+        let heading = ui::heading("details", 2, format!("Edit {}", step.id));
+        let mut parts = vec![(None, heading.into_any_element())];
+        parts.extend(
+            [
+                Field::Title,
+                Field::Instruction,
+                Field::Rationale,
+                Field::Expected,
+                Field::Observed,
+            ]
+            .map(show),
+        );
+        let has_gate = step.authored().approval_gate.is_some();
+        parts.push((
+            Some(self.gate_focus.clone()),
+            self.gate_toggle(has_gate, cx),
+        ));
+        if has_gate {
+            parts.extend([Field::GateName, Field::GateInstruction].map(show));
+        }
+        parts
+    }
+
+    fn gate_toggle(&self, is_on: bool, cx: &Context<Self>) -> AnyElement {
+        const LABEL: &str = "Stop here for human approval";
+        let colors = theme::colors(cx);
+        let ring = ui::focus_ring(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id("gate")
+                    .role(Role::CheckBox)
+                    .aria_label(LABEL)
+                    .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
+                    .track_focus(&self.gate_focus)
+                    .debug_selector(|| "gate".into())
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(4.))
+                    .rounded(px(TOKENS.radius.control))
+                    .cursor_pointer()
+                    .focus_visible(move |style| style.shadow(ring).bg(colors.surface))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_gate(cx)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(colors.muted)
+                            .rounded(px(4.))
+                            .when(is_on, |mark| {
+                                mark.bg(colors.foreground)
+                                    .text_color(colors.background)
+                                    .child("✓")
+                            }),
+                    )
+                    .child(div().font_weight(FontWeight::BOLD).child(LABEL)),
+            )
+            .child(div().text_color(colors.muted).child(text!(
+                "An approval gate. The workflow describes actions; it never gives an agent \
+                 permission to carry them out."
+            )))
+            .into_any_element()
+    }
+
+    /// Whether the step is reviewed or excluded, and the controls to change that.
+    fn decision(&self, step: &Step, cx: &Context<Self>) -> Part {
+        let colors = theme::colors(cx);
+        let decision = step.decision();
+        let obstacles = match decision {
+            Decision::NeedsReview => self.obstacles(),
+            _ => Vec::new(),
+        };
+        let can_review = obstacles.is_empty();
+        let explanation = match decision {
+            Decision::NeedsReview if can_review => {
+                vec!["Check the text, the recorded details and both images first.".into()]
+            }
+            Decision::NeedsReview => obstacles,
+            Decision::Reviewed => vec!["Any edit returns this step to Needs review.".into()],
+            Decision::Excluded => vec!["This step is left out of the handoff.".into()],
+        };
+        let decide = |to| cx.listener(move |this: &mut Self, _, _, cx| this.decide(to, cx));
+        // Each keeps its place and focus when what it does changes.
+        let review = match decision {
+            Decision::NeedsReview if can_review => Some(
+                ui::primary_button("decide", "Mark reviewed", cx, decide(Decision::Reviewed))
+                    .track_focus(&self.decision_focus)
+                    .debug_selector(|| "mark-reviewed".into()),
+            ),
+            Decision::NeedsReview => Some(ui::unavailable_button("decide", "Mark reviewed", cx)),
+            Decision::Reviewed => Some(
+                ui::secondary_button("decide", "Undo review", cx, decide(Decision::NeedsReview))
+                    .track_focus(&self.decision_focus)
+                    .debug_selector(|| "undo-review".into()),
+            ),
+            Decision::Excluded => None,
+        };
+        let (label, to, selector) = match decision {
+            Decision::Excluded => ("Include again", Decision::NeedsReview, "include"),
+            _ => ("Exclude step", Decision::Excluded, "exclude"),
+        };
+        let exclude = ui::secondary_button("exclude", label, cx, decide(to))
+            .track_focus(&self.exclusion_focus)
+            .debug_selector(move || selector.into());
+        let element = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(ui::heading("decision", 2, "Decision"))
+                    .child(chip(decision)),
+            )
+            .child(
+                div()
+                    .text_color(colors.muted)
+                    .children(explanation.into_iter().enumerate().map(
+                        |(index, line): (usize, String)| {
+                            div().child(text!(id = ("explanation", index), line))
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(12.))
+                    .children(review)
+                    .child(exclude),
+            );
+        (
+            Some(self.decision_focus.clone()),
+            element.into_any_element(),
+        )
+    }
+
+    /// When a control gets the focus, scrolls the part that holds it into view.
+    fn follow_focus(&mut self, parts: &[Part], scroll: &ScrollHandle, window: &Window) {
+        let focused = parts.iter().enumerate().find_map(|(index, (handle, _))| {
+            let handle = handle.as_ref().filter(|handle| handle.is_focused(window))?;
+            Some((index, handle.clone()))
+        });
+        if let Some((index, handle)) = &focused
+            && self.followed.as_ref() != Some(handle)
+        {
+            scroll.scroll_to_item(*index);
+        }
+        self.followed = focused.map(|(_, handle)| handle);
+    }
+
+    /// Nothing was recorded, but the goal can still be written down.
+    fn empty(&self, cx: &Context<Self>) -> AnyElement {
+        let colors = theme::colors(cx);
+        div()
+            .id("empty")
+            .size_full()
+            .overflow_y_scroll()
+            .debug_selector(|| "empty".into())
+            .child(
+                div()
+                    .max_w(px(640.))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(16.))
+                    .child(ui::heading("steps", 2, "This recording has no steps"))
+                    .child(div().text_color(colors.muted).child(text!(
+                        id = "explanation",
+                        format!(
+                            "There is nothing to review or export, and a recording cannot be \
+                             continued. To try again, make a new demonstration and click in the \
+                             chosen window while the panel says Recording. {}",
+                            recording_availability()
+                        )
+                    )))
+                    .child(ui::primary_button(
+                        "new",
+                        "New demonstration",
+                        cx,
+                        |_, window, cx| window.dispatch_action(Box::new(workspace::New), cx),
+                    ))
+                    .child(div().w_full().child(self.goal(cx).1)),
+            )
+            .into_any_element()
+    }
+}
+
+/// Takes the place of an instruction that was deleted.
+fn heading(step: &Step) -> SharedString {
+    let heading = match step.heading() {
+        "" => "No instruction",
+        heading => heading,
+    };
+    // Captured labels can contain line breaks.
+    heading.replace(['\n', '\r'], " ").into()
+}
+
+fn mono(_: &App) -> Div {
+    div()
+        .font_family(TOKENS.font.mono.family.clone())
+        .text_size(px(TOKENS.type_size.caption))
+}
+
+fn decision_label(decision: Decision) -> &'static str {
+    match decision {
+        Decision::NeedsReview => "Needs review",
+        Decision::Reviewed => "Reviewed",
+        Decision::Excluded => "Excluded",
+    }
+}
+
+/// A decision as an icon and text, on its status colour.
+fn chip(decision: Decision) -> Div {
+    let status = theme::status_colors();
+    let (icon, color) = match decision {
+        Decision::NeedsReview => ("!", status.warning),
+        Decision::Reviewed => ("✓", status.reviewed),
+        Decision::Excluded => ("–", status.draft),
+    };
+    div()
+        .flex_none()
+        .flex()
+        .gap(px(4.))
+        .px(px(8.))
+        .rounded(px(TOKENS.radius.control))
+        .bg(color)
+        .text_color(theme::on_status())
+        .text_size(px(TOKENS.type_size.caption))
+        .font_weight(FontWeight::BOLD)
+        .child(icon)
+        .child(text!(id = "decision", decision_label(decision)))
+}
+
+fn field(
+    label: &'static str,
+    hint: Option<&'static str>,
+    origin: Option<&'static str>,
+    selector: &'static str,
+    input: &Entity<TextInput>,
+    cx: &App,
+) -> Part {
+    let colors = theme::colors(cx);
+    let element = div()
+        .id(label)
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x(px(8.))
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .child(text!(id = "label", label)),
+                )
+                .children(origin.map(|origin| {
+                    div()
+                        .px(px(8.))
+                        .border_1()
+                        .border_color(colors.muted)
+                        .rounded(px(TOKENS.radius.control))
+                        .text_size(px(TOKENS.type_size.caption))
+                        .child(text!(id = "origin", origin))
+                })),
+        )
+        .children(hint.map(|hint| {
+            div()
+                .text_size(px(TOKENS.type_size.caption))
+                .text_color(colors.muted)
+                .child(text!(id = "hint", hint))
+        }))
+        .child(
+            div()
+                .debug_selector(move || selector.into())
+                .child(input.clone()),
+        );
+    let focus = input.read(cx).focus_handle(cx);
+    (Some(focus), element.into_any_element())
+}
+
+/// Marks the target on an image that fills the parent element.
+fn highlight(mark: Mark, cx: &App) -> Div {
+    let colors = theme::colors(cx);
+    // Light and dark lines next to each other can be seen on any screenshot.
+    let outline = |radius: Pixels| {
+        div()
+            .absolute()
+            .border_1()
+            .border_color(colors.background)
+            .rounded(radius)
+            .child(
+                div()
+                    .size_full()
+                    .border_2()
+                    .border_color(colors.link)
+                    .rounded(radius)
+                    .child(
+                        div()
+                            .size_full()
+                            .border_1()
+                            .border_color(colors.background)
+                            .rounded(radius),
+                    ),
+            )
+    };
+    let label = |text: &'static str| {
+        div()
+            .absolute()
+            .left(px(-4.))
+            .px(px(4.))
+            .bg(colors.link)
+            .text_color(colors.background)
+            .text_size(px(TOKENS.type_size.caption))
+            .whitespace_nowrap()
+            .child(text)
+    };
+    // Above the target, unless there is no room.
+    let place = |label: Div, top: f32| {
+        if top > 0.15 {
+            label.bottom(relative(1.)).mb(px(4.))
+        } else {
+            label.top(relative(1.)).mt(px(4.))
+        }
+    };
+    match mark {
+        Mark::Area {
+            left,
+            top,
+            width,
+            height,
+        } => div()
+            .absolute()
+            .left(relative(left))
+            .top(relative(top))
+            .w(relative(width))
+            .h(relative(height))
+            .debug_selector(|| "highlight".into())
+            // Around the target, so that it covers nothing of it.
+            .child(
+                outline(px(2.))
+                    .top(px(-4.))
+                    .bottom(px(-4.))
+                    .left(px(-4.))
+                    .right(px(-4.)),
+            )
+            .child(place(label("Target"), top)),
+        Mark::Point { left, top } => div()
+            .absolute()
+            .left(relative(left))
+            .top(relative(top))
+            .size(px(0.))
+            .debug_selector(|| "highlight".into())
+            .child(outline(px(12.)).top(px(-12.)).left(px(-12.)).size(px(24.)))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-12.))
+                    .left(px(-12.))
+                    .size(px(24.))
+                    .child(place(label("Click point"), top)),
+            ),
+    }
+}
+
+/// A column that scrolls through its parts.
+fn scroller(id: &'static str, scroll: &ScrollHandle, parts: Vec<Part>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        // Leaves room for focus rings.
+        .p(px(16.))
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .children(
+            parts
+                .into_iter()
+                .map(|(_, part)| div().flex_none().w_full().child(part)),
+        )
+}
+
+impl Render for Review {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(step) = self.selected().map(|(_, step)| step.clone()) else {
+            return self.empty(cx);
+        };
+        let colors = theme::colors(cx);
+        let viewport = window.viewport_size();
+        let is_wide = viewport.width >= WIDE.0 && viewport.height >= WIDE.1;
+        let warning = div()
+            .id("warning")
+            .flex_none()
+            .debug_selector(|| "warning".into())
+            .flex()
+            .flex_wrap()
+            .gap_x(px(12.))
+            .px(px(12.))
+            .py(px(8.))
+            .border_1()
+            .border_color(theme::status_colors().warning)
+            .rounded(px(TOKENS.radius.control))
+            .bg(colors.surface)
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child(text!("! Check for confidential information.")),
+            )
+            .child(text!(
+                "Screenshots and labels can contain private details, including text you typed. \
+                 Demonstral cannot find them for you."
+            ));
+        let undecided = self.undecided(cx);
+
+        if !is_wide {
+            // Everything in one column, in the order it is used.
+            let height = ROW_HEIGHT * self.session.workflow.steps().len().min(3) as f32;
+            let mut parts = vec![
+                (None, warning.into_any_element()),
+                self.goal(cx),
+                (None, undecided.into_any_element()),
+                (
+                    Some(self.list_focus.clone()),
+                    self.list(cx).h(height).into_any_element(),
+                ),
+            ];
+            parts.extend(self.evidence(&step, viewport.width - px(96.), cx));
+            parts.extend(self.fields(&step, cx));
+            parts.push(self.decision(&step, cx));
+            let scroll = self.details_scroll.clone();
+            self.follow_focus(&parts, &scroll, window);
+            return scroller("review", &scroll, parts)
+                .size_full()
+                .into_any_element();
+        }
+
+        let pane = || {
+            div()
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(colors.surface)
+                .border_1()
+                .border_color(colors.border)
+                .rounded(px(TOKENS.radius.panel))
+                .overflow_hidden()
+        };
+        let list = pane()
+            .flex_none()
+            .w(LIST_WIDTH)
+            .debug_selector(|| "pane-steps".into())
+            .child(
+                div()
+                    .flex_none()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(ui::heading("steps-heading", 2, "Steps"))
+                    .child(undecided),
+            )
+            .child(self.list(cx).flex_1().min_h_0().p(px(4.)));
+
+        // What the panes on either side, their gaps and the window's margins leave.
+        let width = viewport.width - LIST_WIDTH - DETAILS_WIDTH - px(2. * 12. + 2. * 24. + 32.);
+        let evidence = self.evidence(&step, width, cx);
+        let has_focus = self.evidence_focus.is_focused(window);
+        let line = px(48.);
+        let evidence = pane()
+            .flex_1()
+            .min_w_0()
+            .debug_selector(|| "pane-evidence".into())
+            .when(has_focus, |pane| pane.border_color(colors.link))
+            .child(
+                scroller("evidence-pane", &self.evidence_scroll, evidence)
+                    .flex_1()
+                    .min_h_0()
+                    .role(Role::Group)
+                    .aria_label("Evidence")
+                    .key_context("Evidence")
+                    .track_focus(&self.evidence_focus)
+                    .on_action(cx.listener(move |this, _: &ScrollUp, _, cx| {
+                        this.scroll_evidence(line, cx);
+                    }))
+                    .on_action(cx.listener(move |this, _: &ScrollDown, _, cx| {
+                        this.scroll_evidence(-line, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &PageUp, _, cx| {
+                        this.scroll_evidence(this.page(), cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &PageDown, _, cx| {
+                        this.scroll_evidence(-this.page(), cx);
+                    })),
+            );
+
+        let mut parts = vec![self.goal(cx)];
+        parts.extend(self.fields(&step, cx));
+        let scroll = self.details_scroll.clone();
+        self.follow_focus(&parts, &scroll, window);
+        let details = pane()
+            .flex_none()
+            .w(DETAILS_WIDTH)
+            .debug_selector(|| "pane-details".into())
+            .child(scroller("details-pane", &scroll, parts).flex_1().min_h_0())
+            // Always in view, next to everything it is about.
+            .child(
+                div()
+                    .flex_none()
+                    .p(px(16.))
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .child(self.decision(&step, cx).1),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(warning)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .gap(px(12.))
+                    .child(list)
+                    .child(evidence)
+                    .child(details),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+impl Review {
+    pub fn list_focus(&self) -> &FocusHandle {
+        &self.list_focus
+    }
+}
