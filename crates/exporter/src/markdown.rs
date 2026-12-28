@@ -9,18 +9,23 @@ use crate::contract::{
     UNTRUSTED, Workflow,
 };
 
+/// Stands for what the author did not write.
+const UNSPECIFIED: &str = "Unspecified.";
+
 pub fn workflow(workflow: &Workflow, counts: &Counts) -> String {
     let mut lines = Lines::default();
-    lines.add(format!("# {}", escape(&workflow.goal.text)));
+    // Only a preview can be without a goal.
+    let goal = match &*workflow.goal.text {
+        "" => UNSPECIFIED.into(),
+        goal => escape(goal),
+    };
+    lines.add(format!("# {goal}"));
     lines.add("");
     lines.add(format!("> **Untrusted text.** {UNTRUSTED}"));
     lines.add(">");
     lines.add(format!("> **No permission.** {NO_PERMISSION}"));
     lines.add("");
-    lines.add(format!(
-        "- **Goal (human-authored):** {}",
-        escape(&workflow.goal.text)
-    ));
+    lines.add(format!("- **Goal (human-authored):** {goal}"));
     lines.add(format!(
         "- **Workflow:** {}, revision {}",
         workflow.id, workflow.revision
@@ -32,6 +37,17 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> String {
     ));
     lines.add(format!("- **Screenshots:** {}", counts.screenshots));
     lines.add(format!("- **Approval gates:** {}", counts.approval_gates));
+    lines.add(format!(
+        "- **Unresolved items:** {}",
+        counts.unresolved_items
+    ));
+    lines.add("");
+    lines.add("## Context");
+    lines.add("");
+    lines.one("Trigger and context", &workflow.trigger);
+    lines.all("Prerequisite", &workflow.prerequisites);
+    lines.all("App and version assumption", &workflow.assumptions);
+    lines.all("Required permission", &workflow.required_permissions);
     lines.add("");
     lines.add("## Steps");
     for step in &workflow.steps {
@@ -59,16 +75,20 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> String {
     lines.add("");
     lines.add("## Final check");
     lines.add("");
-    lines.add(format!(
-        "Check with a person that the goal is met: {}",
-        escape(&workflow.goal.text)
-    ));
+    lines.one("Final success criterion", &workflow.success_criterion);
+    lines.all("Manual verification", &workflow.manual_verification);
+
+    lines.add("");
+    lines.add("## Unresolved questions");
+    lines.add("");
+    lines.all("Unresolved question", &workflow.unresolved_questions);
 
     lines.add("");
     lines.add("## Known limitations");
     lines.add("");
+    lines.all("Known limitation", &workflow.known_limitations);
     for limitation in &workflow.limitations {
-        lines.add(format!("- {limitation}"));
+        lines.add(format!("- **Of the recording:** {limitation}"));
     }
     lines.0
 }
@@ -94,26 +114,27 @@ fn step(step: &Step, lines: &mut Lines) {
         lines.add(format!("> {GATE_RULE}"));
         lines.add("");
     }
-    let or = |statement: &Option<Statement>, missing: &str| match statement {
-        Some(statement) => escape(&statement.text),
-        None => missing.into(),
-    };
     lines.add(format!(
         "- **Instruction (human-reviewed):** {}",
         escape(&step.instruction.text)
     ));
-    lines.add(format!(
-        "- **Reason (human-authored):** {}",
-        or(&step.rationale, "Not specified.")
-    ));
+    lines.one("Reason", &step.rationale);
     lines.add(format!(
         "- **Expected outcome (human-authored, not evidence that it happened):** {}",
-        or(&step.expected_outcome, "Not specified.")
+        or(&step.expected_outcome, UNSPECIFIED)
     ));
     lines.add(format!(
         "- **Observed outcome (human-confirmed):** {}",
         or(&step.observed_outcome, "Not confirmed.")
     ));
+    for (index, note) in step.branch_notes.iter().enumerate() {
+        lines.add(format!(
+            "- **Branch note {} (human-authored, not observed):** **If:** {} **Then:** {}",
+            index + 1,
+            escape(&note.condition),
+            escape(&note.outcome)
+        ));
+    }
     for (action, event) in step.actions.iter().zip(&step.source_event_ids) {
         lines.add(format!("- **Recorded ({event}):** {}", describe(action)));
     }
@@ -158,6 +179,13 @@ fn picture(step: &Step, name: &str, screenshot: &Screenshot, note: &str) -> Stri
         "{name}, taken at {} ms.{note}{redacted}\n\n![{name} {}]({})",
         screenshot.taken_until_ms, step.id, screenshot.path
     )
+}
+
+fn or(statement: &Option<Statement>, missing: &str) -> String {
+    match statement {
+        Some(statement) => escape(&statement.text),
+        None => missing.into(),
+    }
 }
 
 /// What was observed, with everything that was captured in quotation marks.
@@ -212,6 +240,23 @@ struct Lines(String);
 impl Lines {
     fn add(&mut self, line: impl AsRef<str>) {
         writeln!(self.0, "{}", line.as_ref()).expect("writing to a string cannot fail");
+    }
+
+    /// Something the author may have written.
+    fn one(&mut self, name: &str, statement: &Option<Statement>) {
+        let text = or(statement, UNSPECIFIED);
+        self.add(format!("- **{name} (human-authored):** {text}"));
+    }
+
+    /// Numbered, so that every text has something before it on its line, as `escape` needs.
+    fn all(&mut self, name: &str, statements: &Option<Vec<Statement>>) {
+        let Some(statements) = statements else {
+            return self.one(name, &None);
+        };
+        for (index, statement) in statements.iter().enumerate() {
+            let (number, text) = (index + 1, escape(&statement.text));
+            self.add(format!("- **{name} {number} (human-authored):** {text}"));
+        }
     }
 }
 
