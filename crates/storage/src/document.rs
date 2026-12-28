@@ -18,7 +18,8 @@ use crate::{
 };
 
 /// Version of the session folder: `session.json`, the journal and the asset layout.
-const SESSION_VERSION: u32 = 1;
+/// Version 2 added lifecycle records to the journal.
+const SESSION_VERSION: u32 = 2;
 const WORKFLOW_VERSION: u32 = 1;
 
 const SESSION_FILE: &str = "session.json";

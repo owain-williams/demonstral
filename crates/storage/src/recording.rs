@@ -2,7 +2,9 @@
 
 use std::{io::Write, path::PathBuf};
 
-use demonstral_engine::{Action, Event, EventSequence, Interruption, SessionAction, SessionState};
+use demonstral_engine::{
+    Action, Change, Event, EventSequence, Interruption, Lifecycle, SessionAction, SessionState,
+};
 use demonstral_model::{AssetId, EventId};
 
 use crate::{
@@ -40,13 +42,15 @@ impl Recording {
             )));
         }
         record.write(&dir)?;
-        Ok(Self {
+        let mut recording = Self {
             dir,
             record,
             journal,
             events: EventSequence::default(),
             last_asset: 0,
-        })
+        };
+        recording.save_change(SessionAction::Start, 0)?;
+        Ok(recording)
     }
 
     pub fn state(&self) -> SessionState {
@@ -95,9 +99,11 @@ impl Recording {
         Ok(id)
     }
 
-    /// Pauses, suspends or resumes. An action that is not allowed changes nothing.
-    pub fn transition(&mut self, action: SessionAction) -> Result<()> {
+    /// Pauses, suspends, resumes or stops, and saves when that happened. An action that is
+    /// not allowed changes nothing.
+    pub fn transition(&mut self, action: SessionAction, at_ms: u64) -> Result<()> {
         let next = self.record.after(action)?;
+        self.save_change(action, at_ms)?;
         let saved = next.write(&self.dir);
         self.stop_on_failure(saved)?;
         self.record = next;
@@ -105,11 +111,21 @@ impl Recording {
     }
 
     /// Stops recording and leaves the session ready for review.
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(mut self, at_ms: u64) -> Result<()> {
         if self.record.state != SessionState::Stopping {
-            self.transition(SessionAction::Stop)?;
+            self.transition(SessionAction::Stop, at_ms)?;
         }
-        self.transition(SessionAction::FinishStopping)
+        self.transition(SessionAction::FinishStopping, at_ms)
+    }
+
+    fn save_change(&mut self, action: SessionAction, at_ms: u64) -> Result<()> {
+        let Some(change) = Change::from_action(action) else {
+            return Ok(());
+        };
+        let saved = self
+            .journal
+            .append(&Record::Lifecycle(Lifecycle { at_ms, change }));
+        self.stop_on_failure(saved.doing("save the recording's timing"))
     }
 
     fn require_recording(&self) -> Result<()> {
@@ -211,7 +227,7 @@ mod tests {
                 recording.save_image(b"png").unwrap_err().to_string(),
                 stopped
             );
-            assert!(recording.transition(SessionAction::Resume).is_err());
+            assert!(recording.transition(SessionAction::Resume, 99).is_err());
             drop(recording);
 
             let session = store.open(id).unwrap();
@@ -256,7 +272,7 @@ mod tests {
 
         let dir = recording.dir.clone();
         fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
-        assert!(recording.transition(SessionAction::Pause).is_err());
+        assert!(recording.transition(SessionAction::Pause, 2).is_err());
         assert!(recording.append(2, checkpoint(), vec![]).is_err());
         drop(recording);
 

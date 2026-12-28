@@ -1,17 +1,17 @@
 //! Setting up a recording: permissions, the window to record and the excluded apps.
 //!
-//! Nothing is recorded here. The screen reads permission status and the window list, and
-//! outlines the chosen window.
+//! The screen reads permission status and the window list, and outlines the chosen window.
+//! Nothing is recorded until the user presses Start.
 
-use std::{any::Any, time::Duration};
+use std::{any::Any, sync::Arc, time::Duration};
 
 use demonstral_engine::SessionAction;
 use demonstral_platform::{AppWindow, Frame, Permission};
 use demonstral_policy::{BUILT_IN, BlockedApp, BlockedApps};
-use demonstral_storage::{Error, Result, SessionId};
+use demonstral_storage::{Error, LiveRecording, Result, SessionId};
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Role, SharedString, Task, Toggled, Window, div,
-    prelude::*, px, text,
+    AnyElement, Context, Div, EventEmitter, FontWeight, Role, SharedString, Task, Toggled, Window,
+    div, prelude::*, px, text,
 };
 
 use crate::{
@@ -53,6 +53,12 @@ impl Snapshot {
     }
 }
 
+/// The user pressed Start, and the session is now being recorded.
+pub struct Started {
+    pub live: Arc<LiveRecording>,
+    pub window: AppWindow,
+}
+
 pub struct Setup {
     services: Services,
     id: SessionId,
@@ -70,10 +76,14 @@ pub struct Setup {
     /// Whether a change to `is_ready` is being saved.
     is_saving: bool,
     save_problem: Option<SharedString>,
+    is_starting: bool,
+    start_problem: Option<SharedString>,
     is_changing_blocked: bool,
     block_problem: Option<SharedString>,
     _refresh: Task<()>,
 }
+
+impl EventEmitter<Started> for Setup {}
 
 impl Setup {
     /// `is_ready` is how the session was saved. The window chosen then is not known, so
@@ -118,6 +128,8 @@ impl Setup {
             is_ready,
             is_saving: false,
             save_problem: None,
+            is_starting: false,
+            start_problem: None,
             is_changing_blocked: false,
             block_problem: None,
             _refresh: refresh,
@@ -230,7 +242,7 @@ impl Setup {
     /// Saves whether the session is ready, if that has changed.
     fn save_readiness(&mut self, cx: &mut Context<Self>) {
         let ready = self.remaining().is_empty();
-        if self.is_saving || self.snapshot.is_none() || self.blocked.is_none() {
+        if self.is_saving || self.is_starting || self.snapshot.is_none() || self.blocked.is_none() {
             return;
         }
         if self.is_ready == ready {
@@ -264,6 +276,71 @@ impl Setup {
             .ok();
         })
         .detach();
+    }
+
+    /// Whether pressing Start would do something.
+    fn can_start(&self) -> bool {
+        self.is_ready && !self.is_saving && !self.is_starting && self.remaining().is_empty()
+    }
+
+    pub fn begin(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start() {
+            return;
+        }
+        // Until this is over, readiness is not saved, so the session stays ready.
+        self.is_starting = true;
+        self.start_problem = None;
+        let (store, id) = (self.services.store.clone(), self.id);
+        let system = self.services.system.clone();
+        cx.spawn(async move |this, cx| {
+            // What is on screen can be a second old.
+            let snapshot = cx
+                .background_spawn(async move { Snapshot::read(&*system) })
+                .await;
+            let window = this.update(cx, |this, cx| {
+                this.refreshed(snapshot, cx);
+                if this.remaining().is_empty() {
+                    return this.selected.clone();
+                }
+                this.is_starting = false;
+                this.changed(cx);
+                None
+            });
+            let Ok(Some(window)) = window else {
+                return;
+            };
+            let executor = cx.background_executor().clone();
+            let started = cx
+                .background_spawn(async move {
+                    let recording = store.start_recording(id)?;
+                    Ok(Arc::new(LiveRecording::new(recording, executor.now())))
+                })
+                .await;
+            let live = started.as_ref().ok().cloned();
+            let shown = this.update(cx, |this, cx| {
+                this.is_starting = false;
+                match started {
+                    Ok(live) => cx.emit(Started { live, window }),
+                    Err(error) => this.failed_to_start(&error, cx),
+                }
+            });
+            if let (Err(_), Some(live)) = (shown, live) {
+                // The user left the screen, so nothing would show that it is recording.
+                let now = cx.background_executor().now();
+                cx.background_spawn(async move {
+                    let _ = live.stop(now);
+                    live.save();
+                })
+                .await;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn failed_to_start(&mut self, error: &Error, cx: &mut Context<Self>) {
+        self.start_problem = Some(error.to_string().into());
+        cx.notify();
     }
 
     fn open_settings(&self, permission: Permission, cx: &mut Context<Self>) {
@@ -504,11 +581,7 @@ impl Setup {
             .selected
             .as_ref()
             .is_some_and(|selected| selected.id == id);
-        let title: SharedString = window
-            .title
-            .clone()
-            .unwrap_or_else(|| "Untitled window".into())
-            .into();
+        let title = ui::window_title(window);
         div()
             .id(("window", id as usize))
             .role(Role::RadioButton)
@@ -553,7 +626,6 @@ impl Setup {
     fn start(&self, cx: &Context<Self>) -> Div {
         let remaining = self.remaining();
         let lead = if remaining.is_empty() {
-            // Recording itself is still missing, so Start stays unavailable even now.
             format!("Setup is complete. {}", recording_availability())
         } else {
             "Before you can start:".into()
@@ -570,6 +642,11 @@ impl Setup {
                     .clone()
                     .map(|problem| ui::notice("save-problem", "Not saved", problem, cx)),
             )
+            .children(
+                self.start_problem
+                    .clone()
+                    .map(|problem| ui::notice("start-problem", "Not started", problem, cx)),
+            )
             .child(
                 div()
                     .flex()
@@ -583,11 +660,17 @@ impl Setup {
                             .map(|(index, item)| text!(id = ("item", index), format!("• {item}"))),
                     ),
             )
-            .child(div().flex().child(ui::unavailable_button(
-                "start-button",
-                "Start recording",
-                cx,
-            )))
+            .child(div().flex().child(if self.can_start() {
+                ui::primary_button(
+                    "start-button",
+                    "Start recording",
+                    cx,
+                    cx.listener(|this, _, _, cx| this.begin(cx)),
+                )
+                .debug_selector(|| "start".into())
+            } else {
+                ui::unavailable_button("start-button", "Start recording", cx)
+            }))
     }
 
     fn excluded_apps(&self, blocked: &BlockedApps, cx: &Context<Self>) -> Div {

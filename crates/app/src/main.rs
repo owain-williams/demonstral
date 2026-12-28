@@ -3,6 +3,7 @@
 mod assets;
 mod library;
 mod new_demonstration;
+mod recorder;
 mod session_view;
 mod setup;
 mod system;

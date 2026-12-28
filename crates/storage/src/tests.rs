@@ -82,7 +82,7 @@ fn everything_is_owner_only() {
     let id = ready_session(&store);
     let mut recording = store.start_recording(id).unwrap();
     recording.save_image(b"png").unwrap();
-    recording.finish().unwrap();
+    recording.finish(9).unwrap();
 
     let mut pending = vec![app_dir];
     let mut checked = 0;
@@ -140,7 +140,7 @@ fn events_and_steps_are_stored_separately() {
     let event = recording
         .append(1200, checkpoint("Price shown"), vec![image])
         .unwrap();
-    recording.finish().unwrap();
+    recording.finish(9).unwrap();
     let journal = fs::read(store.dir(id).join(JOURNAL_FILE)).unwrap();
 
     let mut session = store.open(id).unwrap();
@@ -160,7 +160,7 @@ fn editing_an_exported_session_returns_it_to_review() {
     let root = tempfile::tempdir().unwrap();
     let store = SessionStore::new(root.path());
     let id = ready_session(&store);
-    store.start_recording(id).unwrap().finish().unwrap();
+    store.start_recording(id).unwrap().finish(9).unwrap();
     store.transition(id, SessionAction::Export).unwrap();
     assert_eq!(
         store.open(id).unwrap().summary.state,
@@ -193,9 +193,9 @@ fn rejected_transitions_leave_an_idle_session_untouched() {
     let draft = store.create("Draft", "").unwrap();
     let ready = ready_session(&store);
     let review = ready_session(&store);
-    store.start_recording(review).unwrap().finish().unwrap();
+    store.start_recording(review).unwrap().finish(9).unwrap();
     let completed = ready_session(&store);
-    store.start_recording(completed).unwrap().finish().unwrap();
+    store.start_recording(completed).unwrap().finish(9).unwrap();
     store.transition(completed, A::Export).unwrap();
     let interrupted = ready_session(&store);
     drop(store.start_recording(interrupted).unwrap());
@@ -247,13 +247,13 @@ fn rejected_transitions_leave_an_active_session_untouched() {
     ] {
         let mut recording = store.start_recording(ready_session(&store)).unwrap();
         for action in path {
-            recording.transition(action).unwrap();
+            recording.transition(action, 1).unwrap();
         }
         assert_eq!(recording.state(), state);
         let before = snapshot(root.path());
         for action in ACTIONS {
             if state.after(action).is_err() {
-                let result = recording.transition(action);
+                let result = recording.transition(action, 1);
                 assert!(matches!(result, Err(Error::InvalidTransition(_))));
                 assert_eq!(recording.state(), state);
             }
@@ -284,7 +284,7 @@ fn a_live_recording_is_left_alone() {
     recording
         .append(1, checkpoint("still here"), vec![])
         .unwrap();
-    recording.finish().unwrap();
+    recording.finish(9).unwrap();
     assert_eq!(store.open(id).unwrap().journal.events.len(), 1);
 }
 
@@ -333,7 +333,7 @@ fn a_concurrent_edit_cannot_undo_the_start_of_a_recording() {
         });
         let saved = SessionRecord::read(&store.dir(id)).unwrap();
         assert_eq!(saved.state, SessionState::Recording);
-        recording.finish().unwrap();
+        recording.finish(9).unwrap();
     }
 }
 
@@ -387,23 +387,24 @@ fn unreadable_sessions_are_explained_and_left_unchanged() {
         id
     };
     let newer = r#""schemaVersion": 99"#;
-    let current = r#""schemaVersion": 1"#;
+    let session = r#""schemaVersion": 2"#;
+    let workflow = r#""schemaVersion": 1"#;
     let cases = [
         (damage("session.json", "{", ""), "session.json", true),
         (
-            damage("session.json", current, newer),
+            damage("session.json", session, newer),
             "newer version",
             true,
         ),
         (damage("workflow.json", "[", "7"), "workflow.json", false),
         (
-            damage("workflow.json", current, newer),
+            damage("workflow.json", workflow, newer),
             "newer version",
             false,
         ),
         (
             damage(JOURNAL_FILE, "event-001", "event-1"),
-            "line 1",
+            "line 2",
             false,
         ),
     ];
@@ -451,7 +452,7 @@ fn missing_assets_are_reported() {
     recording
         .append(2, checkpoint("b"), vec![AssetId(9)])
         .unwrap();
-    recording.finish().unwrap();
+    recording.finish(9).unwrap();
     fs::remove_file(store.dir(id).join("assets/asset-001.png")).unwrap();
 
     let session = store.open(id).unwrap();

@@ -1,18 +1,23 @@
 //! The app window: shows one screen at a time and moves between them.
 
-use demonstral_storage::SessionId;
+use std::sync::Arc;
+
+use demonstral_platform::AppWindow;
+use demonstral_storage::{LiveRecording, SessionId};
 use gpui::{
-    AnyView, App, Context, Entity, FocusHandle, Focusable, KeyBinding, Role, Subscription, Window,
-    actions, div, img, prelude::*, px,
+    AnyView, App, Context, Entity, FocusHandle, Focusable, KeyBinding, Role, SharedString,
+    Subscription, Window, WindowHandle, actions, div, img, prelude::*, px,
 };
 
 use crate::{
     assets,
     library::{Library, LibraryEvent},
     new_demonstration::{NewDemonstration, NewDemonstrationEvent},
+    recorder::{Panel, Recorder, RecorderEvent, RecordingScreen},
     session_view::{SessionView, SessionViewEvent},
     system::Services,
     theme::{self, CurrentAppearance, TOKENS},
+    ui,
 };
 
 actions!(
@@ -41,12 +46,17 @@ enum Screen {
     Library(Entity<Library>),
     New(Entity<NewDemonstration>),
     Session(Entity<SessionView>),
+    /// Stays until the recording has ended.
+    Recording(Entity<RecordingScreen>),
 }
 
 pub struct Workspace {
     services: Services,
     screen: Screen,
     focus_handle: FocusHandle,
+    panel: Option<WindowHandle<Panel>>,
+    /// Something the user has to know about the recording that just ended.
+    problem: Option<SharedString>,
     _screen_events: Subscription,
 }
 
@@ -59,6 +69,12 @@ impl Workspace {
             window.refresh();
         })
         .detach();
+        // The recorder panel must not keep the app running without this window. Quitting
+        // stops and saves a recording.
+        window.on_window_should_close(cx, |_, cx| {
+            cx.quit();
+            true
+        });
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let (screen, events) = Self::library(&services, window, cx);
@@ -66,6 +82,8 @@ impl Workspace {
             services,
             screen,
             focus_handle,
+            panel: None,
+            problem: None,
             _screen_events: events,
         }
     }
@@ -90,6 +108,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.screen = screen;
+        self.problem = None;
         self._screen_events = events;
         // The control that had focus is gone; start again from the top.
         window.focus(&self.focus_handle, cx);
@@ -102,7 +121,7 @@ impl Workspace {
     }
 
     fn show_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.screen, Screen::New(_)) {
+        if matches!(self.screen, Screen::New(_) | Screen::Recording(_)) {
             return;
         }
         let form = cx.new(|cx| NewDemonstration::new(self.services.store.clone(), cx));
@@ -117,14 +136,81 @@ impl Workspace {
 
     fn show_session(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         let session = cx.new(|cx| SessionView::new(self.services.clone(), id, cx));
-        let events = cx.subscribe_in(&session, window, |this, _, event, window, cx| match event {
-            SessionViewEvent::Closed => this.show_library(window, cx),
-        });
+        let events = cx.subscribe_in(
+            &session,
+            window,
+            move |this, _, event, window, cx| match event {
+                SessionViewEvent::Closed => this.show_library(window, cx),
+                SessionViewEvent::Started {
+                    name,
+                    window: scope,
+                    live,
+                } => this.show_recording(id, name.clone(), scope, live.clone(), window, cx),
+            },
+        );
         self.show((Screen::Session(session), events), window, cx);
     }
 
+    fn show_recording(
+        &mut self,
+        id: SessionId,
+        name: String,
+        scope: &AppWindow,
+        live: Arc<LiveRecording>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let recorder = cx.new(|cx| Recorder::new(id, name, scope, live, cx));
+        let events = cx.subscribe_in(&recorder, window, |this, recorder, event, window, cx| {
+            let RecorderEvent::Ended = event;
+            let id = recorder.read(cx).id;
+            let unsaved = recorder.read(cx).problem();
+            let has_problem = unsaved.is_some();
+            // The session itself may not say why, if the disk refused that as well.
+            let problem = unsaved.or_else(|| this.problem.take());
+            this.show_session(id, window, cx);
+            this.problem = problem;
+            // After a problem the panel stays to say so, because the user is probably
+            // looking at another app.
+            if let Some(panel) = this.panel.take()
+                && !has_problem
+            {
+                // Fails only if it was closed already.
+                let _ = panel.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        let opening = Panel::open(recorder.clone(), window, cx);
+        cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            this.update(cx, |this, cx| match opened {
+                Ok(panel) if matches!(this.screen, Screen::Recording(_)) => {
+                    this.panel = Some(panel);
+                }
+                // The recording ended while the panel was opening.
+                Ok(panel) => {
+                    let _ = panel.update(cx, |_, window, _| window.remove_window());
+                }
+                // Recording must never go on without its panel.
+                Err(_) => {
+                    this.problem = Some(
+                        "The recorder panel could not be opened, so the recording was stopped."
+                            .into(),
+                    );
+                    if let Screen::Recording(screen) = &this.screen {
+                        let recorder = screen.read(cx).recorder().clone();
+                        recorder.update(cx, |recorder, cx| recorder.stop(cx));
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+        let screen = cx.new(|cx| RecordingScreen::new(recorder, cx));
+        self.show((Screen::Recording(screen), events), window, cx);
+    }
+
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.screen, Screen::Library(_)) {
+        if !matches!(self.screen, Screen::Library(_) | Screen::Recording(_)) {
             self.show_library(window, cx);
         }
     }
@@ -144,6 +230,7 @@ impl Render for Workspace {
             Screen::Library(view) => view.clone().into(),
             Screen::New(view) => view.clone().into(),
             Screen::Session(view) => view.clone().into(),
+            Screen::Recording(view) => view.clone().into(),
         };
 
         let header = div()
@@ -184,6 +271,14 @@ impl Render for Workspace {
                     .overflow_y_scroll()
                     .px(px(32.))
                     .py(px(32.))
+                    .children(self.problem.clone().map(|problem| {
+                        div().pb(px(24.)).child(ui::notice(
+                            "problem",
+                            "Recording stopped",
+                            problem,
+                            cx,
+                        ))
+                    }))
                     .child(screen),
             )
     }
@@ -191,3 +286,6 @@ impl Render for Workspace {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod recording_tests;

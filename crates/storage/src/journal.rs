@@ -8,7 +8,7 @@ use std::{
     path::{Component, Path},
 };
 
-use demonstral_engine::Event;
+use demonstral_engine::{Event, Gap, Lifecycle, gaps};
 use demonstral_model::{AssetId, EventId};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,7 @@ pub const JOURNAL_FILE: &str = "journal.jsonl";
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "camelCase")]
 pub enum Record {
+    Lifecycle(Lifecycle),
     Event(Event),
     Asset(Asset),
 }
@@ -34,6 +35,8 @@ pub struct Asset {
 /// Everything read back from a journal.
 #[derive(Debug, Default)]
 pub struct Journal {
+    /// Empty for a session recorded before these were kept.
+    pub lifecycle: Vec<Lifecycle>,
     pub events: Vec<Event>,
     pub assets: Vec<Asset>,
     /// The last record was cut short, so it was ignored.
@@ -71,6 +74,16 @@ impl Journal {
 
     fn accept(&mut self, record: Record, line: usize) -> Result<()> {
         match record {
+            Record::Lifecycle(entry) => {
+                if self
+                    .lifecycle
+                    .last()
+                    .is_some_and(|last| last.at_ms > entry.at_ms)
+                {
+                    return Err(damaged(line, "is out of order"));
+                }
+                self.lifecycle.push(entry);
+            }
             Record::Event(event) => {
                 if self.events.last().is_some_and(|last| last.id >= event.id) {
                     return Err(damaged(line, "is out of order"));
@@ -93,6 +106,11 @@ impl Journal {
             }
         }
         Ok(())
+    }
+
+    /// The stretches in which recording was paused.
+    pub fn gaps(&self) -> Vec<Gap> {
+        gaps(&self.lifecycle)
     }
 
     /// Every asset that is referred to but not on disk.

@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, and set a draft up by checking permissions and choosing a window; **recording, review and export are not implemented yet**. See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. **A recording keeps only its timing so far: capturing clicks and screenshots, review and export are not implemented yet**. See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -19,7 +19,7 @@ Demonstral is a macOS desktop app in early development. You can create, open and
 
 This runs the format check, clippy with warnings denied, every test that needs no macOS permission, a signed debug build of the app, and a build of the fixture app. CI runs the same script.
 
-One further test renders every screen off screen in light and dark. It needs a GPU, so it is run separately:
+Two further tests render the screens and the recorder panel off screen in light and dark. They need a GPU, so they are run separately:
 
 ```sh
 DEMONSTRAL_RENDER_DIR=/tmp cargo test -p demonstral-app -- --ignored
@@ -71,7 +71,7 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 |---|---|
 | `crates/model` | Editable workflow (goal and steps so far) and stable IDs |
 | `crates/policy` | Which apps and windows may be recorded |
-| `crates/engine` | Session state machine and observed events |
+| `crates/engine` | Session state machine, what a recording accepts at any moment, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
 | `crates/exporter` | Deterministic, portable workflow bundles |
 | `crates/platform` | macOS adapter: permissions, the window list and the outline. The only place for capture code, of which there is none yet |
@@ -88,6 +88,14 @@ The chosen window is not saved, because macOS window IDs do not outlast the wind
 
 Password managers and macOS security prompts are always excluded. They are recognised by bundle ID and also by name; the list is in `crates/policy/src/exclusion.rs`. Except for the two Apple apps, the IDs have not been checked against installed copies. An app without a bundle ID cannot be chosen, because it cannot be checked.
 
+## Recording
+
+Start recording opens a small panel that stays above other apps. It shows the state, the chosen window, elapsed time, active time (without pauses) and the number of steps, with Pause or Resume and Stop. The main window has the same controls. Times come from a clock that stands still while the Mac is asleep.
+
+Pause and stop take effect in memory at once, and are then saved in the background. Anything observed before a pause or stop but delivered after it is dropped, even if recording has resumed by then. All that is kept of a pause is when it started and ended, and a generic reason.
+
+Closing the panel, closing the main window or quitting stops the recording and saves it for review. If saving fails, the recording ends as interrupted, the panel says why, and what was already saved can still be opened. Demonstral does not notice yet when the chosen window closes or a permission is turned off during a recording.
+
 ## Where sessions are kept
 
 Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sessions`, which only your macOS user can read:
@@ -96,7 +104,7 @@ Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sess
 |---|---|
 | `session.json` | Name, dates and state |
 | `workflow.json` | What you wrote: the goal and steps |
-| `journal.jsonl` | What was observed, one record per line, in order |
+| `journal.jsonl` | When recording started, paused, resumed and stopped, and what was observed. One record per line, in order |
 | `assets/` | Captured images, named by asset ID |
 
 The apps you block are kept beside that folder, in `blocked-apps.json`, and apply to every demonstration. If that file cannot be read, no window can be chosen.

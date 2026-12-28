@@ -28,11 +28,12 @@ const WORKFLOW: [(&str, &str); 3] = [
     ),
 ];
 
-/// Tells the user whether this build can record.
+/// Tells the user what this build can record.
 pub fn recording_availability() -> &'static str {
     match capture_support() {
         CaptureSupport::NotImplemented => {
-            "Recording is not available in this build. It is still being developed."
+            "This build cannot capture clicks or screenshots yet. A recording keeps only the times \
+             at which it started, paused, resumed and stopped."
         }
     }
 }

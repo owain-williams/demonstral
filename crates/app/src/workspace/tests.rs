@@ -56,6 +56,7 @@ fn screen(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> &'static str
         Screen::Library(_) => "library",
         Screen::New(_) => "new",
         Screen::Session(_) => "session",
+        Screen::Recording(_) => "recording",
     })
 }
 
@@ -227,7 +228,7 @@ fn renders_in_light_and_dark() {
         "Reschedule an appointment for a customer who can no longer attend at the time they \
          first chose",
     );
-    recording.finish().unwrap();
+    recording.finish(9).unwrap();
     let mut workflow = Workflow::new(Some("Move the appointment to a free slot".into()));
     workflow.add_step("Open the appointment", vec![]);
     workflow.add_step("Choose another date", vec![]);
