@@ -1115,6 +1115,67 @@ fn the_preview_follows_the_workflow_and_details_need_confirmation(cx: &mut TestA
     assert!(is_shown("field-question-0", cx));
 }
 
+#[gpui::test]
+fn a_preview_does_not_outlive_what_was_removed(cx: &mut TestAppContext) {
+    let redact_label: fn(&mut VisualTestContext) = |cx| {
+        click("redact-text-label", cx);
+        click("apply-text", cx);
+        cx.simulate_prompt_answer("Remove text");
+    };
+    let redact_image: fn(&mut VisualTestContext) = |cx| {
+        click("redact-before", cx);
+        click("add-area", cx);
+        click("apply-redaction", cx);
+        cx.simulate_prompt_answer("Apply redaction");
+    };
+    let delete_step: fn(&mut VisualTestContext) = |cx| {
+        click("delete-step", cx);
+        cx.simulate_prompt_answer("Delete step");
+    };
+    for remove in [redact_label, redact_image, delete_step] {
+        let fixture = sharing_clicks();
+        let mut cx = cx.new_app();
+        let (_, cx) = fixture.open(&mut cx);
+        cx.simulate_resize(size(px(1280.), px(4000.)));
+        click("open-export", cx);
+        click("toggle-preview", cx);
+        assert!(is_shown("guide", cx));
+        // Going back and forth alone keeps it.
+        click("back-to-steps", cx);
+        click("open-export", cx);
+        assert!(is_shown("guide", cx));
+        click("back-to-steps", cx);
+
+        remove(cx);
+        cx.run_until_parked();
+        click("open-export", cx);
+        assert!(!is_shown("guide", cx));
+        click("toggle-preview", cx);
+        assert!(is_shown("guide", cx));
+    }
+}
+
+#[gpui::test]
+fn a_preview_that_is_loading_is_dropped_by_a_removal(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let (workspace, cx) = fixture.open(cx);
+    cx.simulate_resize(size(px(1280.), px(4000.)));
+    click("delete-step", cx);
+    cx.simulate_prompt_answer("Delete step");
+    // The deletion is still to be carried out, and the preview starts before that.
+    workspace.update(cx, |workspace, cx| {
+        let Screen::Session(view) = &workspace.screen else {
+            panic!("not opened");
+        };
+        let review = view.read(cx).review().unwrap().clone();
+        review.update(cx, |review, cx| review.toggle_preview(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(fixture.workflow().steps().len(), 2);
+    click("open-export", cx);
+    assert!(!is_shown("guide", cx));
+}
+
 /// What the export screen says is still to be done.
 fn to_do(cx: &mut VisualTestContext) -> Vec<&'static str> {
     let all = [
