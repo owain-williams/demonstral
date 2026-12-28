@@ -388,7 +388,7 @@ fn unreadable_sessions_are_explained_and_left_unchanged() {
     };
     let newer = r#""schemaVersion": 99"#;
     let session = r#""schemaVersion": 4"#;
-    let workflow = r#""schemaVersion": 2"#;
+    let workflow = r#""schemaVersion": 3"#;
     let cases = [
         (damage("session.json", "{", ""), "session.json", true),
         (
@@ -484,7 +484,7 @@ fn every_recorded_event_becomes_one_step() {
         if is_finished {
             recording.finish(9).unwrap();
             let saved = document::read_workflow(&store.dir(id)).unwrap();
-            assert_eq!(saved.steps().len(), 2);
+            assert_eq!(saved.workflow.steps().len(), 2);
         } else {
             drop(recording);
         }
@@ -560,4 +560,242 @@ fn steps_saved_by_the_first_version_open_and_need_review() {
     assert_eq!(workflow.undecided().count(), 1);
     store.save_workflow(id, &workflow).unwrap();
     assert_eq!(store.open(id).unwrap().workflow, workflow);
+}
+
+const SECRET: &str = "synthetic secret";
+
+/// Three events, of which the second is about a secret. It shares one image with the first and
+/// has one to itself.
+fn session_with_secret(store: &SessionStore, is_finished: bool) -> SessionId {
+    let id = ready_session(store);
+    let mut recording = store.start_recording(id).unwrap();
+    let shared = recording.save_image(b"shared").unwrap();
+    recording.append(1, checkpoint("a"), vec![shared]).unwrap();
+    let private = recording.save_image(SECRET.as_bytes()).unwrap();
+    recording
+        .append(2, checkpoint(SECRET), vec![shared, private])
+        .unwrap();
+    recording.append(3, checkpoint("c"), vec![]).unwrap();
+    if is_finished {
+        recording.finish(9).unwrap();
+    }
+    id
+}
+
+/// Deletes the step as the app does, stopping after `changes` changes to files.
+fn delete_secret(store: &SessionStore, id: SessionId, changes: u32) -> Result<()> {
+    let mut session = store.open(id).unwrap();
+    let events = session.delete_step(StepId(2));
+    assert_eq!(events, [EventId(2)]);
+    files::crash::after(changes, || {
+        store.delete_events(id, &session.workflow, &events)
+    })
+}
+
+fn contains_secret(store: &SessionStore, id: SessionId) -> bool {
+    let secret = SECRET.as_bytes();
+    let files = snapshot(&store.dir(id));
+    files
+        .values()
+        .any(|content| content.windows(secret.len()).any(|part| part == secret))
+}
+
+fn step_and_event_ids(session: &Session) -> (Vec<u32>, Vec<u64>) {
+    let steps = session.workflow.steps().iter();
+    let events = session.journal.events.iter();
+    (
+        steps.map(|step| step.id.0).collect(),
+        events.map(|event| event.id.0).collect(),
+    )
+}
+
+#[test]
+fn a_deleted_step_leaves_nothing_behind_and_keeps_shared_images() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    for is_finished in [true, false] {
+        let id = session_with_secret(&store, is_finished);
+        assert!(contains_secret(&store, id));
+        let journal = fs::read_to_string(store.dir(id).join(JOURNAL_FILE)).unwrap();
+        delete_secret(&store, id, u32::MAX).unwrap();
+
+        assert!(!contains_secret(&store, id));
+        let files: Vec<_> = snapshot(&store.dir(id)).into_keys().collect();
+        let expected = [
+            "assets/asset-001.png",
+            JOURNAL_FILE,
+            "session.json",
+            "workflow.json",
+        ];
+        assert_eq!(files, expected.map(|name| store.dir(id).join(name)));
+        // Every other record is exactly as it was.
+        let is_kept = |line: &&str| !line.contains(SECRET) && !line.contains("asset-002");
+        let kept: String = journal.split_inclusive('\n').filter(is_kept).collect();
+        let rewritten = fs::read_to_string(store.dir(id).join(JOURNAL_FILE)).unwrap();
+        assert_eq!(rewritten, kept);
+
+        let restarted = SessionStore::new(root.path());
+        let mut session = restarted.open(id).unwrap();
+        assert_eq!(step_and_event_ids(&session), (vec![1, 3], vec![1, 3]));
+        assert!(session.missing_assets.is_empty());
+        let shared = &session.journal.assets[0];
+        assert_eq!(restarted.read_image(id, shared).unwrap(), b"shared");
+        assert_eq!(session.workflow.add_step("New", vec![]), StepId(4));
+    }
+}
+
+#[test]
+fn deleting_the_last_steps_does_not_bring_any_back_or_reuse_an_id() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_secret(&store, false);
+    for step in [3, 2, 1] {
+        let mut session = store.open(id).unwrap();
+        let events = session.delete_step(StepId(step));
+        store.delete_events(id, &session.workflow, &events).unwrap();
+    }
+    let mut session = store.open(id).unwrap();
+    assert_eq!(step_and_event_ids(&session), (vec![], vec![]));
+    assert!(session.journal.assets.is_empty());
+    assert_eq!(
+        fs::read_dir(store.dir(id).join(ASSETS_DIR))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(session.workflow.add_step("New", vec![]), StepId(4));
+}
+
+#[test]
+fn an_event_that_another_step_has_stays() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_secret(&store, true);
+    let mut session = store.open(id).unwrap();
+    let copy = session.workflow.add_step("Copy", vec![EventId(2)]);
+    assert!(session.delete_step(StepId(2)).is_empty());
+    assert_eq!(session.journal.events.len(), 3);
+    assert_eq!(session.delete_step(copy), [EventId(2)]);
+    assert_eq!(session.delete_step(copy), []);
+}
+
+#[test]
+fn a_crash_while_deleting_leaves_all_of_the_old_or_all_of_the_new() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    // An interrupted session has its steps saved for the first time by the deletion.
+    for is_finished in [true, false] {
+        let (mut old, mut new, mut unfinished) = (0, 0, 0);
+        for changes in 0.. {
+            let id = session_with_secret(&store, is_finished);
+            let is_done = delete_secret(&store, id, changes).is_ok();
+            let was_clean = !contains_secret(&store, id);
+
+            let store = SessionStore::new(root.path());
+            let session = store.open(id).unwrap();
+            assert!(session.missing_assets.is_empty(), "after {changes}");
+            match step_and_event_ids(&session) {
+                (steps, events) if steps == [1, 2, 3] && events == [1, 2, 3] => {
+                    assert!(!is_done);
+                    old += 1;
+                    let private = &session.journal.assets[1];
+                    let image = store.read_image(id, private).unwrap();
+                    assert_eq!(image, SECRET.as_bytes());
+                    // Trying again works, whatever was left behind.
+                    delete_secret(&store, id, u32::MAX).unwrap();
+                }
+                (steps, events) if steps == [1, 3] && events == [1, 3] => {
+                    new += 1;
+                    unfinished += usize::from(!was_clean);
+                }
+                mixed => panic!("after {changes}: {mixed:?}"),
+            }
+            assert!(!contains_secret(&store, id), "after {changes}");
+            assert!(!store.finish_deletion(id).unwrap(), "after {changes}");
+            let count = snapshot(&store.dir(id)).len();
+            assert_eq!(count, 4, "after {changes}");
+            let again = store.open(id).unwrap();
+            assert_eq!(step_and_event_ids(&again), (vec![1, 3], vec![1, 3]));
+            if is_done {
+                break;
+            }
+        }
+        assert!(
+            old > 0 && new > 1 && unfinished > 0,
+            "{old} {new} {unfinished}"
+        );
+    }
+}
+
+#[test]
+fn an_unfinished_deletion_shows_as_done_and_survives_other_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_secret(&store, true);
+    let assets = store.dir(id).join(ASSETS_DIR);
+    let set_mode = |mode| fs::set_permissions(&assets, fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o500);
+    assert!(delete_secret(&store, id, u32::MAX).is_err());
+
+    // The image cannot be removed yet, but nothing refers to it any more.
+    let mut session = store.open(id).unwrap();
+    assert_eq!(step_and_event_ids(&session), (vec![1, 3], vec![1, 3]));
+    assert_eq!(session.journal.assets.len(), 1);
+    session.workflow.set_goal("Book a slot");
+    store.save_workflow(id, &session.workflow).unwrap();
+    assert!(contains_secret(&store, id));
+
+    set_mode(0o700);
+    assert!(store.finish_deletion(id).unwrap());
+    assert!(!contains_secret(&store, id));
+    let session = store.open(id).unwrap();
+    assert_eq!(session.workflow.goal.as_deref(), Some("Book a slot"));
+}
+
+#[test]
+fn a_damaged_journal_is_not_rewritten() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_secret(&store, true);
+    let mut session = store.open(id).unwrap();
+    let events = session.delete_step(StepId(2));
+    let path = store.dir(id).join(JOURNAL_FILE);
+    let journal = fs::read_to_string(&path).unwrap();
+    fs::write(&path, journal.replace("event-003", "event-3")).unwrap();
+    let before = snapshot(root.path());
+    let deleted = store.delete_events(id, &session.workflow, &events);
+    assert!(matches!(deleted, Err(Error::Damaged(_))));
+    assert_eq!(snapshot(root.path()), before);
+}
+
+#[test]
+fn a_record_that_was_cut_short_is_still_reported_after_a_deletion() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_secret(&store, false);
+    let path = store.dir(id).join(JOURNAL_FILE);
+    let mut journal = OpenOptions::new().append(true).open(path).unwrap();
+    journal.write_all(br#"{"record":"event","id"#).unwrap();
+    drop(journal);
+    delete_secret(&store, id, u32::MAX).unwrap();
+    let session = store.open(id).unwrap();
+    assert!(session.journal.ignored_last_record);
+    assert_eq!(step_and_event_ids(&session), (vec![1, 3], vec![1, 3]));
+}
+
+#[test]
+fn the_session_stays_locked_while_its_journal_is_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_secret(&store, true);
+    let dir = store.dir(id);
+    let read = || journal::open_locked(&dir, OpenOptions::new().read(true));
+    let old = read().unwrap();
+    let new = journal::remove_records(&dir, &[EventId(2)], &[]).unwrap();
+    // The old file no longer counts, and the new one was never free.
+    drop(old);
+    assert!(matches!(read(), Err(Error::InUse)));
+    drop(new);
+    read().unwrap();
 }

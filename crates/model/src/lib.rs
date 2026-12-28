@@ -89,6 +89,12 @@ impl Workflow {
         id
     }
 
+    /// Removes a step and returns it. Its ID is never issued again.
+    pub fn remove_step(&mut self, id: StepId) -> Option<Step> {
+        let index = self.steps.iter().position(|step| step.id == id)?;
+        Some(self.steps.remove(index))
+    }
+
     /// Whether every step ID is unique and was issued by this workflow. False only for
     /// a document that was damaged or changed outside Demonstral.
     pub fn has_consistent_ids(&self) -> bool {
@@ -114,6 +120,20 @@ mod tests {
 
         let json = serde_json::to_string(&workflow).unwrap();
         assert_eq!(serde_json::from_str::<Workflow>(&json).unwrap(), workflow);
+        assert!(workflow.has_consistent_ids());
+    }
+
+    #[test]
+    fn the_id_of_a_removed_step_is_never_issued_again() {
+        let mut workflow = Workflow::default();
+        workflow.add_step("One", vec![]);
+        let last = workflow.add_step("Two", vec![]);
+        assert_eq!(workflow.remove_step(last).unwrap().id, last);
+        assert_eq!(workflow.remove_step(last), None);
+
+        let json = serde_json::to_string(&workflow).unwrap();
+        let mut workflow: Workflow = serde_json::from_str(&json).unwrap();
+        assert_eq!(workflow.add_step("Three", vec![]), StepId(3));
         assert!(workflow.has_consistent_ids());
     }
 

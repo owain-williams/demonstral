@@ -8,7 +8,7 @@ use std::{
 };
 
 use demonstral_engine::{Event, Interruption, SessionAction, SessionState};
-use demonstral_model::Workflow;
+use demonstral_model::{EventId, Workflow};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -21,8 +21,9 @@ use crate::{
 /// Version 2 added lifecycle records to the journal, and version 3 clicks and records of
 /// incomplete stretches, and version 4 screenshots of clicks.
 const SESSION_VERSION: u32 = 4;
-/// Version 2 added review decisions, outcomes, rationales and approval gates to steps.
-const WORKFLOW_VERSION: u32 = 2;
+/// Version 2 added review decisions, outcomes, rationales and approval gates to steps, and
+/// version 3 the events that are being deleted.
+const WORKFLOW_VERSION: u32 = 3;
 
 const SESSION_FILE: &str = "session.json";
 const WORKFLOW_FILE: &str = "workflow.json";
@@ -78,18 +79,39 @@ impl SessionRecord {
     }
 }
 
-pub fn read_workflow(dir: &Path) -> Result<Workflow> {
-    let workflow: Workflow = read(dir, WORKFLOW_FILE, WORKFLOW_VERSION)?;
-    if !workflow.has_consistent_ids() {
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowDocument {
+    #[serde(flatten)]
+    pub workflow: Workflow,
+    /// Events that belonged to deleted steps and may still be in the journal, as may their
+    /// images in the assets. They count as gone from the moment they are listed here. Empty
+    /// once they really are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_events: Vec<EventId>,
+}
+
+pub fn read_workflow(dir: &Path) -> Result<WorkflowDocument> {
+    let document: WorkflowDocument = read(dir, WORKFLOW_FILE, WORKFLOW_VERSION)?;
+    if !document.workflow.has_consistent_ids() {
         return Err(Error::Damaged(format!(
             "{WORKFLOW_FILE} has conflicting step IDs"
         )));
     }
-    Ok(workflow)
+    Ok(document)
 }
 
-pub fn write_workflow(dir: &Path, workflow: &Workflow) -> Result<()> {
-    write(dir, WORKFLOW_FILE, WORKFLOW_VERSION, workflow).doing("save the steps")
+pub fn write_workflow(dir: &Path, document: &WorkflowDocument) -> Result<()> {
+    write(dir, WORKFLOW_FILE, WORKFLOW_VERSION, document).doing("save the steps")
+}
+
+impl From<Workflow> for WorkflowDocument {
+    fn from(workflow: Workflow) -> Self {
+        Self {
+            workflow,
+            deleted_events: Vec::new(),
+        }
+    }
 }
 
 /// Gives each recorded event a step, unless the workflow has had steps before. The result

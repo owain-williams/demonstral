@@ -39,11 +39,17 @@ pub fn recording_availability() -> &'static str {
 }
 
 /// Lists the sessions. A session is ready only while its setup screen is open, because the
-/// chosen window is not saved, so one that was left ready is a draft again.
+/// chosen window is not saved, so one that was left ready is a draft again. Deletions that were cut
+/// short are finished.
 fn load(store: &SessionStore) -> Result<Vec<SessionEntry>> {
     let sessions = store.list()?;
     let mut changed = false;
     for session in &sessions {
+        if session.summary.is_ok() {
+            // What the user deleted must not stay until they happen to open this session. If
+            // this fails, it is tried again then.
+            changed |= store.finish_deletion(session.id).unwrap_or(false);
+        }
         if matches!(&session.summary, Ok(summary) if summary.state == SessionState::Ready) {
             // If this fails, setup corrects it when the session is opened.
             changed |= store

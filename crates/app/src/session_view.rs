@@ -138,12 +138,20 @@ impl SessionView {
                 let has_failed =
                     review.read_with(cx, |review, _| matches!(review.saving(), Saving::Failed(_)));
                 if has_failed {
+                    let is_deleting =
+                        review.read_with(cx, |review, _| review.is_deletion_waiting());
+                    let consequence = if is_deleting {
+                        "Your latest changes could not be saved, and would be lost. A step you \
+                         deleted may still be in Demonstral's storage."
+                    } else {
+                        "Your latest changes could not be saved, and would be lost."
+                    };
                     let answer = cx.update(|window, cx| {
                         // macOS presses the first button for Return, so that is the harmless one.
                         window.prompt(
                             PromptLevel::Warning,
                             "Leave without saving?",
-                            Some("Your latest changes could not be saved, and would be lost."),
+                            Some(consequence),
                             &[
                                 PromptButton::cancel("Stay"),
                                 PromptButton::new("Leave without saving"),

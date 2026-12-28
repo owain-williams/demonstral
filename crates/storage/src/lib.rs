@@ -4,7 +4,7 @@
 //! Sessions/<session ID>/
 //! ├── session.json    name, dates and state
 //! ├── workflow.json   what the user authored: goal, steps and review decisions
-//! ├── journal.jsonl   what was observed, in order; only ever appended to
+//! ├── journal.jsonl   what was observed, in order; changed only to delete a step's events
 //! └── assets/         captured images, named by asset ID
 //! ```
 //!
@@ -22,18 +22,18 @@ mod recording;
 use std::{
     cmp::Reverse,
     fmt,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
 use demonstral_engine::{Interruption, SessionAction, SessionState};
-use demonstral_model::Workflow;
+use demonstral_model::{EventId, StepId, Workflow};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use document::{SessionRecord, from_ms, to_ms};
+use document::{SessionRecord, WorkflowDocument, from_ms, to_ms};
 use error::While;
 use journal::JOURNAL_FILE;
 
@@ -126,6 +126,29 @@ pub struct Session {
     pub missing_assets: Vec<MissingAsset>,
 }
 
+impl Session {
+    /// Removes a step, the events that no other step has, and the assets that only those events
+    /// use. This changes no file: pass the workflow and the returned events to
+    /// `SessionStore::delete_events`.
+    pub fn delete_step(&mut self, id: StepId) -> Vec<EventId> {
+        let Some(step) = self.workflow.remove_step(id) else {
+            return Vec::new();
+        };
+        let mut events = step.source_events;
+        events.retain(|event| {
+            let mut others = self.workflow.steps().iter();
+            !others.any(|step| step.source_events.contains(event))
+        });
+        self.journal.forget(&events);
+        self.missing_assets.retain_mut(|missing| {
+            missing.used_by.retain(|event| !events.contains(event));
+            let mut listed = self.journal.assets.iter();
+            !missing.used_by.is_empty() || listed.any(|asset| asset.id == missing.id)
+        });
+        events
+    }
+}
+
 /// The sessions in one directory. Every method reads or writes files, so call it away
 /// from the UI thread.
 #[derive(Clone, Debug)]
@@ -158,7 +181,10 @@ impl SessionStore {
         let created = files::create_private_dir(&dir.join(ASSETS_DIR))
             .and_then(|()| files::create_private_file(&dir.join(JOURNAL_FILE))?.sync_all())
             .doing("create the session")
-            .and_then(|()| document::write_workflow(&dir, &Workflow::new(goal.map(str::to_owned))))
+            .and_then(|()| {
+                let workflow = Workflow::new(goal.map(str::to_owned));
+                document::write_workflow(&dir, &workflow.into())
+            })
             // Last, because it is what makes the folder a session.
             .and_then(|()| record.write(&dir))
             .and_then(|()| files::sync_dir(&self.root).doing("create the session"));
@@ -207,15 +233,26 @@ impl SessionStore {
 
     /// Reads a session in full. If its recording ended unexpectedly, marks it as
     /// interrupted if the disk allows it; nothing else is changed, and nothing at all if
-    /// it is unreadable.
+    /// it is unreadable. If deleting a step was cut short, finishes that in the same way.
     pub fn open(&self, id: SessionId) -> Result<Session> {
         let dir = self.dir(id);
         let (record, liveness) = read_record(&dir)?;
         if matches!(liveness, Liveness::Live) {
             return Err(Error::InUse);
         }
-        let mut workflow = document::read_workflow(&dir)?;
-        let journal = Journal::read(&dir, record.interruption.is_some())?;
+        // In this order, a step that is being deleted elsewhere is never shown without its
+        // events.
+        let mut journal = Journal::read(&dir, record.interruption.is_some())?;
+        let WorkflowDocument {
+            mut workflow,
+            deleted_events,
+        } = document::read_workflow(&dir)?;
+        if !deleted_events.is_empty() {
+            journal.forget(&deleted_events);
+            // Best effort, because they are gone for the user either way. If this fails, it is
+            // tried again the next time.
+            let _ = self.finish_deletion(id);
+        }
         // An interrupted recording had no chance to save its steps. They are saved with the
         // first edit.
         document::add_recorded_steps(&mut workflow, &journal.events);
@@ -228,7 +265,7 @@ impl SessionStore {
             id,
             summary: summary(&record),
             modified: from_ms(record.modified_at_ms),
-            size: files::size_of_dir(&dir).doing("measure the session")?,
+            size: self.size(id)?,
             workflow,
             missing_assets: journal.missing_assets(&dir),
             journal,
@@ -255,17 +292,61 @@ impl SessionStore {
     /// Replaces the authored steps. Recorded events are not affected. An exported
     /// session goes back to review.
     pub fn save_workflow(&self, id: SessionId, workflow: &Workflow) -> Result<()> {
+        self.delete_events(id, workflow, &[])
+    }
+
+    /// Replaces the authored steps, as `save_workflow` does, and permanently removes the events
+    /// of steps that were deleted from them, with the images that no other event uses.
+    ///
+    /// The new workflow and the deletion take effect together, when the workflow is replaced.
+    /// The files are cleaned up after that. If this fails, repeat it with the same events; if
+    /// it is cut short, `open` or `finish_deletion` does the rest.
+    pub fn delete_events(
+        &self,
+        id: SessionId,
+        workflow: &Workflow,
+        events: &[EventId],
+    ) -> Result<()> {
         let dir = self.dir(id);
-        let (_lock, mut record) = lock_record(&dir)?;
+        let (lock, mut record) = lock_record(&dir)?;
         // Refuses to replace a damaged or newer document.
-        document::read_workflow(&dir)?;
+        let mut deleted_events = document::read_workflow(&dir)?.deleted_events;
+        deleted_events.extend(events);
+        deleted_events.sort();
+        deleted_events.dedup();
+        if !events.is_empty() {
+            // Refuses to rewrite a damaged journal while nothing has changed yet.
+            Journal::read(&dir, record.interruption.is_some())?;
+        }
         if record.state == SessionState::Completed {
             record = record.after(SessionAction::Edit)?;
         }
         record.modified_at_ms = to_ms(SystemTime::now());
         // First, so that a changed session can never still be marked as exported.
         record.write(&dir)?;
-        document::write_workflow(&dir, workflow)
+        let document = WorkflowDocument {
+            workflow: workflow.clone(),
+            deleted_events,
+        };
+        document::write_workflow(&dir, &document)?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        clean_up(&dir, lock, &record, document)
+    }
+
+    /// Removes what is left of deleted steps if removing it was cut short. Returns whether there
+    /// was anything.
+    pub fn finish_deletion(&self, id: SessionId) -> Result<bool> {
+        let dir = self.dir(id);
+        if document::read_workflow(&dir)?.deleted_events.is_empty() {
+            return Ok(false);
+        }
+        let (lock, record) = lock_record(&dir)?;
+        // Someone else may have done it before the lock was taken.
+        let document = document::read_workflow(&dir)?;
+        clean_up(&dir, lock, &record, document)?;
+        Ok(true)
     }
 
     /// Starts recording a session that is ready.
@@ -278,13 +359,19 @@ impl SessionStore {
     pub fn delete(&self, id: SessionId) -> Result<()> {
         let dir = self.dir(id);
         // Held until the folder is gone, so that no recording can start in it.
-        let journal = File::open(dir.join(JOURNAL_FILE)).ok();
-        if let Some(journal) = &journal {
-            journal::lock(journal)?;
-        }
+        let _lock = match journal::open_locked(&dir, OpenOptions::new().read(true)) {
+            Err(Error::InUse) => return Err(Error::InUse),
+            // Without a journal, nothing can be recording.
+            lock => lock.ok(),
+        };
         fs::remove_dir_all(&dir)
             .and_then(|()| files::sync_dir(&self.root))
             .doing("delete the session")
+    }
+
+    /// Total size of a session's files.
+    pub fn size(&self, id: SessionId) -> Result<u64> {
+        files::size_of_dir(&self.dir(id)).doing("measure the session")
     }
 
     fn dir(&self, id: SessionId) -> PathBuf {
@@ -329,14 +416,45 @@ fn read_record(dir: &Path) -> Result<(SessionRecord, Liveness)> {
 /// Locks a session that is not being recorded, then reads its record. Hold the file
 /// until every change is written, so that no recording can start in between.
 fn lock_record(dir: &Path) -> Result<(File, SessionRecord)> {
-    let journal = open_journal(dir)?;
-    journal::lock(&journal)?;
+    let journal = journal::open_locked(dir, OpenOptions::new().read(true))?;
     let mut record = SessionRecord::read(dir)?;
     if record.state.is_active() {
         // A live recording would hold the lock.
         record = interrupted(&record, &journal)?;
     }
     Ok((journal, record))
+}
+
+/// Removes the deleted events from the journal and the images only they use, then forgets about
+/// them. Everything that is needed to repeat this stays until the end, so it can be cut short
+/// anywhere.
+fn clean_up(
+    dir: &Path,
+    old_lock: File,
+    record: &SessionRecord,
+    mut document: WorkflowDocument,
+) -> Result<()> {
+    const DOING: &str = "delete the step's recorded events and images";
+    let events = std::mem::take(&mut document.deleted_events);
+    if events.is_empty() {
+        return Ok(());
+    }
+    let journal = Journal::read(dir, record.interruption.is_some())?;
+    let assets = journal.assets_only_in(&events);
+    for asset in &assets {
+        files::remove(&dir.join(&asset.path)).doing(DOING)?;
+    }
+    if !assets.is_empty() {
+        match files::sync_dir(&dir.join(ASSETS_DIR)) {
+            // Then there are no images either.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            synced => synced.doing(DOING)?,
+        }
+    }
+    let _new_lock = journal::remove_records(dir, &events, &assets).doing(DOING)?;
+    document::write_workflow(dir, &document)?;
+    drop(old_lock);
+    Ok(())
 }
 
 fn open_journal(dir: &Path) -> Result<File> {
