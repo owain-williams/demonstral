@@ -252,10 +252,16 @@ impl<S: Source> Watch<S> {
         let Ok(windows) = self.source.app_windows(selected.pid) else {
             return;
         };
-        let mut matching = windows
+        // Another selected window can have the same frame, but once it is known, this is not it.
+        let is_another = |window: &S::Element| {
+            let mut others = self.elements.iter().filter(|(id, _)| **id != selected.id);
+            others.any(|(_, known)| known == window && !self.source.is_gone(known))
+        };
+        let mut matching: Vec<_> = windows
             .into_iter()
-            .filter(|(_, found)| *found == Some(frame));
-        let (Some((window, _)), None) = (matching.next(), matching.next()) else {
+            .filter(|(window, found)| *found == Some(frame) && !is_another(window))
+            .collect();
+        let (Some((window, _)), true) = (matching.pop(), matching.is_empty()) else {
             return;
         };
         // If the window closed meanwhile, this is another one in the same place.
@@ -626,6 +632,14 @@ mod tests {
             self.on_screen.borrow_mut().insert(0, window);
         }
 
+        fn move_to(&self, id: u32, place: (f64, f64, f64, f64)) {
+            for windows in [&self.on_screen, &self.open] {
+                let mut windows = windows.borrow_mut();
+                let moved = windows.iter_mut().find(|window| window.id == id).unwrap();
+                moved.frame = window(id, moved.pid, 0, place).frame;
+            }
+        }
+
         /// Makes a window that is open the active one.
         pub fn activate(&self, id: u32) {
             let mut on_screen = self.on_screen.borrow_mut();
@@ -908,6 +922,36 @@ mod tests {
         let moment = watch.check();
         assert_eq!(moment.surroundings.risk(), ELSEWHERE);
         assert_eq!((moment.window, moment.addable), (None, None));
+    }
+
+    #[test]
+    fn a_window_exactly_over_a_known_one_can_be_added_and_recorded() {
+        let mut watch = two();
+        watch.source.open(window(3, APP, 0, PLACE));
+        assert_eq!(watch.check().addable, Some(3));
+        watch.selection.add(select(3, APP));
+        assert_eq!(active(&mut watch), Ok(3));
+        watch.source.activate(1);
+        assert_eq!(active(&mut watch), Ok(1));
+        // Nor does it leave the rest of its app in doubt.
+        watch.source.open(window(4, APP, 0, BESIDE));
+        assert_eq!(watch.check().addable, Some(4));
+    }
+
+    #[test]
+    fn selected_windows_in_the_same_place_are_not_guessed_at() {
+        let mut watch = Fake::watched();
+        watch.source.open(window(3, APP, 0, PLACE));
+        watch.selection.add(select(3, APP));
+        assert_eq!(active(&mut watch), Err(SuspendReason::UnknownWindow));
+        assert!(watch.elements.is_empty());
+        // Once one is moved, both are known, also when it is back.
+        watch.source.move_to(3, BESIDE);
+        assert_eq!(active(&mut watch), Ok(3));
+        watch.source.move_to(3, PLACE);
+        assert_eq!(active(&mut watch), Ok(3));
+        watch.source.activate(1);
+        assert_eq!(active(&mut watch), Ok(1));
     }
 
     #[test]
