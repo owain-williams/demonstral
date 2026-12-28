@@ -13,7 +13,7 @@ Which macOS APIs Demonstral will use for capture, what was tried on a real Mac, 
 
 ## How to run the probe
 
-The probe is a Cargo example in `crates/platform/examples/probe`. It shares window and accessibility lookups with the app; the event tap and screenshot code are only in the probe, so they do not reach `Demonstral.app`.
+The probe is a Cargo example in `crates/platform/examples/probe`. It shares window and accessibility lookups with the app; the screenshot code is only in the probe, so it does not reach `Demonstral.app`.
 
 ```sh
 ./scripts/fixture
@@ -89,6 +89,19 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 - **Screen Recording:** only the permission check is used, which may lag behind (17). Error -3801 can be used once screenshots exist.
 - **A closed window** that macOS keeps in its window list is recognised by its accessibility element having become invalid. The element is looked up from the first check on, even while another app is active. If the window closes before it could be identified, the guard looks for its frame among the windows the app still reports; a window on another desktop may be missing there and be called closed until it is back on screen.
 - **Panels of other apps** that take the keyboard without becoming the active app, such as Spotlight, are noticed only if they overlap the selected window, are at the menu level or turn on secure input.
+
+## Clicks during a recording
+
+`Observer` in `crates/platform/src/mouse.rs` owns the event tap, and `crates/platform/src/guard/look.rs` looks up the control. **No run with Accessibility or Input Monitoring granted has been made, so none of this is verified on a real Mac**; see CL-01 to CL-12 in the checklist. The only real run was an automated test on the trial Mac without those permissions: macOS made a disabled tap, the observer reported that it does not work, and no tap was left after it was dropped.
+
+- **Mask:** left button down, up and dragged. The probe's other events come with later work.
+- **Threads:** the callback copies the time, position and receiving window into a queue of 256 and returns. A second thread does the lookups. Saving is done elsewhere again.
+- **Late results:** each press carries the time it happened. It counts only if the current stretch of recording had begun by then, and is checked again when the button is released. If recording paused or stopped first, the target is dropped and only the time of the press is kept, as incomplete.
+- **Overflow:** a release carries the time of its press and is never paired with another one. If either half of a click is dropped, the time marked as incomplete starts at the press.
+- **Which window:** the event's field for the window that receives it (`kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent`) decides, if it is filled in. Whether a session tap gets it is unknown. If not, the window list and the process that owns the frontmost element at that point must both agree on the selected window. That is the only use of the system-wide accessibility element, and only its process ID is read.
+- **What is read:** role, subrole, title, description, position and size of the control, and role and subrole of the elements above it, up to the window. Any secure one among them counts.
+- **Areas are not controls:** a window, a web page, or an unlabelled group or scroll area means that the control itself is unknown, so the fallback applies.
+- **A disabled tap** counts as a lost permission, so recording suspends. The observer keeps trying to make a new one, and Resume works once it has.
 
 ## Sandboxing
 

@@ -42,6 +42,11 @@ impl Workflow {
         &self.steps
     }
 
+    /// Whether a step was ever added, even if it is gone now.
+    pub fn has_had_steps(&self) -> bool {
+        self.last_step > 0
+    }
+
     /// Appends a step and returns its ID.
     pub fn add_step(
         &mut self,

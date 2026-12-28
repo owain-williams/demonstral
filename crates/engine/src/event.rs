@@ -4,7 +4,7 @@ use demonstral_model::{AssetId, EventId};
 use serde::{Deserialize, Serialize};
 
 /// One observed interaction. Never edited; authored steps refer to it by ID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
     pub id: EventId,
@@ -15,11 +15,166 @@ pub struct Event {
 }
 
 /// What the user did.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Action {
     /// The user marked this moment by hand.
     Checkpoint { label: Option<String> },
+    /// One press and release of the main mouse button, without dragging.
+    Click(Click),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Click {
+    pub window: WindowContext,
+    pub target: Target,
+    pub before: Image,
+    pub after: Image,
+}
+
+/// Where an interaction happened.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowContext {
+    pub app: String,
+    /// The title at that moment, if there was one.
+    pub title: Option<String>,
+}
+
+/// What was clicked, told apart by where the information comes from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "source",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Target {
+    /// macOS Accessibility described the control.
+    Accessibility {
+        /// As macOS names it, such as `AXButton`.
+        role: String,
+        label: Option<Label>,
+        /// Relative to the window.
+        bounds: Option<Bounds>,
+    },
+    /// No control could be identified. This is evidence of where the click was, never a way
+    /// to find the control again.
+    Fallback {
+        /// Relative to the window.
+        at: Point,
+        secure_field_check: SecureFieldCheck,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Label {
+    pub text: String,
+    pub source: LabelSource,
+}
+
+/// The accessibility attribute that a label was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LabelSource {
+    Title,
+    Description,
+}
+
+/// In points, from the top left of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// In points, from the top left of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Whether the click could have been in a secure field. A click that was known to be in one
+/// is never recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecureFieldCheck {
+    /// The control exposes nothing that would tell.
+    Unavailable,
+}
+
+/// A screenshot that belongs to an interaction, or why there is none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Image {
+    Unavailable(NoImage),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoImage {
+    /// The version of Demonstral that recorded this could not take screenshots.
+    NotSupported,
+}
+
+/// A stretch of recording in which something may have been missed. It says nothing about
+/// what that was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Incomplete {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub cause: IncompleteCause,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IncompleteCause {
+    /// More happened at once than could be handled or saved.
+    QueueFull,
+    /// macOS stopped reporting mouse events for a while.
+    ObserverStopped,
+    /// It could not be established that an interaction was safe to record.
+    CheckFailed,
+    /// Recording paused or stopped before an interaction had been checked and accepted.
+    NotInTime,
+}
+
+impl Action {
+    /// A first instruction for the step, made only of what was observed.
+    pub fn instruction(&self) -> String {
+        match self {
+            Self::Checkpoint { label: Some(label) } => label.clone(),
+            Self::Checkpoint { label: None } => "Checkpoint".into(),
+            Self::Click(click) => match &click.target {
+                Target::Accessibility {
+                    role,
+                    label: Some(label),
+                    ..
+                } => format!("Click “{}” ({})", label.text, role_name(role)),
+                Target::Accessibility { role, .. } => {
+                    format!("Click an unlabelled control ({})", role_name(role))
+                }
+                Target::Fallback { .. } => "Click a control that could not be identified".into(),
+            },
+        }
+    }
+}
+
+/// `AXPopUpButton` as "pop up button".
+pub fn role_name(role: &str) -> String {
+    let mut name = String::new();
+    for letter in role.strip_prefix("AX").unwrap_or(role).chars() {
+        if letter.is_uppercase() && !name.is_empty() {
+            name.push(' ');
+        }
+        name.extend(letter.to_lowercase());
+    }
+    name
 }
 
 /// Issues event IDs for one session, starting at 1 and never repeating.
@@ -38,6 +193,63 @@ impl EventSequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn click(target: Target) -> Action {
+        let none = Image::Unavailable(NoImage::NotSupported);
+        Action::Click(Click {
+            window: WindowContext {
+                app: "Fixture".into(),
+                title: None,
+            },
+            target,
+            before: none,
+            after: none,
+        })
+    }
+
+    #[test]
+    fn fallback_evidence_is_stored_as_such() {
+        let action = click(Target::Fallback {
+            at: Point { x: 12.5, y: 40.0 },
+            secure_field_check: SecureFieldCheck::Unavailable,
+        });
+        let json = serde_json::to_value(&action).unwrap();
+        let expected = serde_json::json!({
+            "kind": "click",
+            "window": {"app": "Fixture", "title": null},
+            "target": {
+                "source": "fallback",
+                "at": {"x": 12.5, "y": 40.0},
+                "secureFieldCheck": "unavailable",
+            },
+            "before": {"unavailable": "notSupported"},
+            "after": {"unavailable": "notSupported"},
+        });
+        assert_eq!(json, expected);
+        assert_eq!(serde_json::from_value::<Action>(json).unwrap(), action);
+    }
+
+    #[test]
+    fn instructions_never_invent_a_label() {
+        let control = |label: Option<&str>| {
+            click(Target::Accessibility {
+                role: "AXPopUpButton".into(),
+                label: label.map(|text| Label {
+                    text: text.into(),
+                    source: LabelSource::Title,
+                }),
+                bounds: None,
+            })
+        };
+        assert_eq!(
+            control(Some("Colour")).instruction(),
+            "Click “Colour” (pop up button)"
+        );
+        assert_eq!(
+            control(None).instruction(),
+            "Click an unlabelled control (pop up button)"
+        );
+    }
 
     #[test]
     fn event_ids_increase_from_one() {

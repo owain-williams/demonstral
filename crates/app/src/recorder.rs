@@ -8,7 +8,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use demonstral_engine::{PauseReason, SessionState, SuspendReason};
+use demonstral_engine::{InvalidTransition, PauseReason, SessionState, SuspendReason};
 use demonstral_platform::AppWindow;
 use demonstral_storage::{LiveRecording, ResumeRefused, SessionId, Status};
 use gpui::{
@@ -18,8 +18,9 @@ use gpui::{
 };
 
 use crate::{
+    capture::Capture,
     library::recording_availability,
-    system::Check,
+    system::{Check, Observing, System, Watch},
     theme::{self, CurrentAppearance, TOKENS},
     ui,
     workspace::{FocusNext, FocusPrevious},
@@ -48,6 +49,8 @@ pub struct Recorder {
     status: Status,
     /// Why the last press of Resume did nothing.
     refused: Option<SuspendReason>,
+    /// Observes clicks. `None` once the recording has ended.
+    observer: Option<Box<dyn Observing>>,
     _guard: Task<()>,
     _tick: Task<()>,
     _quit: Subscription,
@@ -61,9 +64,16 @@ impl Recorder {
         name: String,
         window: &AppWindow,
         live: Arc<LiveRecording>,
-        check: Check,
+        system: &dyn System,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut capture = Capture::new(
+            live.clone(),
+            window.app.name.clone(),
+            cx.background_executor().clone(),
+        );
+        let Watch { check, observer } =
+            system.watch(window, Box::new(move |input| capture.receive(input)));
         let guard = guard(live.clone(), check, cx);
         let tick = cx.spawn(async move |this, cx| {
             loop {
@@ -83,7 +93,8 @@ impl Recorder {
         });
         let quit = cx.on_app_quit(|this, cx| {
             // Fails only if it was stopped already.
-            let _ = this.live.stop(cx.background_executor().now());
+            let _ = this.end(cx);
+            this.observer = None;
             // GPUI gives the returned future only a moment, so wait for the disk here.
             this.live.save();
             async {}
@@ -96,6 +107,7 @@ impl Recorder {
             status: live.status(cx.background_executor().now()),
             live,
             refused: None,
+            observer: Some(observer),
             _guard: guard,
             _tick: tick,
             _quit: quit,
@@ -124,8 +136,21 @@ impl Recorder {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        let stopped = self.live.stop(cx.background_executor().now());
+        let stopped = self.end(cx);
         self.changed(stopped.is_ok(), cx);
+    }
+
+    /// Stops, after marking the clicks that will now never be looked at.
+    fn end(&self, cx: &App) -> Result<(), InvalidTransition> {
+        for missed in self
+            .observer
+            .iter()
+            .flat_map(|observer| observer.unfinished())
+        {
+            self.live
+                .mark_incomplete(missed.from, missed.until, missed.cause);
+        }
+        self.live.stop(cx.background_executor().now())
     }
 
     /// `changed` is false if the recording ended after the button was drawn.
@@ -151,6 +176,9 @@ impl Recorder {
         self.status = self.live.status(cx.background_executor().now());
         if self.status.risk != self.refused {
             self.refused = None;
+        }
+        if matches!(self.status.state, SessionState::Stopping) || !self.is_active() {
+            self.observer = None;
         }
         if was_active && !self.is_active() {
             cx.emit(RecorderEvent::Ended);
@@ -185,6 +213,11 @@ impl Recorder {
     #[cfg(test)]
     pub fn live(&self) -> &LiveRecording {
         &self.live
+    }
+
+    #[cfg(test)]
+    pub fn shared_live(&self) -> Arc<LiveRecording> {
+        self.live.clone()
     }
 
     #[cfg(test)]

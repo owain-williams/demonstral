@@ -3,9 +3,10 @@
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 
 use demonstral_engine::{
-    Gap, Interruption, PauseReason, SessionAction, SessionState, SuspendReason,
+    Action, Bounds, Click, Gap, Image, IncompleteCause, Interruption, Label, LabelSource, NoImage,
+    PauseReason, SessionAction, SessionState, SuspendReason, Target, WindowContext,
 };
-use demonstral_platform::Permission;
+use demonstral_platform::{Found, Input, Missed, Permission};
 use demonstral_policy::{Focus, Surroundings, WindowOwnership};
 use demonstral_storage::{Session, SessionId, SessionStore, Status};
 use gpui::{
@@ -496,9 +497,10 @@ fn renders_the_panel_in_light_and_dark() {
         }
         let recorder = cx.update(|cx| {
             cx.set_global(CurrentAppearance(WindowAppearance::Light));
-            let check = Box::new(move || surroundings);
+            let mac = FakeMac::default();
+            mac.state().surroundings = surroundings;
             let recorder =
-                cx.new(|cx| Recorder::new(id, "Book a slot".into(), &scope, live, check, cx));
+                cx.new(|cx| Recorder::new(id, "Book a slot".into(), &scope, live, &mac, cx));
             if state == "refused" {
                 recorder.update(cx, |recorder, cx| recorder.resume(cx));
             }
@@ -527,5 +529,287 @@ fn renders_the_panel_in_light_and_dark() {
                 image.save(PathBuf::from(dir).join(file)).unwrap();
             }
         }
+    }
+}
+
+fn approve() -> Found {
+    Found::Click {
+        title: Some("Shopping".into()),
+        target: Target::Accessibility {
+            role: "AXButton".into(),
+            label: Some(Label {
+                text: "Approve".into(),
+                source: LabelSource::Title,
+            }),
+            bounds: Some(Bounds {
+                x: 20.,
+                y: 40.,
+                width: 80.,
+                height: 30.,
+            }),
+        },
+    }
+}
+
+impl Test {
+    fn now(&self) -> std::time::Instant {
+        self.main.executor().now()
+    }
+
+    /// Clicks in the chosen window. Returns whether anyone looked at what was clicked.
+    fn press(&self, found: Found) -> bool {
+        let was_seen = self.mac.click(self.now(), found);
+        self.main.run_until_parked();
+        was_seen
+    }
+
+    /// Where clicks may be missing.
+    fn marked(&self) -> Vec<(u64, u64, IncompleteCause)> {
+        let incomplete = self.session().journal.incomplete.into_iter();
+        incomplete
+            .map(|part| (part.start_ms, part.end_ms, part.cause))
+            .collect()
+    }
+
+    fn clicks(&self) -> Vec<(u64, Click)> {
+        let events = self.session().journal.events.into_iter();
+        events
+            .map(|event| match event.action {
+                Action::Click(click) => (event.at_ms, click),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+}
+
+#[gpui::test]
+fn a_click_becomes_one_saved_step(cx: &mut TestAppContext) {
+    let mut test = Test::ready(cx);
+    assert!(!test.mac.is_observing(), "only recording observes");
+    test.click("start");
+    assert!(test.mac.is_observing());
+    test.wait(1200);
+    assert!(test.press(approve()));
+    test.wait(800);
+    assert_eq!(test.status().steps, 1);
+    test.click("stop");
+    assert!(!test.mac.is_observing());
+
+    let session = test.session();
+    let [event] = &session.journal.events[..] else {
+        panic!("{:?}", session.journal.events);
+    };
+    assert_eq!(
+        (event.id.to_string().as_str(), event.at_ms),
+        ("event-001", 1200)
+    );
+    let Found::Click { title, target } = approve() else {
+        unreachable!()
+    };
+    let none = Image::Unavailable(NoImage::NotSupported);
+    let expected = Click {
+        window: WindowContext {
+            app: "Notes".into(),
+            title,
+        },
+        target,
+        before: none,
+        after: none,
+    };
+    assert_eq!(event.action, Action::Click(expected));
+    let [step] = session.workflow.steps() else {
+        panic!("{:?}", session.workflow);
+    };
+    assert_eq!(step.instruction, "Click “Approve” (button)");
+    assert_eq!(step.source_events, [event.id]);
+    assert!(test.main.debug_bounds("step-0").is_some(), "it is listed");
+}
+
+#[gpui::test]
+fn clicks_that_may_not_be_observed_are_not_even_looked_at(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(100);
+    test.press(approve());
+    test.click("pause");
+    test.wait(100);
+    let while_paused = test.now();
+    assert!(!test.press(approve()));
+    test.click("resume");
+    test.wait(100);
+    // Delivered late.
+    assert!(!test.mac.click(while_paused, approve()));
+    test.surround(Surroundings {
+        active: WindowOwnership::Unselected,
+        ..Surroundings::SAFE
+    });
+    assert!(!test.press(approve()));
+    test.surround(Surroundings::SAFE);
+    // Such as on the recorder panel.
+    assert!(test.press(Found::Elsewhere));
+    test.click("stop");
+    assert!(!test.press(approve()));
+    assert_eq!(test.clicks().len(), 1);
+    assert!(test.session().journal.incomplete.is_empty());
+}
+
+#[gpui::test]
+fn a_target_found_after_a_pause_is_discarded(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(100);
+    let recorder = test.recorder();
+    let live = recorder.read_with(&test.main, |recorder, _| recorder.shared_live());
+    // The pause comes during the lookup, and is over before the button is released.
+    let pressed_at = test.now();
+    test.mac.input(Input::Down {
+        at: test.now(),
+        look: &mut || {
+            live.pause(test.now()).unwrap();
+            approve()
+        },
+    });
+    live.resume(test.now()).unwrap();
+    test.wait(100);
+    test.mac.input(Input::Up {
+        pressed_at,
+        is_click: true,
+    });
+    test.wait(500);
+    assert_eq!(test.status().steps, 0);
+    test.click("stop");
+    assert!(test.clicks().is_empty());
+    // That there was a click is all that is kept.
+    assert_eq!(test.marked(), [(100, 100, IncompleteCause::NotInTime)]);
+}
+
+#[gpui::test]
+fn a_click_in_a_secure_field_suspends_at_once_and_leaves_only_a_gap(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(100);
+    test.press(Found::Unsafe(Surroundings {
+        focus: Focus::Secure,
+        ..Surroundings::SAFE
+    }));
+    let reason = PauseReason::Suspended(SuspendReason::SecureField);
+    test.wait(250);
+    assert_eq!(test.status().state, SessionState::Paused(reason));
+    test.click("stop");
+    let journal = test.session().journal;
+    assert!(journal.events.is_empty() && journal.incomplete.is_empty());
+    let gaps = journal.gaps();
+    assert_eq!((gaps.len(), gaps[0].reason), (1, reason));
+}
+
+#[gpui::test]
+fn what_was_missed_is_marked_and_nothing_takes_its_place(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(1000);
+    test.press(Found::Unchecked);
+    // A drag, and a press whose release was dropped, followed by the release of another.
+    let mut look = approve;
+    let release = |pressed_at, is_click| Input::Up {
+        pressed_at,
+        is_click,
+    };
+    let dragged = test.now();
+    test.mac.input(Input::Down {
+        at: dragged,
+        look: &mut look,
+    });
+    test.mac.input(release(dragged, false));
+    let from = test.now();
+    test.mac.input(Input::Down {
+        at: from,
+        look: &mut look,
+    });
+    test.wait(500);
+    let until = test.now();
+    let cause = IncompleteCause::QueueFull;
+    test.mac.input(Input::Missed(Missed { from, until, cause }));
+    test.mac.input(release(until, true));
+    test.click("stop");
+    let session = test.session();
+    assert!(session.journal.events.is_empty());
+    assert_eq!(
+        test.marked(),
+        [
+            (1000, 1000, IncompleteCause::CheckFailed),
+            (1000, 1500, IncompleteCause::QueueFull),
+        ]
+    );
+}
+
+#[gpui::test]
+fn a_click_whose_release_was_queued_survives_an_overflow_after_it(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(1000);
+    let pressed_at = test.now();
+    let mut look = approve;
+    test.mac.input(Input::Down {
+        at: pressed_at,
+        look: &mut look,
+    });
+    test.wait(500);
+    // Reported before the release, although it happened later.
+    test.mac.input(Input::Missed(Missed {
+        from: test.now(),
+        until: test.now(),
+        cause: IncompleteCause::QueueFull,
+    }));
+    test.mac.input(Input::Up {
+        pressed_at,
+        is_click: true,
+    });
+    test.click("stop");
+    assert_eq!(test.clicks().len(), 1);
+    assert_eq!(test.marked(), [(1500, 1500, IncompleteCause::QueueFull)]);
+}
+
+#[gpui::test]
+fn a_click_still_waiting_when_recording_suspends_is_marked(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    test.wait(1000);
+    let waiting = test.now();
+    test.wait(10);
+    let away = Surroundings {
+        active: WindowOwnership::Unselected,
+        ..Surroundings::SAFE
+    };
+    test.surround(away);
+    assert!(!test.mac.click(waiting, approve()));
+    // Made during the suspension.
+    assert!(!test.press(approve()));
+    // Recording may even have resumed before the next one is reached.
+    test.surround(Surroundings::SAFE);
+    assert!(!test.mac.click(waiting, approve()));
+    test.click("stop");
+    assert!(test.clicks().is_empty());
+    let marked = test.marked();
+    assert!(!marked.is_empty());
+    for part in marked {
+        assert_eq!(part, (1000, 1000, IncompleteCause::NotInTime));
+    }
+}
+
+#[gpui::test]
+fn clicks_still_waiting_at_the_end_are_marked(cx: &mut TestAppContext) {
+    for quits in [false, true] {
+        let mut cx = cx.new_app();
+        let mut test = Test::started(&mut cx);
+        test.wait(1000);
+        let from = test.now();
+        test.wait(200);
+        test.mac.state().unfinished = vec![Missed {
+            from,
+            until: test.now(),
+            cause: IncompleteCause::NotInTime,
+        }];
+        if quits {
+            cx.quit();
+        } else {
+            test.click("stop");
+        }
+        assert!(test.clicks().is_empty());
+        assert_eq!(test.marked(), [(1000, 1200, IncompleteCause::NotInTime)]);
+        assert_eq!(test.session().summary.state, SessionState::Review);
     }
 }

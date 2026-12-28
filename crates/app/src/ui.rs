@@ -238,10 +238,6 @@ pub fn format_size(bytes: u64) -> String {
     format!("{size:.1} {}", UNITS[unit])
 }
 
-pub fn count(number: usize, one: &str, many: &str) -> String {
-    format!("{number} {}", if number == 1 { one } else { many })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,16 +3,17 @@
 use std::{io::Write, path::PathBuf};
 
 use demonstral_engine::{
-    Action, Change, Event, EventSequence, Interruption, Lifecycle, SessionAction, SessionState,
+    Action, Change, Event, EventSequence, Incomplete, Interruption, Lifecycle, SessionAction,
+    SessionState,
 };
 use demonstral_model::{AssetId, EventId};
 
 use crate::{
     ASSETS_DIR,
-    document::SessionRecord,
+    document::{SessionRecord, add_recorded_steps, read_workflow, write_workflow},
     error::{Error, Result, While},
     files,
-    journal::{Asset, JOURNAL_FILE, JournalWriter, Record},
+    journal::{Asset, JOURNAL_FILE, Journal, JournalWriter, Record},
 };
 
 /// The only way to add events to a session. Holds the session's lock, so there is at
@@ -99,6 +100,16 @@ impl Recording {
         Ok(id)
     }
 
+    /// Saves that something may be missing. Also possible while paused, because that can be
+    /// when it is noticed.
+    pub fn mark_incomplete(&mut self, incomplete: Incomplete) -> Result<()> {
+        if !self.record.state.is_active() {
+            return Err(Error::WrongTime(self.record.state));
+        }
+        let saved = self.journal.append(&Record::Incomplete(incomplete));
+        self.stop_on_failure(saved.doing("save the recording's timing"))
+    }
+
     /// Pauses, suspends, resumes or stops, and saves when that happened. An action that is
     /// not allowed changes nothing.
     pub fn transition(&mut self, action: SessionAction, at_ms: u64) -> Result<()> {
@@ -110,12 +121,25 @@ impl Recording {
         Ok(())
     }
 
-    /// Stops recording and leaves the session ready for review.
+    /// Stops recording, turns what was recorded into steps and leaves the session ready for
+    /// review.
     pub fn finish(mut self, at_ms: u64) -> Result<()> {
         if self.record.state != SessionState::Stopping {
             self.transition(SessionAction::Stop, at_ms)?;
         }
+        let saved = self.save_steps();
+        self.stop_on_failure(saved)?;
         self.transition(SessionAction::FinishStopping, at_ms)
+    }
+
+    fn save_steps(&self) -> Result<()> {
+        let events = Journal::read(&self.dir, false)?.events;
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut workflow = read_workflow(&self.dir)?;
+        add_recorded_steps(&mut workflow, &events);
+        write_workflow(&self.dir, &workflow)
     }
 
     fn save_change(&mut self, action: SessionAction, at_ms: u64) -> Result<()> {

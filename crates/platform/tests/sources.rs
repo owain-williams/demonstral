@@ -1,0 +1,93 @@
+//! Searches the source of everything that ends up in the app for calls that Demonstral must
+//! not make, or may make in one place only.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// The Rust sources of every crate in the app, by path from `crates`.
+fn sources() -> Vec<(PathBuf, String)> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut folders: Vec<_> = fs::read_dir(&crates)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("src"))
+        .collect();
+    let mut found = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension() == Some("rs".as_ref()) {
+                let text = fs::read_to_string(&path).unwrap();
+                found.push((path.strip_prefix(&crates).unwrap().to_owned(), text));
+            }
+        }
+    }
+    assert!(found.len() > 30, "found only {}", found.len());
+    found
+}
+
+fn users(name: &str) -> Vec<PathBuf> {
+    let sources = sources().into_iter();
+    sources
+        .filter(|(_, text)| text.contains(name))
+        .map(|(path, _)| path)
+        .collect()
+}
+
+#[test]
+fn nothing_reads_the_clipboard_field_values_keys_or_pixels() {
+    for name in [
+        // Clipboard.
+        "NSPasteboard",
+        "Pasteboard",
+        "pbpaste",
+        "read_from_clipboard",
+        // What a field contains. `AXValue` without a quote is the type of a position.
+        "\"AXValue",
+        "\"AXSelectedText",
+        "\"AXNumberOfCharacters",
+        "\"AXAttributedString",
+        "\"AXStringForRange",
+        "kAXValue",
+        "kAXSelectedText",
+        "parameterized_attribute",
+        // Everything at once.
+        "copy_attribute_names",
+        "copy_multiple_attribute_values",
+        "\"AXChildren",
+        // Keys.
+        "KeyboardEventKeycode",
+        "keyboard_get_unicode_string",
+        "IOHIDManager",
+        "CGEventSourceKeyState",
+        // Other ways to observe input.
+        "addGlobalMonitor",
+        "addLocalMonitor",
+        "AXObserver",
+        // Pixels.
+        "screen_capture_kit",
+        "ScreenCaptureKit",
+        "WindowListCreateImage",
+        "DisplayCreateImage",
+    ] {
+        assert_eq!(users(name), [] as [PathBuf; 0], "{name}");
+    }
+}
+
+#[test]
+fn input_is_observed_in_one_place_and_only_once_recording_starts() {
+    let mouse = Path::new("platform/src/mouse.rs");
+    assert_eq!(users("tap_create"), [mouse]);
+    // The mask is checked beside it. These are named only there, to show they are not in it.
+    for key in ["CGEventType::Key", "CGEventType::FlagsChanged"] {
+        assert_eq!(users(key), [mouse], "{key}");
+    }
+    // Made by the app only for a recording: a test of the app shows when that is.
+    let mut makers = users("Observer::start(");
+    makers.sort();
+    let expected = ["app/src/system.rs", "platform/src/lib.rs"].map(PathBuf::from);
+    assert_eq!(makers, expected);
+}

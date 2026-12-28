@@ -214,8 +214,11 @@ impl SessionStore {
         if matches!(liveness, Liveness::Live) {
             return Err(Error::InUse);
         }
-        let workflow = document::read_workflow(&dir)?;
+        let mut workflow = document::read_workflow(&dir)?;
         let journal = Journal::read(&dir, record.interruption.is_some())?;
+        // An interrupted recording had no chance to save its steps. They are saved with the
+        // first edit.
+        document::add_recorded_steps(&mut workflow, &journal.events);
         if let Liveness::Abandoned(_lock) = &liveness {
             // Best effort: a full disk must not hide what was saved. If this fails, the
             // session is recognised as interrupted again the next time it is read.

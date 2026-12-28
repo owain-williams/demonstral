@@ -1,6 +1,9 @@
 use std::{fs, path::Path, sync::Arc};
 
-use demonstral_engine::{Action, SessionAction, SessionState};
+use demonstral_engine::{
+    Action, Bounds, Click, Image, Incomplete, IncompleteCause, Label, LabelSource, NoImage, Point,
+    SecureFieldCheck, SessionAction, SessionState, Target, WindowContext,
+};
 use demonstral_model::Workflow;
 use demonstral_platform::Permission;
 use demonstral_policy::BlockedApp;
@@ -237,6 +240,46 @@ fn renders_in_light_and_dark() {
     let image = recording.save_image(b"png").unwrap();
     let action = Action::Checkpoint { label: None };
     recording.append(10, action, vec![image]).unwrap();
+    let label = Label {
+        text: "Approve **bold** <b>tag</b> with a label that is far too long to fit on one line \
+               of the list of steps, whatever its size"
+            .into(),
+        source: LabelSource::Title,
+    };
+    for target in [
+        Target::Accessibility {
+            role: "AXPopUpButton".into(),
+            label: Some(label),
+            bounds: Some(Bounds {
+                x: 20.,
+                y: 40.,
+                width: 80.,
+                height: 30.,
+            }),
+        },
+        Target::Fallback {
+            at: Point { x: 12.5, y: 40. },
+            secure_field_check: SecureFieldCheck::Unavailable,
+        },
+    ] {
+        let action = Action::Click(Click {
+            window: WindowContext {
+                app: "Fixture".into(),
+                title: Some("Fixture Controls".into()),
+            },
+            target,
+            before: Image::Unavailable(NoImage::NotSupported),
+            after: Image::Unavailable(NoImage::NotSupported),
+        });
+        recording.append(4200, action, vec![]).unwrap();
+    }
+    recording
+        .mark_incomplete(Incomplete {
+            start_ms: 5000,
+            end_ms: 9000,
+            cause: IncompleteCause::QueueFull,
+        })
+        .unwrap();
     drop(recording);
     let assets = root.path().join(interrupted.to_string()).join("assets");
     fs::remove_file(assets.join("asset-001.png")).unwrap();
@@ -294,6 +337,8 @@ fn renders_in_light_and_dark() {
         };
         let height = if name == "draft" || is_setup {
             1700.
+        } else if name == "interrupted" {
+            1000.
         } else {
             640.
         };

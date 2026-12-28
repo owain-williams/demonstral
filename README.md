@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. **A recording keeps only its timing so far: capturing clicks and screenshots, review and export are not implemented yet**. See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks and turns each into a step. **Clicks have only been tested with a stand-in for macOS. Screenshots, other interactions, editing steps and export are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -74,7 +74,7 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 | `crates/engine` | Session state machine, what a recording accepts at any moment, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
 | `crates/exporter` | Deterministic, portable workflow bundles |
-| `crates/platform` | macOS adapter: permissions, the window list, the outline and the guard that watches the chosen window. The only place for capture code, of which there is none yet |
+| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, and the observer that captures clicks. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
 
@@ -112,7 +112,24 @@ About ten times a second during a recording, Demonstral checks whether the chose
 
 Resume is refused, with the reason, while the cause remains. A manual pause never ends by itself, and pressing Pause while suspended prevents an automatic resume. A recording starts out suspended, until the chosen window is active. All that is kept of a suspension is when it started and ended, and the kind of reason.
 
-The checks read permission status, the window list, which app is active, which of its windows and controls has focus, and whether that control is a secure field. They never read what a field contains or observe input. **They have only been tested with a stand-in for macOS**; [`docs/capture-trial.md`](docs/capture-trial.md#the-guard-during-a-recording) lists their limits.
+The checks read permission status, the window list, which app is active, which of its windows and controls has focus, and whether that control is a secure field. They never read what a field contains. **They have only been tested with a stand-in for macOS**; [`docs/capture-trial.md`](docs/capture-trial.md#the-guard-during-a-recording) lists their limits.
+
+### Clicks
+
+From Start to Stop, Demonstral watches the main mouse button through a passive macOS event tap that asks for no keyboard events. For a click in the chosen window it saves:
+
+- the time, the app and the window title
+- the control's role, label and bounds within the window, and that they came from macOS Accessibility
+- that images from before and after are unavailable, because this version takes no screenshots
+
+If the window is certain but no control can be identified, it saves the point within the window instead, marked as fallback evidence with "secure-field check unavailable". It never makes up a role or label.
+
+- **Not looked up:** a click in another window, on the recorder panel, or while paused or suspended.
+- **Secure fields:** the check comes first. A click in one suspends the recording, and nothing about the click is kept.
+- **Not certain to be safe:** if the app does not answer, the click is left out and that moment is marked incomplete. The same happens if clicks arrive faster than they can be handled, macOS stops reporting them, or recording pauses or stops before a click has been checked. The session then says when clicks may be missing.
+- **Not recorded yet:** right-clicks, Control-clicks and drags of 4 points or more. A double-click is saved as two clicks. A click that opens a menu is usually lost, because the menu suspends the recording before the button is released.
+
+Stopping gives each saved click a step, with a first instruction such as "Click “Approve” (button)".
 
 ## Where sessions are kept
 
@@ -122,7 +139,7 @@ Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sess
 |---|---|
 | `session.json` | Name, dates and state |
 | `workflow.json` | What you wrote: the goal and steps |
-| `journal.jsonl` | When recording started, paused, resumed and stopped, and what was observed. One record per line, in order |
+| `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order |
 | `assets/` | Captured images, named by asset ID |
 
 The apps you block are kept beside that folder, in `blocked-apps.json`, and apply to every demonstration. If that file cannot be read, no window can be chosen.
