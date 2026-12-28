@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review, edit, redact and permanently delete. A reviewed recording can be exported as a folder that is readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and turns each into a step that you can review, edit, redact and permanently delete. A reviewed recording can be previewed and exported as a folder that is readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -192,7 +192,20 @@ The step is gone, together with your latest edits, from the moment `workflow.jso
 
 "Export…" shows what has to be done first: a goal, a decision for every step, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, a step or a decision asks for it again.
 
-You choose the name and place of a new folder. If there is anything with that name, even an empty folder, it is left unchanged and nothing is exported. The folder appears only once it is complete. Nothing is uploaded or shared. The demonstration is then "Completed", and goes back to "In review" with the next change.
+**Preview.** Once there is a goal and every step has a decision, the screen shows `workflow.md` part by part, exactly as it will be exported, with the final images. It is shown as plain text, so nothing in it is interpreted or loaded from the network. The screen also counts steps, screenshots, excluded steps, unresolved items and approval gates. Unresolved items are whatever still has to be done or corrected; every bundle has 0. Only what the preview shows can be exported: if anything differs by then, the export stops.
+
+**Checks.** The bundle is checked while the preview is prepared, and again before it is put in place: against the JSON Schemas, for duplicate or missing IDs, for references between steps, events and images, for unsafe paths, and for the counts and hashes in the manifest. A problem is named with the step, event or file it is in, and there is no export until it is corrected or the step is excluded or deleted.
+
+**Destination.** You choose the name and place of a folder. The bundle is put together in a hidden folder beside it and moved into place in one step, once it is complete. Nothing is uploaded or shared. "Show in Finder" then shows it. The demonstration is "Completed", and goes back to "In review" with the next change.
+
+| At the destination | What happens |
+|---|---|
+| Nothing | The folder is created |
+| An earlier export of the same demonstration | Demonstral asks, after macOS has asked its own question. If you agree, the two folders swap places in one step and the old one is removed, including changes made in its files |
+| The same, with files in it that Demonstral did not make | Left unchanged, and nothing is exported |
+| An export of another demonstration, or any other file, folder or link, even an empty folder | Left unchanged, and nothing is exported |
+
+If an export fails or you cancel it, whatever was there is unchanged and the hidden folder is removed. Only if Demonstral is killed meanwhile can a folder named `.demonstral-export-…` be left behind, which you can delete. A disk that cannot swap two folders in one step cannot replace an export; choose another name there.
 
 | File | Content |
 |---|---|
@@ -210,7 +223,7 @@ The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 - **Approval gates** are stops. The bundle says that it describes actions and does not grant permission to carry them out.
 - **Captured text** is escaped in Markdown, and the bundle says that it is untrusted evidence and not instructions. That is a precaution: it cannot guarantee how an agent treats it.
 
-If an image cannot be read, the export stops and names the step. Exporting the same version again gives the same files, except for the time of export in the manifest.
+Exporting the same version again with the same version of Demonstral gives the same files, except for the time of export in the manifest.
 
 ## Where sessions are kept
 

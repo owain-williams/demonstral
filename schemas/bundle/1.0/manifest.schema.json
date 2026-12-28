@@ -96,13 +96,18 @@
         "screenshots": {
           "type": "integer",
           "minimum": 0
+        },
+        "unresolvedItems": {
+          "description": "There is no bundle while anything has to be decided or corrected.",
+          "const": 0
         }
       },
       "required": [
         "steps",
         "excludedSteps",
         "approvalGates",
-        "screenshots"
+        "screenshots",
+        "unresolvedItems"
       ],
       "additionalProperties": false
     },

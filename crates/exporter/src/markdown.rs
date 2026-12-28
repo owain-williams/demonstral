@@ -9,7 +9,30 @@ use crate::contract::{
     UNTRUSTED, Workflow,
 };
 
-pub fn workflow(workflow: &Workflow, counts: &Counts) -> String {
+/// A part of the guide that can be shown by itself. All of them together are `workflow.md`.
+#[derive(Debug)]
+pub struct Section {
+    pub name: String,
+    pub markdown: String,
+}
+
+impl Section {
+    fn new(name: impl Into<String>, lines: Lines) -> Self {
+        Self {
+            name: name.into(),
+            markdown: lines.0,
+        }
+    }
+}
+
+/// The image that a line of the guide shows, as its path in the bundle. Text from outside never
+/// starts a line, and cannot form an image.
+pub fn image_path(line: &str) -> Option<&str> {
+    let (_, path) = line.strip_prefix("![")?.split_once("](")?;
+    path.strip_suffix(')')
+}
+
+pub fn workflow(workflow: &Workflow, counts: &Counts) -> Vec<Section> {
     let mut lines = Lines::default();
     lines.add(format!("# {}", escape(&workflow.goal.text)));
     lines.add("");
@@ -32,12 +55,20 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> String {
     ));
     lines.add(format!("- **Screenshots:** {}", counts.screenshots));
     lines.add(format!("- **Approval gates:** {}", counts.approval_gates));
+    lines.add(format!(
+        "- **Unresolved items:** {}",
+        counts.unresolved_items
+    ));
     lines.add("");
     lines.add("## Steps");
+    let mut sections = vec![Section::new("overview", lines)];
     for step in &workflow.steps {
+        let mut lines = Lines::default();
         self::step(step, &mut lines);
+        sections.push(Section::new(step.id.to_string(), lines));
     }
 
+    let mut lines = Lines::default();
     lines.add("");
     lines.add("## Stop conditions");
     lines.add("");
@@ -70,7 +101,8 @@ pub fn workflow(workflow: &Workflow, counts: &Counts) -> String {
     for limitation in &workflow.limitations {
         lines.add(format!("- {limitation}"));
     }
-    lines.0
+    sections.push(Section::new("stop conditions and limitations", lines));
+    sections
 }
 
 fn step(step: &Step, lines: &mut Lines) {

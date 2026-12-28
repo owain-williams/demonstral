@@ -1,23 +1,26 @@
 //! Turns a reviewed session into the files of a bundle.
 
-use std::{collections::HashMap, time::SystemTime};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::SystemTime,
+};
 
 use demonstral_engine::{
     self as engine, CapturedText, LabelSource, NoImage, Point, SecureFieldCheck,
 };
 use demonstral_model::{self as model, AssetId, Decision};
-use demonstral_storage::{Session, SessionStore};
+use demonstral_storage::{Session, SessionId, SessionStore};
 use serde::Serialize;
 
 use crate::{
-    Error, Moment, Result,
+    Error, Moment, PreviewImage, Result,
     contract::{
-        self, Action, Counts, Event, Evidence, GATE_RULE, Gate, Generator, Image, Incomplete,
-        Manifest, NO_PERMISSION, Notices, Pause, Recording, Review, SCHEMA_VERSION, Screenshot,
-        Statement, Step, Target, Text, Timing, UNTRUSTED, Workflow,
+        self, Action, Counts, Event, Evidence, FileEntry, GATE_RULE, Gate, Generator, Image,
+        Incomplete, Manifest, NO_PERMISSION, Notices, Pause, Recording, Review, SCHEMA_VERSION,
+        Screenshot, Statement, Step, Target, Text, Timing, UNTRUSTED, Workflow,
     },
-    markdown,
-    publish::Staging,
+    files::Files,
+    markdown::{self, Section},
     screenshot_path,
 };
 
@@ -38,24 +41,39 @@ const ALWAYS: [&str; 2] = [
      other actions can be missing.",
 ];
 
+/// Everything a bundle consists of but the images, which are only listed.
+pub struct Built {
+    pub workflow_id: SessionId,
+    pub revision: u32,
+    pub counts: Counts,
+    /// `workflow.md`, in parts.
+    pub guide: Vec<Section>,
+    pub images: Vec<PreviewImage>,
+    pub manifest: Vec<u8>,
+    pub workflow: Vec<u8>,
+    pub events: Vec<u8>,
+    /// Every file but the manifest.
+    pub files: Vec<FileEntry>,
+}
+
 pub fn write(
     store: &SessionStore,
     session: &Session,
     exported_at: SystemTime,
-    staging: &mut Staging,
-) -> Result<()> {
+    mut files: Files,
+) -> Result<Built> {
     let included: Vec<_> = session.workflow.included().collect();
-    staging.add_dir("screenshots")?;
     let mut pictures = Pictures {
         store,
         session,
         paths: HashMap::new(),
+        images: BTreeMap::new(),
     };
     let mut steps = Vec::new();
     for (index, step) in included.iter().enumerate() {
-        steps.push(self::step(step, index + 1, &mut pictures, staging)?);
+        steps.push(self::step(step, index + 1, &mut pictures, &mut files)?);
     }
-    let screenshots = staging.files().len();
+    let images: Vec<_> = pictures.images.into_values().collect();
 
     let excluded = session.workflow.steps().iter();
     let counts = Counts {
@@ -64,7 +82,8 @@ pub fn write(
             .filter(|step| step.decision() == Decision::Excluded)
             .count(),
         approval_gates: steps.iter().filter(|step| step.approval_required).count(),
-        screenshots,
+        screenshots: images.len(),
+        unresolved_items: 0,
     };
     let goal = session.workflow.goal.clone().unwrap_or_default();
     let workflow = Workflow {
@@ -80,16 +99,17 @@ pub fn write(
         steps,
         limitations: limitations(session),
     };
-    staging.add("workflow.json", &json(&workflow)?)?;
-    staging.add(
-        "workflow.md",
-        markdown::workflow(&workflow, &counts).as_bytes(),
-    )?;
-    staging.add("events.jsonl", &events(session, &included)?)?;
+    let workflow_json = json(&workflow)?;
+    files.add("workflow.json", &workflow_json)?;
+    let guide = markdown::workflow(&workflow, &counts);
+    let text: String = guide.iter().map(|section| &*section.markdown).collect();
+    files.add("workflow.md", text.as_bytes())?;
+    let events = events(session, &included)?;
+    files.add("events.jsonl", &events)?;
 
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
-        format: "demonstral-workflow-bundle",
+        format: contract::FORMAT,
         bundle_id: format!("{}-r{}", workflow.id, workflow.revision),
         workflow_id: workflow.id,
         workflow_revision: workflow.revision,
@@ -106,16 +126,28 @@ pub fn write(
         counts,
         recording: recording(session, &workflow),
         limitations: workflow.limitations,
-        files: staging.files(),
+        files: files.listed(),
     };
-    staging.add_unlisted("manifest.json", &json(&manifest)?)
+    let manifest_json = json(&manifest)?;
+    files.add_unlisted("manifest.json", &manifest_json)?;
+    Ok(Built {
+        workflow_id: workflow.id,
+        revision: workflow.revision,
+        counts,
+        guide,
+        images,
+        manifest: manifest_json,
+        workflow: workflow_json,
+        events,
+        files: manifest.files,
+    })
 }
 
 fn step(
     step: &model::Step,
     position: usize,
     pictures: &mut Pictures,
-    staging: &mut Staging,
+    files: &mut Files,
 ) -> Result<Step> {
     let mut events = Vec::new();
     for id in &step.source_events {
@@ -133,8 +165,8 @@ fn step(
         })
     });
     let evidence = Evidence {
-        before: pictures.image(step.id, before, staging)?,
-        after: pictures.image(step.id, after, staging)?,
+        before: pictures.image(step.id, before, files)?,
+        after: pictures.image(step.id, after, files)?,
     };
 
     let mut limitations = Vec::new();
@@ -219,6 +251,8 @@ struct Pictures<'a> {
     store: &'a SessionStore,
     session: &'a Session,
     paths: HashMap<AssetId, String>,
+    /// By path.
+    images: BTreeMap<String, PreviewImage>,
 }
 
 impl Pictures<'_> {
@@ -228,7 +262,7 @@ impl Pictures<'_> {
         &mut self,
         step: model::StepId,
         image: Option<(Option<engine::Image>, Moment)>,
-        staging: &mut Staging,
+        files: &mut Files,
     ) -> Result<Image> {
         let unavailable = |reason, explanation: String| {
             Ok(Image::Unavailable {
@@ -261,6 +295,7 @@ impl Pictures<'_> {
         let path = match self.paths.get(&asset.id) {
             Some(path) => path.clone(),
             None => {
+                files.may_go_on()?;
                 let clean = self.store.read_clean_image(self.session.id, asset);
                 let clean = clean.map_err(failed)?;
                 // Positions would be wrong, and it cannot be what was recorded.
@@ -268,7 +303,9 @@ impl Pictures<'_> {
                     let problem = format!("{} does not have the recorded size", asset.id);
                     return Err(failed(demonstral_storage::Error::Damaged(problem)));
                 }
-                let path = staging.add_shared(screenshot_path(step, moment), &clean.png)?;
+                let path = files.add_shared(screenshot_path(step, moment), &clean.png)?;
+                let image = || PreviewImage::new(&path, asset, &clean);
+                self.images.entry(path.clone()).or_insert_with(image);
                 self.paths.insert(asset.id, path.clone());
                 path
             }
