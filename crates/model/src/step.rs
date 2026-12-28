@@ -1,6 +1,6 @@
 //! A step: what the user wrote about it, and what they decided.
 
-use std::fmt;
+use std::{fmt, iter};
 
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,17 @@ pub struct Authored {
     pub observed_outcome: Option<String>,
     #[serde(default)]
     pub approval_gate: Option<ApprovalGate>,
+    /// What else can happen. Human-authored, and never observed.
+    #[serde(default)]
+    pub branch_notes: Vec<BranchNote>,
+}
+
+/// What to do or expect if something other than the recorded course happens.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchNote {
+    pub condition: String,
+    pub outcome: String,
 }
 
 /// A point at which an agent must stop until a person approves.
@@ -63,6 +74,8 @@ pub enum Missing {
     Instruction,
     GateName,
     GateInstruction,
+    BranchCondition,
+    BranchOutcome,
 }
 
 impl fmt::Display for Missing {
@@ -71,6 +84,8 @@ impl fmt::Display for Missing {
             Self::Instruction => "Write an instruction.",
             Self::GateName => "Name the approval gate.",
             Self::GateInstruction => "Say what the approval gate asks for.",
+            Self::BranchCondition => "Say when each branch note applies.",
+            Self::BranchOutcome => "Say what to do or expect in each branch note.",
         })
     }
 }
@@ -122,7 +137,7 @@ impl Step {
     }
 
     /// Makes two steps of it, both of which need review. The second begins at the event with this
-    /// index. What is to be done, and a gate before it, stay with the first, and what comes out of
+    /// index. What is to be done, a gate before it and the branch notes stay with the first, and what comes out of
     /// it goes to the second.
     pub(crate) fn split(
         self,
@@ -150,6 +165,7 @@ impl Step {
     /// Everything that stands in the way of marking it as reviewed.
     pub fn missing(&self) -> Vec<Missing> {
         let gate = self.authored.approval_gate.as_ref();
+        let notes = &self.authored.branch_notes;
         [
             (self.authored.instruction.is_empty(), Missing::Instruction),
             (
@@ -159,6 +175,14 @@ impl Step {
             (
                 gate.is_some_and(|gate| gate.instruction.is_empty()),
                 Missing::GateInstruction,
+            ),
+            (
+                notes.iter().any(|note| note.condition.is_empty()),
+                Missing::BranchCondition,
+            ),
+            (
+                notes.iter().any(|note| note.outcome.is_empty()),
+                Missing::BranchOutcome,
             ),
         ]
         .into_iter()
@@ -200,9 +224,14 @@ impl Step {
         is_part: &impl Fn(&str) -> bool,
         later: Option<&Self>,
     ) -> bool {
-        let later = later.map(|step| step.authored.clone()).unwrap_or_default();
+        let mut later = later.map(|step| step.authored.clone()).unwrap_or_default();
         self.edit(|authored| {
-            for (text, later) in authored.texts_mut().into_iter().zip(later.texts()) {
+            if later.branch_notes.len() != authored.branch_notes.len() {
+                // It is unknown which of them is which.
+                later.branch_notes.clear();
+            }
+            let later = later.texts().into_iter().chain(iter::repeat(None));
+            for (text, later) in authored.texts_mut().into_iter().zip(later) {
                 let Some(text) = text else {
                     continue;
                 };
@@ -233,10 +262,12 @@ impl Step {
 }
 
 impl Authored {
-    /// Every text, each always at the same place.
-    fn texts(&self) -> [Option<&String>; 7] {
+    /// Every text, each always at the same place. Those of the branch notes come last.
+    fn texts(&self) -> Vec<Option<&String>> {
         let gate = self.approval_gate.as_ref();
-        [
+        let notes = self.branch_notes.iter();
+        let notes = notes.flat_map(|note| [&note.condition, &note.outcome]);
+        let others = [
             self.title.as_ref(),
             Some(&self.instruction),
             self.rationale.as_ref(),
@@ -244,17 +275,20 @@ impl Authored {
             self.observed_outcome.as_ref(),
             gate.map(|gate| &gate.name),
             gate.map(|gate| &gate.instruction),
-        ]
+        ];
+        others.into_iter().chain(notes.map(Some)).collect()
     }
 
     /// The same, in the same order.
-    fn texts_mut(&mut self) -> [Option<&mut String>; 7] {
+    fn texts_mut(&mut self) -> Vec<Option<&mut String>> {
         let (name, instruction) = self
             .approval_gate
             .as_mut()
             .map(|gate| (&mut gate.name, &mut gate.instruction))
             .unzip();
-        [
+        let notes = self.branch_notes.iter_mut();
+        let notes = notes.flat_map(|note| [&mut note.condition, &mut note.outcome]);
+        let others = [
             self.title.as_mut(),
             Some(&mut self.instruction),
             self.rationale.as_mut(),
@@ -262,7 +296,8 @@ impl Authored {
             self.observed_outcome.as_mut(),
             name,
             instruction,
-        ]
+        ];
+        others.into_iter().chain(notes.map(Some)).collect()
     }
 
     /// Everything both say, in this order. No approval gate is lost: one from either is a gate
@@ -274,6 +309,12 @@ impl Authored {
         };
         let both =
             |first: String, second: String| either(text(&first), text(&second)).unwrap_or_default();
+        let mut branch_notes = self.branch_notes;
+        for note in next.branch_notes {
+            if !branch_notes.contains(&note) {
+                branch_notes.push(note);
+            }
+        }
         Self {
             title: either(self.title, next.title),
             // Also if they are the same: then it was done twice.
@@ -288,10 +329,12 @@ impl Authored {
                 }),
                 (first, second) => first.or(second),
             },
+            branch_notes,
         }
     }
 
-    /// Drops space around every text. A blank optional text counts as none.
+    /// Drops space around every text. A blank optional text counts as none, and so does a branch
+    /// note without any text.
     fn tidy(&mut self) {
         for optional in [
             &mut self.title,
@@ -306,6 +349,12 @@ impl Authored {
             gate.name = gate.name.trim().into();
             gate.instruction = gate.instruction.trim().into();
         }
+        for note in &mut self.branch_notes {
+            note.condition = note.condition.trim().into();
+            note.outcome = note.outcome.trim().into();
+        }
+        self.branch_notes
+            .retain(|note| !note.condition.is_empty() || !note.outcome.is_empty());
     }
 }
 
@@ -326,7 +375,7 @@ pub(crate) fn text(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Workflow;
+    use crate::{Details, Workflow};
 
     fn workflow() -> (Workflow, StepId) {
         let mut workflow = Workflow::default();
@@ -336,13 +385,19 @@ mod tests {
 
     #[test]
     fn any_real_edit_of_a_reviewed_step_needs_review_again() {
-        let edits: [fn(&mut Authored); 6] = [
+        let edits: [fn(&mut Authored); 7] = [
             |step| step.title = Some("Approve".into()),
             |step| step.instruction = "Press Approve".into(),
             |step| step.rationale = Some("It is due".into()),
             |step| step.expected_outcome = Some("It is approved".into()),
             |step| step.observed_outcome = Some("It was approved".into()),
             |step| step.approval_gate = Some(ApprovalGate::default()),
+            |step| {
+                step.branch_notes.push(BranchNote {
+                    condition: "It is late".into(),
+                    outcome: "Wait".into(),
+                });
+            },
         ];
         for edit in edits {
             let (mut workflow, id) = workflow();
@@ -352,6 +407,9 @@ mod tests {
             // Neither of these changes what was reviewed.
             assert!(!workflow.edit_step(id, |step| step.instruction.push(' ')));
             assert!(!workflow.edit_step(id, |step| step.title = Some("  ".into())));
+            assert!(!workflow.edit_step(id, |step| {
+                step.branch_notes.push(BranchNote::default());
+            }));
             assert_eq!(workflow.step(id).unwrap().decision(), Decision::Reviewed);
 
             assert!(workflow.edit_step(id, edit));
@@ -378,6 +436,19 @@ mod tests {
         let excluded = workflow.add_step("Type secret", vec![]);
         let other = workflow.add_step("Unrelated", vec![EventId(3)]);
         workflow.set_goal("Find secret");
+        workflow.edit_details(|details| {
+            let list = || vec![String::from("a secret b")];
+            *details = Details {
+                trigger: list().pop(),
+                prerequisites: list(),
+                assumptions: list(),
+                permissions: list(),
+                limitations: list(),
+                success_criterion: list().pop(),
+                verification: list(),
+                questions: list(),
+            };
+        });
         workflow.edit_step(first, |step| {
             let text = || Some(String::from("a secret b"));
             *step = Authored {
@@ -390,6 +461,10 @@ mod tests {
                     name: "secret".into(),
                     instruction: "secret".into(),
                 }),
+                branch_notes: vec![BranchNote {
+                    condition: "secret".into(),
+                    outcome: "secret".into(),
+                }],
             };
         });
         for id in [first, by_event, other] {
@@ -402,6 +477,7 @@ mod tests {
         });
         assert!(!serde_json::to_string(&workflow).unwrap().contains("secret"));
         assert_eq!(workflow.goal.as_deref(), Some("Find X"));
+        assert_eq!(workflow.details().questions, ["a X b"]);
         let gate = workflow
             .step(first)
             .unwrap()
@@ -421,13 +497,21 @@ mod tests {
         workflow.edit_step(id, |step| {
             step.instruction = " ".into();
             step.approval_gate = Some(ApprovalGate::default());
+            for (condition, outcome) in [("It is late", ""), ("", "Wait")] {
+                step.branch_notes.push(BranchNote {
+                    condition: condition.into(),
+                    outcome: outcome.into(),
+                });
+            }
         });
         assert_eq!(
             workflow.decide(id, Decision::Reviewed),
             Err(vec![
                 Missing::Instruction,
                 Missing::GateName,
-                Missing::GateInstruction
+                Missing::GateInstruction,
+                Missing::BranchCondition,
+                Missing::BranchOutcome
             ])
         );
         assert_eq!(workflow.step(id).unwrap().decision(), Decision::NeedsReview);

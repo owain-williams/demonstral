@@ -120,6 +120,11 @@ impl TextInput {
         }
     }
 
+    /// Changes what assistive technology calls the field.
+    pub fn set_label(&mut self, label: impl Into<SharedString>) {
+        self.label = label.into();
+    }
+
     pub fn text(&self) -> &SharedString {
         &self.content
     }

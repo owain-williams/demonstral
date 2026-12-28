@@ -889,6 +889,12 @@ fn a_captured_text_is_replaced_or_removed_everywhere(cx: &mut TestAppContext) {
     let (_, window) = fixture.open(cx);
     write("field-goal", "Approve it", window);
     write("field-title", "Approve", window);
+    click("add-branch-note", window);
+    window.simulate_input("Approve is grey");
+    write("field-branch-then-0", "Wait", window);
+    click("toggle-details", window);
+    write("field-trigger", "Approve is due", window);
+    click("toggle-details", window);
     click("mark-reviewed", window);
     wait_for_save(window);
     assert_eq!(fixture.decisions()[0], Reviewed);
@@ -914,11 +920,21 @@ fn a_captured_text_is_replaced_or_removed_everywhere(cx: &mut TestAppContext) {
     // The fields do not bring the original back.
     click("field-goal", window);
     window.simulate_input("!");
+    click("field-branch-then-0", window);
+    window.simulate_input("!");
+    click("toggle-details", window);
+    click("field-trigger", window);
+    window.simulate_input("!");
+    click("toggle-details", window);
     wait_for_save(window);
+    assert!(!has("Approve"));
     let workflow = fixture.workflow();
     assert_eq!(workflow.goal.as_deref(), Some("Submit it!"));
     let step = workflow.steps()[0].authored();
     assert_eq!(step.title.as_deref(), Some("Submit"));
+    assert_eq!(step.branch_notes[0].condition, "Submit is grey");
+    let trigger = workflow.details().trigger.as_deref();
+    assert_eq!(trigger, Some("Submit is due!"));
     assert_eq!(step.instruction, "Click “Submit” (button)");
 
     // Without a replacement it is removed, and then there is nothing left to redact.
@@ -972,6 +988,192 @@ fn a_redaction_that_fails_is_reported_and_can_be_tried_again(cx: &mut TestAppCon
     let is_library = |workspace: &Workspace| matches!(workspace.screen, Screen::Library(_));
     assert!(workspace.read_with(cx, |workspace, _| is_library(workspace)));
     assert_eq!(assets(&fixture), left);
+}
+
+#[gpui::test]
+fn workflow_details_are_written_one_by_one_and_survive_a_restart(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let (_, window) = fixture.open(cx);
+    window.simulate_resize(size(px(1280.), px(5000.)));
+    assert!(!is_shown("field-trigger", window));
+    click("toggle-details", window);
+    write("field-trigger", "A customer calls", window);
+    write("field-success", "The slot is booked", window);
+    for (add, field) in [
+        ("add-prerequisite", "field-prerequisite-0"),
+        ("add-assumption", "field-assumption-0"),
+        ("add-permission", "field-permission-0"),
+        ("add-limitation", "field-limitation-0"),
+        ("add-check", "field-check-0"),
+    ] {
+        assert!(!is_shown(field, window), "nothing is filled in");
+        click(add, window);
+        // It has the focus already.
+        window.simulate_input(field);
+    }
+    for text in ["Who pays?", "", "By when?", "Why?"] {
+        click("add-question", window);
+        window.simulate_input(text);
+    }
+    click("remove-question-1", window);
+    click("back", window);
+    let details = fixture.workflow().details().clone();
+    assert_eq!(details.trigger.as_deref(), Some("A customer calls"));
+    let success = details.success_criterion.as_deref();
+    assert_eq!(success, Some("The slot is booked"));
+    assert_eq!(details.prerequisites, ["field-prerequisite-0"]);
+    assert_eq!(details.assumptions, ["field-assumption-0"]);
+    assert_eq!(details.permissions, ["field-permission-0"]);
+    assert_eq!(details.limitations, ["field-limitation-0"]);
+    assert_eq!(details.verification, ["field-check-0"]);
+    assert_eq!(details.questions, ["By when?", "Why?"]);
+
+    // They are shown again, so changing one keeps the rest.
+    let mut restarted = cx.new_app();
+    let (_, window) = fixture.open(&mut restarted);
+    window.simulate_resize(size(px(1280.), px(5000.)));
+    click("toggle-details", window);
+    write("field-question-1", "Why not?", window);
+    write("field-trigger", " ", window);
+    wait_for_save(window);
+    let details = fixture.workflow().details().clone();
+    assert_eq!(details.questions, ["By when?", "Why not?"]);
+    assert_eq!(details.trigger, None);
+}
+
+#[gpui::test]
+fn a_branch_note_reopens_its_step_and_changes_nothing_recorded(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let journal = fixture.journal();
+    let (_, cx) = fixture.open(cx);
+    click("mark-reviewed", cx);
+    click("add-branch-note", cx);
+    wait_for_save(cx);
+    assert_eq!(fixture.decisions()[0], Decision::Reviewed, "it is blank");
+    cx.simulate_input("No slot is free");
+    wait_for_save(cx);
+    assert_eq!(fixture.decisions()[0], Decision::NeedsReview);
+    assert!(!is_shown("mark-reviewed", cx), "it is half a note");
+    write("field-branch-then-0", "Choose another date", cx);
+    click("mark-reviewed", cx);
+    wait_for_save(cx);
+    let step = fixture.step(0);
+    assert_eq!(step.decision(), Decision::Reviewed);
+    let [note] = &step.authored().branch_notes[..] else {
+        panic!("{step:?}");
+    };
+    assert_eq!(note.condition, "No slot is free");
+    assert_eq!(note.outcome, "Choose another date");
+    assert!(is_shown("facts", cx));
+
+    // It belongs to this step only.
+    click("step-1", cx);
+    assert!(!is_shown("field-branch-if-0", cx));
+    click("step-0", cx);
+    click("remove-branch-note-1", cx);
+    wait_for_save(cx);
+    let step = fixture.step(0);
+    assert!(step.authored().branch_notes.is_empty());
+    assert_eq!(step.decision(), Decision::NeedsReview);
+    assert_eq!(fixture.journal(), journal);
+}
+
+#[gpui::test]
+fn the_preview_follows_the_workflow_and_details_need_confirmation(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let (_, cx) = fixture.open(cx);
+    cx.simulate_resize(size(px(1280.), px(4000.)));
+    ready_to_export(&fixture, cx);
+    assert!(is_shown("export-to", cx) && !is_shown("guide", cx));
+    click("toggle-preview", cx);
+    assert!(is_shown("guide", cx));
+    // Confirming changes nothing in it, and it takes no text.
+    click("confirm", cx);
+    click("confirm", cx);
+    click("guide", cx);
+    cx.simulate_input("mine");
+    press("pagedown", cx);
+    press("up", cx);
+    assert!(is_shown("guide", cx) && is_shown("export-to", cx));
+
+    click("toggle-details", cx);
+    click("add-question", cx);
+    assert!(is_shown("export-to", cx), "it is blank");
+    cx.simulate_input("Who pays?");
+    assert_eq!(to_do(cx), ["todo-confirmation"]);
+    assert!(!is_shown("guide", cx), "it is out of date");
+    click("toggle-preview", cx);
+    assert!(is_shown("guide", cx));
+    let guide = demonstral_exporter::preview(&fixture.store, fixture.id).unwrap();
+    assert!(guide.contains("(human-authored):** Who pays?\n"));
+
+    // What will be exported is on screen, wherever it was hidden before.
+    click("toggle-details", cx);
+    click("back-to-steps", cx);
+    assert!(!is_shown("field-question-0", cx));
+    click("open-export", cx);
+    assert!(is_shown("field-question-0", cx));
+}
+
+#[gpui::test]
+fn a_preview_does_not_outlive_what_was_removed(cx: &mut TestAppContext) {
+    let redact_label: fn(&mut VisualTestContext) = |cx| {
+        click("redact-text-label", cx);
+        click("apply-text", cx);
+        cx.simulate_prompt_answer("Remove text");
+    };
+    let redact_image: fn(&mut VisualTestContext) = |cx| {
+        click("redact-before", cx);
+        click("add-area", cx);
+        click("apply-redaction", cx);
+        cx.simulate_prompt_answer("Apply redaction");
+    };
+    let delete_step: fn(&mut VisualTestContext) = |cx| {
+        click("delete-step", cx);
+        cx.simulate_prompt_answer("Delete step");
+    };
+    for remove in [redact_label, redact_image, delete_step] {
+        let fixture = sharing_clicks();
+        let mut cx = cx.new_app();
+        let (_, cx) = fixture.open(&mut cx);
+        cx.simulate_resize(size(px(1280.), px(4000.)));
+        click("open-export", cx);
+        click("toggle-preview", cx);
+        assert!(is_shown("guide", cx));
+        // Going back and forth alone keeps it.
+        click("back-to-steps", cx);
+        click("open-export", cx);
+        assert!(is_shown("guide", cx));
+        click("back-to-steps", cx);
+
+        remove(cx);
+        cx.run_until_parked();
+        click("open-export", cx);
+        assert!(!is_shown("guide", cx));
+        click("toggle-preview", cx);
+        assert!(is_shown("guide", cx));
+    }
+}
+
+#[gpui::test]
+fn a_preview_that_is_loading_is_dropped_by_a_removal(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let (workspace, cx) = fixture.open(cx);
+    cx.simulate_resize(size(px(1280.), px(4000.)));
+    click("delete-step", cx);
+    cx.simulate_prompt_answer("Delete step");
+    // The deletion is still to be carried out, and the preview starts before that.
+    workspace.update(cx, |workspace, cx| {
+        let Screen::Session(view) = &workspace.screen else {
+            panic!("not opened");
+        };
+        let review = view.read(cx).review().unwrap().clone();
+        review.update(cx, |review, cx| review.toggle_preview(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(fixture.workflow().steps().len(), 2);
+    click("open-export", cx);
+    assert!(!is_shown("guide", cx));
 }
 
 /// What the export screen says is still to be done.
@@ -1126,8 +1328,8 @@ fn exporting_works_from_the_keyboard(cx: &mut TestAppContext) {
     ready_to_export(&fixture, cx);
     press("escape", cx);
     click("open-export", cx);
-    // Back to steps, the goal, the confirmation, and then the button.
-    for _ in 0..3 {
+    // Back to steps, the goal, the details, the preview, the confirmation, and then the button.
+    for _ in 0..5 {
         press("tab", cx);
     }
     press("space", cx);
@@ -1436,4 +1638,48 @@ fn undo_waits_while_a_replacement_is_being_typed(cx: &mut TestAppContext) {
     click("undo", cx);
     wait_for_save(cx);
     assert_eq!(outline(&fixture).len(), 3);
+}
+
+#[gpui::test]
+fn workflow_details_and_branch_notes_can_be_undone(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let (_, cx) = fixture.open(cx);
+    cx.simulate_resize(size(px(1280.), px(5000.)));
+    click("toggle-details", cx);
+    click("add-question", cx);
+    cx.simulate_input("Who pays?");
+    wait_for_save(cx);
+    cx.simulate_input(" When?");
+    click("add-branch-note", cx);
+    cx.simulate_input("No slot is free");
+    write("field-branch-then-0", "Wait", cx);
+    click("remove-branch-note-1", cx);
+    click("undo", cx);
+    let notes = |fixture: &Fixture| fixture.step(0).authored().branch_notes.clone();
+    wait_for_save(cx);
+    assert_eq!(notes(&fixture)[0].outcome, "Wait");
+
+    // Each text is undone by itself, and the focus stays where it was.
+    click("field-branch-if-0", cx);
+    press("cmd-z", cx);
+    cx.simulate_input("!");
+    wait_for_save(cx);
+    let [note] = &notes(&fixture)[..] else {
+        panic!("not one note");
+    };
+    assert_eq!((&*note.condition, &*note.outcome), ("No slot is free!", ""));
+    press("cmd-z", cx);
+    press("cmd-z", cx);
+    assert!(!is_shown("field-branch-if-0", cx));
+
+    // Also if the details were hidden meanwhile.
+    click("toggle-details", cx);
+    press("cmd-z", cx);
+    wait_for_save(cx);
+    assert!(is_shown("field-question-0", cx));
+    assert_eq!(fixture.workflow().details().questions, ["Who pays?"]);
+    click("undo", cx);
+    wait_for_save(cx);
+    assert!(fixture.workflow().details().questions.is_empty());
+    assert!(!is_shown("undo", cx) && !is_shown("field-question-0", cx));
 }

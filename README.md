@@ -69,7 +69,7 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 
 | Crate | Responsibility |
 |---|---|
-| `crates/model` | Editable workflow (goal, steps, approval gates, review decisions and the final confirmation so far), undo, what remains before an export, and stable IDs |
+| `crates/model` | Editable workflow (goal, workflow details, steps, branch notes, approval gates, review decisions and the final confirmation so far), undo, what remains before an export, and stable IDs |
 | `crates/policy` | Which apps and windows may be recorded, and when a recording must be suspended |
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
@@ -159,6 +159,8 @@ Opening a finished recording shows its steps on the left, the evidence of the se
 
 - **Evidence:** the images from before and after, each with its time, or the reason why there is none; and the action, time, app, window and target. The target is outlined on the image from before, or on the one from after if that is the only one. Fallback evidence is marked as a point, not as a control.
 - **Text:** the goal, and for each step a title, instruction, rationale, expected outcome and observed outcome. Expected outcomes are labelled human-authored, and observed outcomes human-confirmed. Neither is ever filled in from the recording.
+- **Workflow details:** trigger and context, prerequisites, app and version assumptions, required permissions, known limitations, final success criterion, manual verification and unresolved questions. "Show workflow details" under the goal opens them. All are optional. What is empty is shown as unspecified, there and in the export, and is never filled in for you.
+- **Branch notes:** for each step, what to do or expect if something else happens, as an "if" and a "then". They are labelled human-authored and not observed, and change nothing about the recorded action, its time or its evidence. A note needs both parts before the step can be marked reviewed.
 - **Approval gate:** a name and an instruction for a point where an agent has to stop and ask.
 - **Decision:** every step starts as "Needs review", and can be marked reviewed or excluded. Editing a reviewed step returns it to "Needs review".
 
@@ -173,13 +175,13 @@ In the step list, Up, Down, Home and End select a step, and Option with Up or Do
 Below the text of a step are the controls that change the guide without changing what was recorded. Each step keeps showing its recorded position, which is the number of its event in the recording, and the journal stays as it is.
 
 - **Move** a step up or down, wherever it was recorded.
-- **Combine** a step with the one before or after it. The result has the ID of the first, the text and approval gates of both and all their events, and shows the first image from before and the last from after. A recorded step and a human-authored one cannot be combined, because what a person added would then look as if it had been recorded.
-- **Split** a step before any of its events but the first. Both parts get new IDs. The text and an approval gate stay with the first part, and the outcomes go to the second, so check both.
+- **Combine** a step with the one before or after it. The result has the ID of the first, the text, branch notes and approval gates of both and all their events, and shows the first image from before and the last from after. A recorded step and a human-authored one cannot be combined, because what a person added would then look as if it had been recorded.
+- **Split** a step before any of its events but the first. Both parts get new IDs. The text, branch notes and an approval gate stay with the first part, and the outcomes go to the second, so check both.
 - **Add** a step after the selected one, such as for something done with the keyboard. It is always labelled human-authored and has no captured evidence.
 
 The steps this affects need review again, except that an excluded step stays excluded when it is moved. Moving affects only the step that is moved. No step ID is ever used again, also after an undo.
 
-**Undo** (Command-Z) reverses edits of text and gates, combining, splitting, moving, adding and excluding, back to when the demonstration was opened. A step whose content or place this changes needs review again, unless it is excluded. Marking a step as reviewed is not part of it. There is no redo. While you are marking areas or replacing a text to redact it, undo is not available.
+**Undo** (Command-Z) reverses edits of the goal, workflow details, text, branch notes and gates, combining, splitting, moving, adding and excluding, back to when the demonstration was opened. A step whose content or place this changes needs review again, unless it is excluded. Marking a step as reviewed is not part of it. There is no redo. While you are marking areas or replacing a text to redact it, undo is not available.
 
 Undo never reverses a redaction or a deletion. What they removed is taken out of the earlier versions as well, so some changes cannot be undone afterwards: after deleting a step, nothing from before it was last combined or split; after redacting a text, no version of what you wrote that has the text or about half of it or more.
 
@@ -205,13 +207,15 @@ The step is gone, together with your latest edits, from the moment `workflow.jso
 
 ## Exporting
 
-"Export…" shows what has to be done first: a goal, a decision for every step, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, a step or a decision asks for it again.
+"Export…" shows what has to be done first: a goal, a decision for every step, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, the workflow details, a step or a decision asks for it again.
+
+"Show Markdown preview" shows the text of `workflow.md` as an export would write it now, also before the review is complete. It is generated from the workflow and is read-only. It disappears when the workflow changes, because it would be out of date. The images are only named in it, not shown.
 
 You choose the name and place of a new folder. If there is anything with that name, even an empty folder, it is left unchanged and nothing is exported. The folder appears only once it is complete. Nothing is uploaded or shared. The demonstration is then "Completed", and goes back to "In review" with the next change.
 
 | File | Content |
 |---|---|
-| `workflow.md` | The guide: goal, steps with their images, stop conditions and known limitations |
+| `workflow.md` | The guide: goal, context, steps with their images and branch notes, stop conditions, final check, unresolved questions and known limitations |
 | `workflow.json` | The same as data |
 | `events.jsonl` | The recorded events of the included steps, one per line |
 | `manifest.json` | Counts, how it was recorded, pauses, and the size and SHA-256 of every other file |
@@ -223,6 +227,8 @@ The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 - **Included:** app names, and when recording was paused, suspended or incomplete, with a general reason.
 - **Order:** the steps are in the order of the guide. Each names its recorded events and their times, and `events.jsonl` stays in the order things happened. If the two orders differ, the known limitations say so. Steps that a person added are marked human-authored.
 - **Unknown or missing** values are `null` or say why. Expected outcomes are marked human-authored, and observed ones human-confirmed.
+- **Workflow details and branch notes** are marked human-authored, and branch notes also as not observed. Known limitations that you write are kept apart from those that Demonstral states about the recording.
+- **Unresolved items** in the manifest and the guide are the number of unresolved questions. They do not prevent an export.
 - **Approval gates** are stops. The bundle says that it describes actions and does not grant permission to carry them out.
 - **Captured text** is escaped in Markdown, and the bundle says that it is untrusted evidence and not instructions. That is a precaution: it cannot guarantee how an agent treats it.
 
@@ -235,7 +241,7 @@ Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sess
 | File | Content |
 |---|---|
 | `session.json` | Name, dates and state |
-| `workflow.json` | What you wrote and decided: the goal, the text, approval gate and review decision of each step, and the final privacy confirmation |
+| `workflow.json` | What you wrote and decided: the goal, the workflow details, the text, branch notes, approval gate and review decision of each step, and the final privacy confirmation |
 | `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order. Rewritten only when a step is deleted or something is redacted |
 | `assets/` | Captured images, named by asset ID |
 

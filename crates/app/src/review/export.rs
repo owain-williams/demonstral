@@ -3,18 +3,22 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
 use demonstral_engine::{CapturedText, SessionState};
 use demonstral_model::{Decision, Requirement};
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, FontWeight, Role, ScrollHandle, SharedString, Task,
-    Window, div, prelude::*, px, text,
+    AnyElement, Context, Div, FocusHandle, FontWeight, ListAlignment, ListState, Pixels, Role,
+    ScrollHandle, SharedString, Task, Window, div, list, prelude::*, px, text,
 };
 
-use super::{Part, Review, checkbox, scroller, tag};
-use crate::{theme, ui, workspace};
+use super::{PageDown, PageUp, Part, Review, ScrollDown, ScrollUp, checkbox, scroller, tag};
+use crate::{
+    theme::{self, TOKENS},
+    ui, workspace,
+};
 
 /// Longest name that is suggested for the folder, in letters.
 const LONGEST_NAME: usize = 60;
@@ -22,10 +26,27 @@ const LONGEST_NAME: usize = 60;
 pub struct Export {
     is_open: bool,
     status: Status,
+    preview: Option<Preview>,
     focus: FocusHandle,
     confirmation_focus: FocusHandle,
     button_focus: FocusHandle,
+    preview_focus: FocusHandle,
+    guide_focus: FocusHandle,
     scroll: ScrollHandle,
+}
+
+/// The guide as it would be exported.
+struct Preview {
+    /// The revision it was made from.
+    revision: u32,
+    content: Content,
+}
+
+enum Content {
+    Loading(#[expect(dead_code, reason = "dropping it cancels loading")] Task<()>),
+    /// Its lines, and how far they are scrolled.
+    Shown(Arc<[SharedString]>, ListState),
+    Failed(SharedString),
 }
 
 enum Status {
@@ -42,9 +63,12 @@ impl Export {
         Self {
             is_open: false,
             status: Status::Idle,
+            preview: None,
             focus: cx.focus_handle(),
             confirmation_focus: cx.focus_handle().tab_stop(true),
             button_focus: cx.focus_handle().tab_stop(true),
+            preview_focus: cx.focus_handle().tab_stop(true),
+            guide_focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
         }
     }
@@ -61,8 +85,10 @@ impl Export {
         matches!(self.status, Status::Working(_))
     }
 
-    /// What was said about the last export is not about this version any more.
-    pub fn workflow_changed(&mut self) {
+    /// What was said about the last export is not about this version any more, and an older preview
+    /// would be misleading.
+    pub fn workflow_changed(&mut self, revision: u32) {
+        self.preview.take_if(|preview| preview.revision != revision);
         if !self.is_working() {
             self.status = Status::Idle;
         }
@@ -86,6 +112,7 @@ impl Review {
         self.draft = None;
         self.text_edit = None;
         self.export.is_open = true;
+        self.open_written_details();
         window.focus(&self.export.focus, cx);
         cx.notify();
     }
@@ -105,6 +132,45 @@ impl Review {
         if workflow.confirm(!is_confirmed) {
             self.changed(cx);
         }
+    }
+
+    /// Shows the guide that an export would write now, or hides it.
+    pub fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.export.preview.take().is_some() {
+            return;
+        }
+        let save = self.save(cx);
+        let saver = self.saver.clone();
+        let load = cx.spawn(async move |this, cx| {
+            let guide = if save.await {
+                let guide = cx.background_spawn(async move {
+                    saver.while_not_writing(demonstral_exporter::preview)
+                });
+                guide.await.map_err(|error| error.to_string())
+            } else {
+                Err("Your latest changes are not saved. Try again.".into())
+            };
+            this.update(cx, |this, cx| {
+                if let Some(preview) = &mut this.export.preview {
+                    preview.content = match guide {
+                        Ok(guide) => {
+                            let lines: Arc<[SharedString]> =
+                                guide.lines().map(|line| line.to_owned().into()).collect();
+                            let list = ListState::new(lines.len(), ListAlignment::Top, px(200.));
+                            Content::Shown(lines, list)
+                        }
+                        Err(error) => Content::Failed(error.into()),
+                    };
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.export.preview = Some(Preview {
+            revision: self.session.workflow.revision(),
+            content: Content::Loading(load),
+        });
     }
 
     /// Asks for a folder, saves the last edits, and exports what is then saved.
@@ -210,10 +276,11 @@ impl Review {
             (None, self.export_title(cx).into_any_element()),
             (None, self.requirements(cx).into_any_element()),
             self.goal(cx),
-            (None, self.export_contents(cx).into_any_element()),
-            self.confirmation(cx),
-            self.export_button(cx),
         ];
+        parts.extend(self.details_parts(cx));
+        parts.push((None, self.export_contents(cx).into_any_element()));
+        parts.extend(self.preview_parts(cx));
+        parts.extend([self.confirmation(cx), self.export_button(cx)]);
         parts.extend(self.export_result(cx).map(|result| (None, result)));
         let scroll = self.export.scroll.clone();
         self.follow_focus(&parts, &scroll, window, cx);
@@ -358,6 +425,13 @@ impl Review {
         let lines = [
             ("steps", format!("Included steps: {steps}")),
             ("gates", format!("Approval gates: {gates}")),
+            (
+                "unresolved",
+                format!(
+                    "Unresolved items: {}. These are the unresolved questions.",
+                    workflow.unresolved_items()
+                ),
+            ),
             ("apps", format!("App names: {apps}")),
             (
                 "excluded",
@@ -398,9 +472,110 @@ impl Review {
             )
     }
 
+    /// Text only: it is never edited here, and nothing in it is loaded or followed.
+    fn preview_parts(&self, cx: &Context<Self>) -> Vec<Part> {
+        let colors = theme::colors(cx);
+        let preview = self.export.preview.as_ref();
+        let label = match preview {
+            Some(_) => "Hide Markdown preview",
+            None => "Show Markdown preview",
+        };
+        let toggle = cx.listener(|this: &mut Self, _, _, cx| this.toggle_preview(cx));
+        let is_draft = !self.session.workflow.remaining().is_empty();
+        let draft = is_draft.then_some(" The review is not complete, so this is a draft.");
+        let message = format!(
+            "The guide, workflow.md, is generated from the goal, the workflow details and the \
+             steps. It is read-only: to change it, edit those.{}",
+            draft.unwrap_or_default()
+        );
+        let head = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(8.))
+            .child(ui::heading("preview", 2, "Markdown preview"))
+            .child(
+                div()
+                    .text_color(colors.muted)
+                    .child(text!(id = "about-preview", message)),
+            )
+            .child(
+                ui::secondary_button("toggle-preview", label, cx, toggle)
+                    .track_focus(&self.export.preview_focus)
+                    .debug_selector(|| "toggle-preview".into()),
+            );
+        let preview_focus = Some(self.export.preview_focus.clone());
+        let mut parts = vec![(preview_focus, head.into_any_element())];
+        match preview.map(|preview| &preview.content) {
+            None => {}
+            Some(Content::Loading(_)) => {
+                parts.push((None, div().child(text!("Loading…")).into_any_element()));
+            }
+            Some(Content::Failed(error)) => {
+                let notice = ui::notice("no-preview", "! No preview", error.clone(), cx);
+                parts.push((None, notice.into_any_element()));
+            }
+            Some(Content::Shown(lines, state)) => {
+                let guide = self.guide(lines, state, cx).into_any_element();
+                parts.push((Some(self.export.guide_focus.clone()), guide));
+            }
+        }
+        parts
+    }
+
+    fn guide(&self, lines: &Arc<[SharedString]>, state: &ListState, cx: &Context<Self>) -> Div {
+        const LINE: Pixels = px(48.);
+        let colors = theme::colors(cx);
+        let link = colors.link;
+        let lines = lines.clone();
+        let rows = list(state.clone(), move |index, _, _| {
+            div()
+                .id(("line", index))
+                .w_full()
+                // Also those that are empty.
+                .min_h(px(20.))
+                .child(text!(id = "text", lines[index].clone()))
+                .into_any_element()
+        });
+        let scroll = |by: fn(&ListState) -> Pixels| {
+            let state = state.clone();
+            move |cx: &mut Context<Self>| {
+                state.scroll_by(by(&state));
+                cx.notify();
+            }
+        };
+        let up = scroll(|_| -LINE);
+        let down = scroll(|_| LINE);
+        let page_up = scroll(|state| state.viewport_bounds().size.height * -0.8);
+        let page_down = scroll(|state| state.viewport_bounds().size.height * 0.8);
+        div().child(
+            div()
+                .id("guide")
+                .role(Role::Group)
+                .aria_label("Markdown preview, read-only")
+                .debug_selector(|| "guide".into())
+                .key_context("Preview")
+                .track_focus(&self.export.guide_focus)
+                .on_action(cx.listener(move |_, _: &ScrollUp, _, cx| up(cx)))
+                .on_action(cx.listener(move |_, _: &ScrollDown, _, cx| down(cx)))
+                .on_action(cx.listener(move |_, _: &PageUp, _, cx| page_up(cx)))
+                .on_action(cx.listener(move |_, _: &PageDown, _, cx| page_down(cx)))
+                .h(px(420.))
+                .p(px(12.))
+                .bg(colors.surface)
+                .border_2()
+                .border_color(colors.border)
+                .rounded(px(TOKENS.radius.control))
+                .focus(move |style| style.border_color(link))
+                .font_family(TOKENS.font.mono.family.clone())
+                .text_size(px(TOKENS.type_size.caption))
+                .child(rows.size_full()),
+        )
+    }
+
     fn confirmation(&self, cx: &Context<Self>) -> Part {
-        const LABEL: &str = "I checked the goal, the app names, and the text and images of every \
-                             included step. They may be shared.";
+        const LABEL: &str = "I checked the goal, the workflow details, the app names, and the \
+                             text and images of every included step. They may be shared.";
         let remaining = self.session.workflow.remaining();
         let is_confirmed = !remaining.contains(&Requirement::Confirmation);
         let can_change = remaining.iter().all(|r| *r == Requirement::Confirmation);
