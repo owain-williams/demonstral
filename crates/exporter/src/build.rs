@@ -229,6 +229,13 @@ fn step(
                 .into(),
         );
     }
+    if was_cut_short(CutShort::InputMissed) {
+        limitations.push(
+            "Some input was missed during the scroll, so it may have gone on after what was \
+             recorded."
+                .into(),
+        );
+    }
     if was_cut_short(CutShort::LeftWindow) {
         limitations.push(
             "The pointer left the area of the window during the drag. The rest of the drag, and \

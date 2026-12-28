@@ -590,6 +590,7 @@ fn every_gesture_is_exported_with_how_far_it_went_and_whether_it_was_cut_short()
             (4000, drag(None)),
             (5000, scroll(Some(CutShort::BrokeOff))),
             (6000, drag(Some(CutShort::LeftWindow))),
+            (7000, scroll(Some(CutShort::InputMissed))),
         ] {
             recording.append(at_ms, action, Vec::new()).unwrap();
         }
@@ -600,7 +601,7 @@ fn every_gesture_is_exported_with_how_far_it_went_and_whether_it_was_cut_short()
     assert!(!has(&bundle, "Fixture Canvas"));
     let events = events(&bundle);
     let action = |index: usize| &events[index]["action"];
-    let kinds: Vec<_> = (0..6).map(|index| action(index)["kind"].clone()).collect();
+    let kinds: Vec<_> = (0..7).map(|index| action(index)["kind"].clone()).collect();
     let expected = [
         "double-click",
         "right-click",
@@ -608,6 +609,7 @@ fn every_gesture_is_exported_with_how_far_it_went_and_whether_it_was_cut_short()
         "drag",
         "scroll",
         "drag",
+        "scroll",
     ];
     assert_eq!(kinds, expected);
     let extent = serde_json::json!({"up": 0.0, "down": 640.0, "left": 0.0, "right": 0.0});
@@ -620,6 +622,7 @@ fn every_gesture_is_exported_with_how_far_it_went_and_whether_it_was_cut_short()
     );
     assert_eq!(action(3)["button"], "main");
     assert_eq!(action(5)["cutShort"], "pointer-left-window");
+    assert_eq!(action(6)["cutShort"], "input-missed");
     let workflow = json(&bundle, "workflow.json");
     let timing = serde_json::json!({"startMs": 3000, "endMs": 3800});
     assert_eq!(workflow["steps"][2]["timing"], timing);
@@ -627,6 +630,7 @@ fn every_gesture_is_exported_with_how_far_it_went_and_whether_it_was_cut_short()
     assert!(!limitations(2).contains("gone on"));
     assert!(limitations(4).contains("gone on"));
     assert!(limitations(5).contains("left the area of the window"));
+    assert!(limitations(6).contains("input was missed during the scroll"));
 
     let guide = markdown(&bundle);
     for text in [

@@ -420,6 +420,7 @@ pub fn button(button: Button) -> &'static str {
 pub fn cut_short(why: CutShort) -> &'static str {
     match why {
         CutShort::BrokeOff => "recording-broke-off",
+        CutShort::InputMissed => "input-missed",
         CutShort::LeftWindow => "pointer-left-window",
     }
 }

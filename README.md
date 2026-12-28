@@ -136,7 +136,7 @@ From Start to Stop, Demonstral watches the main and right mouse buttons and scro
 | Scroll | Something is scrolled. It ends after 500 ms without scrolling, or with a click. Momentum counts as scrolling | How far in each direction, in points as macOS reports them, and when it ended. The content may have reached its end before |
 | Drag | The pointer moves 4 points or more while a button is held | Which button, when it ended, and the path from start to end, simplified to at most 64 points |
 
-Other pointer movement is never observed. If recording pauses, is suspended or stops during a scroll or drag, what was known until then is saved and marked incomplete, and nothing after that is. The same happens if a drag leaves the area that the window, or the menu or sheet it began in, had at the start, also if the pointer returns. That includes moving or resizing a window that far. A press that was not a drag yet leaves only a mark that something may be missing at that moment.
+Other pointer movement is never observed. If recording pauses, is suspended or stops during a scroll or drag, what was known until then is saved and marked incomplete, and nothing after that is. The same happens if a drag leaves the area that the window, or the menu or sheet it began in, had at the start, also if the pointer returns. That includes moving or resizing a window that far. A scroll during which input was missed is marked incomplete too. A press that was not a drag yet leaves only a mark that something may be missing at that moment.
 
 If the window is certain but no control can be identified, it saves the point within the window instead, marked as fallback evidence with "secure-field check unavailable". It never makes up a role or label.
 

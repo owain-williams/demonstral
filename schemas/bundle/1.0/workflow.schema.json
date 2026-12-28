@@ -480,7 +480,8 @@
               "description": "Why the end was not recorded, or null if it was.",
               "enum": [
                 null,
-                "recording-broke-off"
+                "recording-broke-off",
+                "input-missed"
               ]
             }
           },

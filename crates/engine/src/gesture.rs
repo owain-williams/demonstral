@@ -25,6 +25,8 @@ pub enum Button {
 pub enum CutShort {
     /// Recording paused, was suspended or stopped first.
     BrokeOff,
+    /// Input was missed while a scroll was going on, which may have been more of it.
+    InputMissed,
     /// The pointer left the window.
     LeftWindow,
 }

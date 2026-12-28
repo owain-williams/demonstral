@@ -353,7 +353,7 @@ impl Frames {
         self.look_for_settled();
         self.missed.retain(|missed| *missed > at_ms);
         let missed = self.missed.iter().min().copied()?;
-        self.next_interaction(missed)
+        self.finish_missed(missed)
     }
 
     /// Something else was done at `at_ms`, so later frames do not show the result of what is
@@ -423,6 +423,14 @@ impl Frames {
             // Something may have come before that press too.
             first.otherwise = None;
         }
+        self.finish_missed(from_ms)
+    }
+
+    /// Finishes what is waiting, because input was missed from `from_ms` on.
+    fn finish_missed(&mut self, from_ms: u64) -> Option<Finished> {
+        if let Some(awaiting) = &mut self.awaiting {
+            awaiting.cut_scroll_short(from_ms, CutShort::InputMissed);
+        }
         self.next_interaction(from_ms)
     }
 
@@ -468,11 +476,7 @@ impl Frames {
             ..Self::default()
         };
         let awaiting = awaiting.map(|mut awaiting| {
-            if let Gesture::Scroll { cut_short, .. } = &mut awaiting.gesture
-                && at_ms < awaiting.open_until_ms
-            {
-                *cut_short = Some(CutShort::BrokeOff);
-            }
+            awaiting.cut_scroll_short(at_ms, CutShort::BrokeOff);
             awaiting.finish(Chosen::Unavailable(reason))
         });
         let dragged = pressed.and_then(|pressed| {
@@ -530,6 +534,15 @@ impl Awaiting {
         frame.shot.scope == self.scope
             && frame.taken_from_ms > self.released_ms
             && frame.taken_until_ms <= self.released_ms + SETTLE
+    }
+
+    /// Nothing is known from `at_ms` on. A scroll that had not ended by then may have gone on.
+    fn cut_scroll_short(&mut self, at_ms: u64, why: CutShort) {
+        if let Gesture::Scroll { cut_short, .. } = &mut self.gesture
+            && at_ms < self.open_until_ms
+        {
+            *cut_short = Some(why);
+        }
     }
 
     fn finish(self, after: Chosen) -> Finished {
@@ -973,6 +986,41 @@ mod tests {
         assert_eq!(shown(&drag.after), Err(NoImage::Paused));
         assert_eq!(frames.drag_to(1200, 1500, to(9.0)), None);
         assert_eq!(frames.end(1600, NoImage::Paused), []);
+    }
+
+    #[test]
+    fn missed_input_cuts_a_scroll_short_unless_it_had_ended() {
+        let missed = Some(CutShort::InputMissed);
+        for (at, expected) in [(1200, missed), (1499, missed), (1500, None)] {
+            // Reported after the scroll was looked up, and before.
+            for is_early in [false, true] {
+                let mut frames = Frames::default();
+                let finished = if is_early {
+                    frames.press_to_scroll(1000, WINDOW);
+                    assert_eq!(frames.missed(at), None);
+                    start_scroll(&mut frames, 1000).pop()
+                } else {
+                    start_scroll(&mut frames, 1000);
+                    frames.missed(at)
+                };
+                let Some(Gesture::Scroll { cut_short, .. }) = finished.map(|on| on.gesture) else {
+                    panic!("not finished at {at}");
+                };
+                assert_eq!(cut_short, expected, "{at} {is_early}");
+                assert_eq!(frames.end(at + 1, NoImage::Stopped), []);
+            }
+        }
+        // Another interaction is known to have ended it.
+        let mut frames = Frames::default();
+        start_scroll(&mut frames, 1000);
+        let scroll = press(&mut frames, 1200, Button::Main, false).unwrap();
+        assert!(matches!(
+            scroll.gesture,
+            Gesture::Scroll {
+                cut_short: None,
+                ..
+            }
+        ));
     }
 
     #[test]

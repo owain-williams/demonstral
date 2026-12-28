@@ -200,6 +200,7 @@ fn course(action: &Action) -> Vec<Fact> {
         CutShort::BrokeOff => {
             "Recording paused, was suspended or stopped before this ended. It may have gone on."
         }
+        CutShort::InputMissed => "Some input was missed before this ended. It may have gone on.",
         CutShort::LeftWindow => {
             "The pointer left the area of the window, so the rest of the drag was not recorded."
         }
@@ -735,12 +736,17 @@ mod tests {
         assert!(marks.path.is_empty());
         assert_eq!(marks.point, "Pointer");
 
-        scroll.cut_short = Some(CutShort::BrokeOff);
-        event.action = Action::Scroll(Box::new(scroll));
-        let cut_short = facts(&event);
-        assert_eq!(value(&cut_short, "Ended at"), None);
-        assert_eq!(value(&cut_short, "Recorded until"), Some("0:06.1"));
-        assert!(value(&cut_short, "Incomplete").unwrap().contains("paused"));
+        for (why, says) in [
+            (CutShort::BrokeOff, "paused"),
+            (CutShort::InputMissed, "missed"),
+        ] {
+            scroll.cut_short = Some(why);
+            event.action = Action::Scroll(Box::new(scroll.clone()));
+            let cut_short = facts(&event);
+            assert_eq!(value(&cut_short, "Ended at"), None);
+            assert_eq!(value(&cut_short, "Recorded until"), Some("0:06.1"));
+            assert!(value(&cut_short, "Incomplete").unwrap().contains(says));
+        }
     }
 
     #[test]

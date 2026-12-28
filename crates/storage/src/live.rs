@@ -1713,6 +1713,28 @@ mod tests {
         );
     }
 
+    /// Stopping reports what was still queued as missed before it ends the recording.
+    #[test]
+    fn a_scroll_with_missed_input_before_the_stop_is_saved_as_cut_short() {
+        let test = Fixture::new();
+        test.live.check(SAFE, test.at(900));
+        test.scroll(1000).unwrap();
+        let cause = IncompleteCause::NotInTime;
+        assert!(
+            test.live
+                .mark_incomplete(test.at(1200), test.at(1300), cause)
+        );
+        assert!(!test.scroll_on(1250));
+        test.live.stop(test.at(1300)).unwrap();
+        test.live.save();
+        let journal = test.open().journal;
+        assert_eq!(journal.events.len(), 1);
+        let scroll = &journal.events[0].action;
+        assert_eq!(scroll.cut_short(), Some(CutShort::InputMissed));
+        assert_eq!(scroll.end_ms(), Some(1000));
+        assert_eq!(journal.incomplete.len(), 1);
+    }
+
     /// 200 stands for what is done after recording broke off.
     #[test]
     fn breaking_off_cuts_a_gesture_short_and_keeps_nothing_that_comes_later() {
