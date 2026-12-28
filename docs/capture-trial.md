@@ -1,0 +1,121 @@
+# macOS capture trial
+
+Which macOS APIs Demonstral will use for capture, what was tried on a real Mac, and what happens when something is missing. Later capture work should follow this document and update it when a check changes a finding.
+
+**Summary**
+
+- Single-window screenshots, window listing and secure-input detection worked on a real Mac.
+- **Accessibility and mouse events are not yet verified.** The trial Mac had not granted Accessibility or Input Monitoring, so target lookup, secure-field detection, menu and sheet ownership, and received mouse events have not been seen working.
+- Three results need care in later work:
+  1. macOS returns an event tap even without permission, but a disabled one. Check `CGEventTapIsEnabled`; do not rely on the tap existing.
+  2. ScreenCaptureKit adds sheets and menus to a window's image by default. Always set `includeChildWindows` to false.
+  3. Focusing a secure field can open a "Passwords…" popup as a separate window of the same app. Do not capture new windows while a secure field may have focus.
+
+## How to run the probe
+
+The probe is a Cargo example in `crates/platform/examples/probe`. Its bindings are dev-dependencies, so neither reaches `Demonstral.app`.
+
+```sh
+./scripts/fixture
+cargo run -p demonstral-platform --example probe                                    # list fixture windows
+cargo run -p demonstral-platform --example probe -- "Fixture Controls" --seconds 60 # observe one
+```
+
+It prints permission status, a screenshot size, mouse events in the chosen window, the role and label of each clicked control, and any new fixture window with whether it is tied to the chosen one.
+
+It only accepts windows of the fixture app. It never asks for a permission, subscribes to keyboard events, or reads the clipboard or field contents. It saves nothing. If a permission is missing, it says so, skips the checks that need it and tries nothing else in their place. It exits with an error if mouse events were unavailable.
+
+**Permissions:** macOS gives them to the app that started the probe, usually your terminal. Add that app under System Settings > Privacy & Security in **Accessibility**, **Screen & System Audio Recording** and **Input Monitoring**, then quit and reopen it. Every command in that terminal then has the same access, so turn the permissions off again after the trial.
+
+The manual steps are CT-01 to CT-15 in the [real-Mac checklist](real-mac-checklist.md#capture-trial).
+
+## APIs chosen
+
+Bindings are the `objc2` family at 0.3.2 (`objc2` itself at 0.6), which GPUI already uses. No separate native bridge is needed. The exact versions are in `Cargo.lock`.
+
+| Capability | API | Binding | Permission |
+|---|---|---|---|
+| Mouse observation | `CGEventTapCreate`, session tap, listen-only, on its own thread. Mask: left and right down, up and dragged, and scroll | `objc2-core-graphics` | Input Monitoring, checked with `CGPreflightListenEventAccess` |
+| Window list and window under the cursor | `CGWindowListCopyWindowInfo`, front to back | `objc2-core-graphics` | None for IDs, owners and bounds; Screen Recording for titles |
+| Window screenshot | `SCShareableContent`, then `SCContentFilter(desktopIndependentWindow:)` and `SCScreenshotManager.captureImage`, with `includeChildWindows` false | `objc2-screen-capture-kit` | Screen Recording, checked with `CGPreflightScreenCaptureAccess` |
+| Target role, label and bounds | `AXUIElementCopyElementAtPosition` on the selected app only, then `AXRole`, `AXSubrole`, `AXTitle`, `AXDescription`, `AXPosition`, `AXSize` | `objc2-application-services` | Accessibility, checked with `AXIsProcessTrusted` |
+| Secure field | `AXSubrole` is `AXSecureTextField`, on the clicked element and on `AXFocusedUIElement` after an `AXFocusedUIElementChanged` notification | `objc2-application-services` | Accessibility |
+| System secure input | `IsSecureEventInputEnabled` (Carbon), polled | One `extern "C"` declaration | None |
+| Menu, sheet and dialog ownership | Find the new window in the window list, hit-test its centre, follow `AXParent` to an `AXWindow` and compare that with the selected one | `objc2-application-services` | Accessibility |
+| Active window | `NSWorkspace.frontmostApplication`, then `AXFocusedWindow` | `objc2-app-kit`, `objc2-application-services` | Accessibility for the window |
+| Permission revoked | Poll the three checks above. Also treat a disabled tap, a tap-disabled event, an accessibility `APIDisabled` error and ScreenCaptureKit error -3801 as revocation | As above | None |
+
+`AXValue` and `AXSelectedText` hold what a field contains and must never be read. Static text usually keeps its wording in `AXValue`, so it will have no label.
+
+There is no public call from a window ID to its accessibility element. The probe matches windows by exact frame and requires exactly one match. The private `_AXUIElementGetWindow` is not used.
+
+## Findings
+
+"Real Mac" means the call ran against live macOS, not a mock. Every such run was on **macOS 26.2 (25C56), Mac mini `Macmini9,1` with Apple M1, one 2560x1440 display at scale 1, on 2026-12-28**. A coding agent did the runs, so they do not complete any checklist item. The terminal had Screen Recording, but not Accessibility or Input Monitoring.
+
+Runs marked † used a temporary copy of the fixture that pressed its own buttons on a timer, and a throwaway Swift program that saved images for inspection. Neither is in the repository.
+
+| # | Finding | Status |
+|---|---|---|
+| 1 | The three permission checks return a status without showing a prompt | Real Mac |
+| 2 | Without Input Monitoring or Accessibility, a mouse-only listen tap is created but stays disabled, even after `CGEventTapEnable` | Real Mac |
+| 3 | With Input Monitoring, the tap is enabled and delivers clicks, drags and scrolls. Whether Accessibility alone is enough is also unknown | Not yet verified |
+| 4 | A 540x612 point window gives a 540x612 pixel image at scale 1. Single captures took 95 to 103 ms | Real Mac |
+| 5 | By default the image of a window includes its open sheet or menu. Capturing the sheet or menu by its own ID then returns a shrunken image of the parent, with plausible dimensions | Real Mac † |
+| 6 | With `includeChildWindows` false, the parent, sheet, menu and popup are each captured alone and correctly | Real Mac † |
+| 7 | A filter made with `initWithDisplay:includingWindows:` for the parent and one child shows exactly those two, in place. This suits evidence of a tied menu or sheet | Real Mac † |
+| 8 | `includeChildWindows` needs macOS 14.2 according to Apple's SDK header. Behaviour on 14.0 and 14.1 is unknown | Not yet verified |
+| 9 | Menus and the secure-field popup appear in the window list at layer 101. Sheets, dialogs and unrelated windows are all at layer 0, so the list alone cannot tell them apart | Real Mac † |
+| 10 | Focusing the fixture's secure field opens a "Passwords…" popup window owned by the fixture | Real Mac † |
+| 11 | `IsSecureEventInputEnabled` reports secure input turned on and off by another process | Real Mac, using a small program that turned it on for two seconds |
+| 12 | A focused secure field in the fixture turns system secure input on. It did not in the trial, but the fixture was not the active app | Not yet verified |
+| 13 | Hit-testing returns role, label and bounds, and nothing for the unlabelled control | Not yet verified |
+| 14 | Secure fields are recognised by subrole, on click and on focus | Not yet verified |
+| 15 | Following parents links a menu, context menu or sheet to its window, and does not link an unowned dialog | Not yet verified |
+| 16 | Without Accessibility, new windows are reported as "ownership undetermined" and not captured | Real Mac † |
+| 17 | Revoking each permission while running is noticed, and does not disturb system input. The Screen Recording check may keep returning its old answer until restart, which is why error -3801 is also handled | Not yet verified |
+| 18 | Scale and position are right on Retina displays and on displays with negative origins | Not yet verified |
+
+## Sandboxing
+
+**Decision: do not sandbox Demonstral.** `packaging/Info.plist` and signing need no change, because the app has no sandbox entitlement today.
+
+- **Real Mac:** the probe, signed ad hoc with `com.apple.security.app-sandbox`, could still list windows, take a window screenshot and detect secure input. It ran from a terminal that had Screen Recording. Its event tap was disabled, as it was outside the sandbox.
+- **Not yet verified:** accessibility lookup from the sandbox, because Accessibility was not granted either way. A web search summary of Apple Developer Forums threads, such as [707680](https://developer.apple.com/forums/thread/707680), says Apple's support engineers advise that sandboxed apps cannot use Accessibility on other apps, while listen-only taps are allowed. The threads themselves could not be opened to confirm this.
+
+Target labels, secure-field detection and ownership all depend on Accessibility, so the decision rests on that reported restriction. Being unsandboxed rules out the Mac App Store, which is already out of scope. It also means macOS does not confine the app's file or network access, so the local-only rules must be enforced and tested in Demonstral itself. If CT-12 shows that Accessibility works in the sandbox, reconsider.
+
+To run CT-12, first grant your terminal the permissions, then:
+
+```sh
+cargo build -p demonstral-platform --example probe
+app="$(mktemp -d)/Probe.app" && mkdir -p "$app/Contents/MacOS"
+cp target/debug/examples/probe "$app/Contents/MacOS/"
+plutil -create xml1 "$app/Contents/Info.plist"
+plutil -insert CFBundleExecutable -string probe "$app/Contents/Info.plist"
+plutil -insert CFBundleIdentifier -string io.github.owain-williams.demonstral.probe "$app/Contents/Info.plist"
+plutil -create xml1 "$app/../sandbox.plist"
+plutil -insert 'com\.apple\.security\.app-sandbox' -bool true "$app/../sandbox.plist"
+codesign --force --sign - --entitlements "$app/../sandbox.plist" "$app"
+"$app/Contents/MacOS/probe" "Fixture Controls"
+```
+
+## When something fails
+
+No fallback captures more than the user selected, or switches to another API.
+
+| Situation | What Demonstral must do |
+|---|---|
+| A permission is missing before Start | Keep Start disabled and name the permission |
+| The tap is not created, or is created but disabled (2, 3) | Keep Start disabled; suspend if already recording |
+| macOS disables the tap, or the event queue overflows | Mark the interval incomplete; suspend if the tap stays off |
+| Mouse events need a permission other than Input Monitoring (3) | Require the permission that is needed; do not record without mouse events |
+| A screenshot fails or times out | Mark that image unavailable, with the reason |
+| `includeChildWindows` is missing, on macOS 14.0 and 14.1 (8) | Mark images unavailable. The probe already refuses to capture |
+| Hit-testing finds no labelled control (13) | Store window-relative coordinates as fallback evidence and flag "secure-field check unavailable" |
+| Accessibility as a whole is unavailable, so secure fields cannot be checked (14) | Suspend; take no screenshot |
+| Secure field focused, or system secure input on (10, 12) | Suspend; discard the interaction and capture no popup |
+| Ownership of a new window is unknown, or two windows share a frame (15) | Suspend; capture nothing from it |
+| A context menu cannot be tied to its window (15) | Treat it as unknown ownership: suspend |
+| A revocation check is slow or returns an old answer (17) | Suspend on the first API error, and require an explicit Resume |
+| Scale or display position is wrong (18) | Mark the highlight or image unavailable on that display |
