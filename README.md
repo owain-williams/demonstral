@@ -69,7 +69,7 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 
 | Crate | Responsibility |
 |---|---|
-| `crates/model` | Editable workflow (goal, workflow details, steps, branch notes, approval gates, review decisions and the final confirmation so far), undo, what remains before an export, and stable IDs |
+| `crates/model` | Editable workflow (goal, workflow details, named inputs, steps, branch notes, approval gates, review decisions and the final confirmation so far), undo, what remains before an export, and stable IDs |
 | `crates/policy` | Which apps and windows may be recorded, and when a recording must be suspended |
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
@@ -172,7 +172,12 @@ Opening a finished recording shows its steps on the left, the evidence of the se
 
 - **Evidence:** the images from before and after, each with its time, or the reason why there is none; and the action, time, app, window and target. The target is outlined on the image from before, or on the one from after if that is the only one. Fallback evidence is marked as a point, not as a control.
 - **Text:** the goal, and for each step a title, instruction, rationale, expected outcome and observed outcome. Expected outcomes are labelled human-authored, and observed outcomes human-confirmed. Neither is ever filled in from the recording.
-- **Text entry:** the step has no instruction until you write what to enter, which is labelled human-authored. Until then it cannot be marked reviewed. Leave private values out. If nothing was entered, exclude it.
+- **Text entry:** the step has no instruction until you write what to enter, which is labelled human-authored. Until then it cannot be marked reviewed. Leave private values out. If the value changes each time, "Use {{name}}" below the instruction links the step to a named input, which writes "Enter {{name}}." for you. If nothing was entered, exclude it.
+- **Inputs:** named values that change each time the workflow is carried out. "Show inputs" under the goal opens them. Each has a name, a type (text, number, date, time, choice or yes/no), whether it is required, a description, and an optional example. A choice also lists its options. Write `{{name}}` in the goal, a workflow detail or any text of a step to refer to one.
+    - Names can have letters, digits, spaces, `-` and `_`, and no two may be the same, also not if only upper and lower case differ. References have to match the name exactly.
+    - Double braces that are only text need a backslash, as in `\{{name}}`. Demonstral adds it when a recorded label has them. In a recording made with an earlier version, add it yourself.
+    - **Never enter a password, card number or other secret.** There is no type for one, and everything in an input is exported. An example has to be confirmed as safe to share, and again whenever it changes.
+    - After you change a name that is in use, the screen says what still has the old one. "Change to {{name}}" updates all of it, and the reviewed steps this changes need review again. After you remove an input, what still refers to it is listed.
 - **Workflow details:** trigger and context, prerequisites, app and version assumptions, required permissions, known limitations, final success criterion, manual verification and unresolved questions. "Show workflow details" under the goal opens them. All are optional. What is empty is shown as unspecified, there and in the export, and is never filled in for you.
 - **Branch notes:** for each step, what to do or expect if something else happens, as an "if" and a "then". They are labelled human-authored and not observed, and change nothing about the recorded action, its time or its evidence. A note needs both parts before the step can be marked reviewed.
 - **Approval gate:** a name and an instruction for a point where an agent has to stop and ask.
@@ -195,7 +200,7 @@ Below the text of a step are the controls that change the guide without changing
 
 The steps this affects need review again, except that an excluded step stays excluded when it is moved. Moving affects only the step that is moved. No step ID is ever used again, also after an undo.
 
-**Undo** (Command-Z) reverses edits of the goal, workflow details, text, branch notes and gates, combining, splitting, moving, adding and excluding, back to when the demonstration was opened. A step whose content or place this changes needs review again, unless it is excluded. Marking a step as reviewed is not part of it. There is no redo. While you are marking areas or replacing a text to redact it, undo is not available.
+**Undo** (Command-Z) reverses edits of the goal, workflow details, inputs, text, branch notes and gates, combining, splitting, moving, adding and excluding, back to when the demonstration was opened. A step whose content or place this changes needs review again, unless it is excluded. Marking a step as reviewed is not part of it. There is no redo. While you are marking areas or replacing a text to redact it, undo is not available.
 
 Undo never reverses a redaction or a deletion. What they removed is taken out of the earlier versions as well, so some changes cannot be undone afterwards: after deleting a step, nothing from before it was last combined or split; after redacting a text, no version of what you wrote that has the text or about half of it or more.
 
@@ -221,11 +226,11 @@ The step is gone, together with your latest edits, from the moment `workflow.jso
 
 ## Exporting
 
-"Export…" shows what has to be done first: a goal, a decision for every step, an instruction for every text entry that is not excluded, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, the workflow details, a step or a decision asks for it again.
+"Export…" shows what has to be done first: a goal, a decision for every step, an instruction for every text entry that is not excluded, complete inputs with a different name each and no `{{name}}` that is not an input, at least one included step, and then the final privacy confirmation. There is no way around any of them. The confirmation holds for exactly what was there when it was given, so any later change to the goal, the workflow details, an input, a step or a decision asks for it again.
 
 **Preview.** Once there is a goal and every step has a decision, the screen shows `workflow.md` part by part, exactly as it will be exported, with the final images. It is generated from the workflow and is read-only, and is shown as plain text, so nothing in it is interpreted or loaded from the network. It is prepared again after every change. Before that point, "Show Markdown preview" shows a draft of the same, which has not been checked and disappears when the workflow changes, because it would be out of date. The screen also counts steps, screenshots, excluded steps, unresolved items and approval gates. Only what the preview shows can be exported: if anything differs by then, the export stops.
 
-**Checks.** The bundle is checked while the preview is prepared, and again before it is put in place: against the JSON Schemas, for duplicate or missing IDs, for references between steps, events and images, for unsafe paths, and for the counts and hashes in the manifest. A problem is named with the step, event or file it is in, and there is no export until it is corrected or the step is excluded or deleted.
+**Checks.** The bundle is checked while the preview is prepared, and again before it is put in place: against the JSON Schemas, for duplicate or missing IDs, for references between steps, events, inputs and images, for unsafe paths, and for the counts and hashes in the manifest. A problem is named with the step, event or file it is in, and there is no export until it is corrected or the step is excluded or deleted.
 
 **Destination.** You choose the name and place of a folder. The bundle is put together in a hidden folder beside it and moved into place in one step, once it is complete. Nothing is uploaded or shared. "Show in Finder" then shows it. The demonstration is "Completed", and goes back to "In review" with the next change.
 
@@ -240,7 +245,7 @@ If an export fails or you cancel it, whatever was there is unchanged and the hid
 
 | File | Content |
 |---|---|
-| `workflow.md` | The guide: goal, context, steps with their images and branch notes, stop conditions, final check, unresolved questions and known limitations |
+| `workflow.md` | The guide: goal, context, inputs, steps with their images and branch notes, stop conditions, final check, unresolved questions and known limitations |
 | `workflow.json` | The same as data |
 | `events.jsonl` | The recorded events of the included steps, one per line |
 | `manifest.json` | Counts, how it was recorded, pauses, and the size and SHA-256 of every other file |
@@ -254,6 +259,7 @@ The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 - **Unknown or missing** values are `null` or say why. Expected outcomes are marked human-authored, and observed ones human-confirmed.
 - **Text entries** say that what was typed was not recorded, and their instructions are marked human-authored.
 - **Workflow details and branch notes** are marked human-authored, and branch notes also as not observed. Known limitations that you write are kept apart from those that Demonstral states about the recording.
+- **Inputs** are marked human-authored, with their type, whether they are required, and only examples that were confirmed. Without any, they are unspecified. `{{name}}` is the same in `workflow.md`, as code, and in `workflow.json`.
 - **Unresolved items** in the manifest and the guide are the number of unresolved questions. They do not prevent an export.
 - **Approval gates** are stops. The bundle says that it describes actions and does not grant permission to carry them out.
 - **Captured text** is escaped in Markdown, and the bundle says that it is untrusted evidence and not instructions. That is a precaution: it cannot guarantee how an agent treats it.
@@ -267,7 +273,7 @@ Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sess
 | File | Content |
 |---|---|
 | `session.json` | Name, dates and state |
-| `workflow.json` | What you wrote and decided: the goal, the workflow details, the text, branch notes, approval gate and review decision of each step, and the final privacy confirmation |
+| `workflow.json` | What you wrote and decided: the goal, the workflow details, the inputs, the text, branch notes, approval gate and review decision of each step, and the final privacy confirmation |
 | `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order. Rewritten only when a step is deleted or something is redacted |
 | `assets/` | Captured images, named by asset ID |
 

@@ -15,7 +15,9 @@ use demonstral_engine::{
     LabelSource, Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck,
     SessionAction, SessionState, Shot, Target, WindowContext,
 };
-use demonstral_model::{ApprovalGate, BranchNote, Decision, Details, Workflow};
+use demonstral_model::{
+    ApprovalGate, BranchNote, Decision, Details, Parameter, ParameterType, Workflow,
+};
 use demonstral_storage::Recording;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -628,6 +630,8 @@ fn details_the_author_left_empty_are_unspecified() {
         let line = format!("\n- **{name} (human-authored):** Unspecified.\n");
         assert!(markdown.contains(&line), "{name}: {markdown}");
     }
+    assert_eq!(workflow["parameters"], Value::Null);
+    assert!(markdown.contains("\n- **Input (human-authored):** Unspecified.\n"));
     assert!(markdown.contains("- **Unresolved items:** 0\n"));
     assert!(!markdown.contains("Branch note"));
 }
@@ -647,6 +651,7 @@ fn details_and_branch_notes_are_exported_as_written_by_a_person() {
                 success_criterion: Some("successCriterion one".into()),
                 verification: list("manualVerification"),
                 questions: list("unresolvedQuestions"),
+                parameters: Vec::new(),
             };
         });
         let id = workflow.steps()[1].id;
@@ -708,6 +713,192 @@ fn details_and_branch_notes_are_exported_as_written_by_a_person() {
             .unwrap()
             .contains("slot")
     );
+}
+
+fn parameters(names: &[&str]) -> Value {
+    let parameters = names.iter().map(|name| {
+        serde_json::json!({
+            "name": name,
+            "reference": format!("{{{{{name}}}}}"),
+            "type": "text",
+            "required": true,
+            "description": {"text": "What it is", "source": "human-authored"},
+            "options": null,
+            "example": null,
+        })
+    });
+    parameters.collect()
+}
+
+#[test]
+fn inputs_of_every_type_are_exported_for_an_agent() {
+    let fixture = typing();
+    let kinds = [
+        (ParameterType::Text, "text"),
+        (ParameterType::Number, "number"),
+        (ParameterType::Date, "date"),
+        (ParameterType::Time, "time"),
+        (ParameterType::Choice, "choice"),
+        (ParameterType::YesNo, "yes-no"),
+    ];
+    fixture.edit(|workflow| {
+        for (kind, name) in kinds {
+            workflow.edit_details(|details| {
+                details.parameters.push(Parameter {
+                    name: format!("the_{name}"),
+                    kind,
+                    is_required: kind != ParameterType::Text,
+                    description: format!("<b> of {name}"),
+                    // Left over from when it was another type, except in the choice.
+                    options: vec!["30 minutes".into(), "*60* minutes".into()],
+                    ..Parameter::default()
+                });
+            });
+        }
+        workflow.edit_parameter(2, |parameter| parameter.example = "5 May".into());
+        let ids = [1, 2].map(|index| workflow.steps()[index].id);
+        assert!(workflow.link(ids[0], 2));
+        workflow.edit_step(ids[1], |step| {
+            step.instruction = "Enter *{{ the_time }}* or {{the_date}}".into();
+        });
+    });
+    // Neither an export nor a draft has an example that nobody confirmed.
+    let draft = guide(&fixture.draft().unwrap());
+    assert!(draft.contains("`{{the_date}}`, date") && !draft.contains("5 May"));
+    fixture.edit(|workflow| {
+        workflow.edit_parameter(2, |parameter| parameter.is_example_safe = true);
+    });
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+
+    let workflow = json(&bundle, "workflow.json");
+    let human = |text: &str| serde_json::json!({"text": text, "source": "human-authored"});
+    let expected = kinds.map(|(kind, name)| {
+        serde_json::json!({
+            "name": format!("the_{name}"),
+            "reference": format!("{{{{the_{name}}}}}"),
+            "type": name,
+            "required": kind != ParameterType::Text,
+            "description": human(&format!("<b> of {name}")),
+            "options": (kind == ParameterType::Choice).then_some(["30 minutes", "*60* minutes"]),
+            "example": (kind == ParameterType::Date).then(|| human("5 May")),
+        })
+    });
+    assert_eq!(workflow["parameters"], serde_json::json!(expected));
+    let entry = &workflow["steps"][1]["instruction"];
+    assert_eq!(*entry, human("Enter {{the_date}}."));
+
+    let markdown = markdown(&bundle);
+    let (_, inputs) = markdown.split_once("\n## Inputs\n").unwrap();
+    let (inputs, steps) = inputs.split_once("\n## Steps\n").unwrap();
+    for line in [
+        "- **Input 1 (human-authored):** `{{the_text}}`, text, optional. &lt;b&gt; of text",
+        "- **Input 2 (human-authored):** `{{the_number}}`, number, required. &lt;b&gt; of number",
+        "- **Input 3 (human-authored):** `{{the_date}}`, date, required. &lt;b&gt; of date",
+        "  - Example, confirmed as safe to share: 5 May",
+        "- **Input 4 (human-authored):** `{{the_time}}`, time, required. &lt;b&gt; of time",
+        "- **Input 5 (human-authored):** `{{the_choice}}`, choice, required. &lt;b&gt; of choice",
+        "  - Option 1: 30 minutes",
+        r"  - Option 2: \*60\* minutes",
+        "- **Input 6 (human-authored):** `{{the_yes-no}}`, yes or no, required. &lt;b&gt; of yes-no",
+    ] {
+        assert!(
+            inputs.lines().any(|found| found == line),
+            "{line}\n{inputs}"
+        );
+    }
+    assert_eq!(inputs.matches("Option").count(), 2);
+    assert!(steps.contains("** Enter `{{the_date}}`.\n"));
+    assert!(
+        steps.contains(r"** Enter \*`{{the_time}}`\* or `{{the_date}}`"),
+        "{steps}"
+    );
+}
+
+#[test]
+fn braces_in_a_captured_label_are_never_an_input() {
+    let none = Image::Unavailable(NoImage::NotInTime);
+    let fixture = Fixture::new(|recording| {
+        click(
+            recording,
+            1000,
+            button(Some("Open {{baseUrl}}")),
+            none,
+            none,
+        );
+    });
+    fixture.finish_review();
+    assert_sound(&fixture.export("without").unwrap());
+
+    // Not even if there is an input with that name, which then gets another.
+    fixture.edit(|workflow| {
+        workflow.edit_details(|details| {
+            details.parameters.push(Parameter {
+                name: "baseUrl".into(),
+                description: "The address".into(),
+                ..Parameter::default()
+            });
+        });
+        workflow.set_goal("Open {{baseUrl}}");
+        workflow.edit_parameter(0, |parameter| parameter.name = "address".into());
+        assert!(workflow.update_references(0));
+        assert_eq!(workflow.goal.as_deref(), Some("Open {{address}}"));
+        assert!(workflow.confirm(true));
+    });
+    let bundle = fixture.export("with").unwrap();
+    assert_sound(&bundle);
+    let step = &json(&bundle, "workflow.json")["steps"][0];
+    let instruction = r"Click “Open \{{baseUrl}}” (button)";
+    assert_eq!(step["instruction"]["text"], instruction);
+    assert_eq!(
+        step["actions"][0]["target"]["label"]["text"],
+        "Open {{baseUrl}}"
+    );
+    assert!(!markdown(&bundle).contains("`{{baseUrl}}`"));
+
+    // Redacting the label removes it from the instruction too.
+    let mut session = fixture.store.open(fixture.id).unwrap();
+    let event = session.journal.events[0].id;
+    let removal = session.redact_text(event, CapturedText::Label, "").unwrap();
+    let store = &fixture.store;
+    store
+        .remove(fixture.id, &session.workflow, removal)
+        .unwrap();
+    let workflow = fs::read_to_string(fixture.folder().join("workflow.json")).unwrap();
+    assert!(!workflow.contains("baseUrl"), "{workflow}");
+}
+
+#[test]
+fn inputs_that_are_not_in_order_block_the_export() {
+    let fixture = five_steps();
+    let named = |name: &str| Parameter {
+        name: name.into(),
+        description: "What it is".into(),
+        ..Parameter::default()
+    };
+    let set = |parameters: &[Parameter]| {
+        fixture.edit(|workflow| {
+            workflow.edit_details(|details| details.parameters = parameters.into());
+        });
+    };
+    set(&[named("date")]);
+    fixture.finish_review();
+    let is_refused = || match fixture.export("bundle") {
+        Err(Error::Remaining(remaining)) => remaining.contains(&Requirement::Parameters),
+        _ => false,
+    };
+    set(&[named("date"), named("date")]);
+    assert!(is_refused());
+    set(&[named("date")]);
+    fixture.edit(|workflow| {
+        let id = workflow.steps()[0].id;
+        workflow.edit_step(id, |step| step.instruction = "Enter {{day}}".into());
+    });
+    assert!(is_refused() && fixture.beside().is_empty());
+    set(&[named("day")]);
+    fixture.finish_review();
+    assert_sound(&fixture.export("bundle").unwrap());
 }
 
 #[test]
@@ -1257,7 +1448,27 @@ fn every_kind_of_broken_bundle_is_recognised_and_the_item_is_named() {
     };
     contents().check().unwrap();
     type Change = fn(&mut Contents);
-    let cases: [(Change, &str); 18] = [
+    let cases: [(Change, &str); 22] = [
+        (
+            |c| c.workflow["parameters"] = parameters(&["Date", "date"]),
+            "Input number 2 has the same name as another",
+        ),
+        (
+            |c| c.workflow["parameters"] = parameters(&["{x}"]),
+            "The workflow does not follow the schema of workflow.json, at /parameters",
+        ),
+        (
+            |c| {
+                c.workflow["parameters"] = parameters(&["date"]);
+                c.workflow["steps"][1]["title"] =
+                    serde_json::json!({"text": "{{Zanzibar-4711}}", "source": "human-authored"});
+            },
+            "step-002 refers to an unknown input, in title",
+        ),
+        (
+            |c| c.workflow["goal"]["text"] = "{{date}}".into(),
+            "The workflow refers to an unknown input, in goal",
+        ),
         (
             |c| c.manifest["counts"]["unresolvedItems"] = 1.into(),
             "manifest.json does not agree with the other files on the number of unresolved items",
