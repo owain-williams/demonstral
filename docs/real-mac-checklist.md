@@ -41,6 +41,42 @@ Sessions are kept in `~/Library/Application Support/Demonstral/Sessions`.
 | LB-06 | After putting `{` in one session's `session.json`, that session is explained and the others still open | not yet verified | | | | |
 | LB-07 | VoiceOver reads the list, buttons, text fields and the delete prompt | not yet verified | | | | |
 
+## Fixture app
+
+Build and launch with `./scripts/fixture`. The controls are described in [`fixture/README.md`](../fixture/README.md).
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| FX-01 | Four windows open without overlapping, and no text field has focus | not yet verified | | | | |
+| FX-02 | Every control in Fixture Controls behaves as its table describes | not yet verified | | | | |
+| FX-03 | "Open unrelated window" opens a new window on every click | not yet verified | | | | |
+| FX-04 | The list scrolls both ways, and the card can be dragged | not yet verified | | | | |
+| FX-05 | Fixture Motion keeps moving, including while a menu is open | not yet verified | | | | |
+| FX-06 | The appointment flow runs from choices to "Demo finished" | not yet verified | | | | |
+| FX-07 | Accessibility Inspector finds no label on the "Mystery" box, and finds one on Approve | not yet verified | | | | |
+
+## Capture trial
+
+Start the fixture with `./scripts/fixture`, then follow [How to run the probe](capture-trial.md#how-to-run-the-probe). "Probe" means `cargo run -p demonstral-platform --example probe --`. After each run, copy what you learn into the findings table in that document.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| CT-01 | With all three permissions off, the probe names each as MISSING, takes no screenshot, prints no target and exits with an error | not yet verified | | | | |
+| CT-02 | With only Input Monitoring on, "listen-only tap enabled" appears and clicks in the window are printed. Repeat with only Accessibility on, and note which permission is enough | not yet verified | | | | |
+| CT-03 | With all three on, clicking Approve prints `AXButton`, the label "Approve", its bounds and a screenshot size | not yet verified | | | | |
+| CT-04 | Clicking the "Mystery" box prints no label for it, and does not name another control | not yet verified | | | | |
+| CT-05 | Double-click, right-click and scroll print the right count, button and direction, and "window in event" agrees | not yet verified | | | | |
+| CT-06 | With Fixture Canvas selected, dragging the card prints a start, an end and a number of drag events | not yet verified | | | | |
+| CT-07 | Clicking Passcode, or reaching it with Tab, prints "secure field" with no label and no screenshot, including of any popup that opens. System secure input turns on, then off after "Leave text field" | not yet verified | | | | |
+| CT-08 | The Colour menu, the Click pad context menu and the sheet are each "tied to the selected window". Note whether each gets a screenshot or it is withheld because focus could not be read | not yet verified | | | | |
+| CT-09 | The dialog and the unrelated window are never "tied"; both are "not captured" | not yet verified | | | | |
+| CT-10 | Clicks in other windows and apps are only counted, and switching app prints no app name or title | not yet verified | | | | |
+| CT-11 | While the probe runs, turn off Accessibility, Input Monitoring and Screen Recording in separate runs. Each time the probe stops with a reason within a second (for Screen Recording, at the latest when you next click Approve), and the mouse and keyboard keep working | not yet verified | | | | |
+| CT-12 | With Accessibility on, the sandboxed probe reports whether it can find a target | not yet verified | | | | |
+| CT-13 | On a Retina display, screenshot pixels are twice the size in points | not yet verified | | | | |
+| CT-14 | On a display left of or above the main one, window points and target bounds are still correct | not yet verified | | | | |
+| CT-15 | CT-02, CT-03, CT-07 and CT-08 give the same results on macOS 14 | not yet verified | | | | |
+
 ## Notes
 
 None yet.

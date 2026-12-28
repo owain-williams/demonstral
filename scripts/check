@@ -10,5 +10,6 @@ step cargo fmt --all --check
 step cargo clippy --workspace --all-targets --locked -- -D warnings
 step cargo test --workspace --locked
 step ./scripts/bundle --debug
+step ./scripts/fixture --build-only
 
 printf '\nAll checks passed.\n'
