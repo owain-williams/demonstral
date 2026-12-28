@@ -80,7 +80,7 @@ pub fn facts(event: &Event) -> Vec<Fact> {
                 Some(bounds) => Fact::trace_data(
                     "Position",
                     format!(
-                        "{:.0} × {:.0} points at {:.0}, {:.0} in the window",
+                        "{:.0} × {:.0} points at {:.0}, {:.0} from the window's top left",
                         bounds.width, bounds.height, bounds.x, bounds.y
                     ),
                 ),
@@ -95,7 +95,7 @@ pub fn facts(event: &Event) -> Vec<Fact> {
             facts.push(Fact::text("Target", "Could not be identified"));
             facts.push(Fact::trace_data(
                 "Position",
-                format!("Point {:.0}, {:.0} in the window", at.x, at.y),
+                format!("Point {:.0}, {:.0} from the window's top left", at.x, at.y),
             ));
             facts.push(Fact::text(
                 "Source",
@@ -254,6 +254,7 @@ mod tests {
                 origin: ScreenPoint { x: -1440., y: 25. },
                 scale: 2.,
             },
+            window: Some(ScreenPoint { x: -1440., y: 25. }),
         }
     }
 
@@ -305,7 +306,7 @@ mod tests {
             trace_data(control(Some(bounds))),
             [
                 time.clone(),
-                position("80 × 32 points at 60, 120 in the window")
+                position("80 × 32 points at 60, 120 from the window's top left")
             ]
         );
         assert_eq!(trace_data(control(None)), std::slice::from_ref(&time));
@@ -315,7 +316,7 @@ mod tests {
         };
         assert_eq!(
             trace_data(fallback),
-            [time, position("Point 12, 40 in the window")]
+            [time, position("Point 12, 40 from the window's top left")]
         );
     }
 

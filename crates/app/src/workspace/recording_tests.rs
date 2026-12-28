@@ -622,6 +622,7 @@ fn a_click_becomes_one_saved_step(cx: &mut TestAppContext) {
                 origin: ScreenPoint { x: 1., y: 50. },
                 scale: 2.,
             },
+            window: Some(ScreenPoint { x: 1., y: 50. }),
         })
     };
     let expected = Click {

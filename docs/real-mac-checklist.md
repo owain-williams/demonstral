@@ -86,7 +86,7 @@ Start the fixture with `./scripts/fixture`, choose Fixture Controls and start re
 |---|---|---|---|---|---|---|
 | AS-01 | Clicking another app's window suspends, and so does another Fixture window. Clicking back in Fixture Controls resumes without pressing anything, and the panel shows both changes | not yet verified | | | | |
 | AS-02 | Recording stays on while Fixture Controls is used normally: moving and resizing it, clicking its buttons, typing in Note, and hovering | not yet verified | | | | |
-| AS-03 | The Colour menu, the Click pad context menu, a menu in the menu bar and the sheet each suspend while open and resume when closed | not yet verified | | | | |
+| AS-03 | A menu in the menu bar suspends while open and recording resumes when it is closed. The Colour menu, the Click pad context menu and the sheet do not suspend (MS-01) | not yet verified | | | | |
 | AS-04 | "Open dialog" and "Open unrelated window" suspend until Fixture Controls is active again. Note what happens while the new window still overlaps it | not yet verified | | | | |
 | AS-05 | Clicking Passcode, or reaching it with Tab, suspends and names a password field or secure keyboard entry. Resume is refused with the reason while it has focus. "Leave text field" does not resume; pressing Resume then does | not yet verified | | | | |
 | AS-06 | With Secure Keyboard Entry turned on in Terminal's menu, recording suspends when Terminal becomes active. Returning does not resume, and Resume works once secure entry is off | not yet verified | | | | |
@@ -136,6 +136,29 @@ Record Fixture Controls as under Clicks, and wait 3 seconds after each click unl
 | SS-09 | On a Retina display, on one at scale 1, and on one left of or above the main one, the scale and origin in `journal.jsonl` match the display, and a target's bounds times the scale give its place in the image | not yet verified | | | | |
 | SS-10 | The mouse and the recorded app stay smooth with a window that fills a large display. Note any image that is unavailable because others were being saved | not yet verified | | | | |
 
+## Menus, sheets and dialogs
+
+Record Fixture Controls as under Clicks, and wait 3 seconds after each click unless the item says otherwise.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| MS-01 | Opening the Colour menu, the Click pad context menu and the sheet each keep the panel at "Recording". If one suspends, note which, and whether it goes on by itself | not yet verified | | | | |
+| MS-02 | Clicking Colour, waiting 3 seconds and clicking Green gives two steps: the pop-up button, not a menu item, and then "Green" as a menu item. The first has an image from after with the open menu | not yet verified | | | | |
+| MS-03 | Clicking an item of the Click pad's context menu gives one step for that item. Note if the moment is marked incomplete instead | not yet verified | | | | |
+| MS-04 | Clicking Open sheet, waiting 3 seconds and clicking Accept gives two steps. The sheet is in the first's image from after and the second's from before, and gone in the second's from after | not yet verified | | | | |
+| MS-05 | Clicking an empty part of the sheet gives a fallback point and "Secure-field check unavailable" | not yet verified | | | | |
+| MS-06 | With another app's window, showing made-up text, behind the part of an open menu that extends beyond Fixture Controls, no image shows that window or the desktop, also not through the menu. The part that nothing covers is transparent | not yet verified | | | | |
+| MS-07 | With Fixture Controls near the bottom or left edge of the display so that a menu extends beyond it, a target's bounds plus `window`, minus `mapping.origin`, times the scale give its place in the image. Repeat on a Retina display and on one left of or above the main one | not yet verified | | | | |
+| MS-08 | "Open dialog", "Open unrelated window" and a menu in the menu bar each suspend, and nothing of them is in `journal.jsonl` or `assets` | not yet verified | | | | |
+| MS-09 | A macOS password or Touch ID prompt suspends, also when it appears as a sheet, and nothing of it is stored. Do not enter a real password | not yet verified | | | | |
+| MS-10 | "Save note" with an empty Note gives an image from after with the error, saved as a file of its own | not yet verified | | | | |
+| MS-11 | In a browser, a pop-up menu on a local test page, a context menu, a page's alert and a file chooser each either are recorded with nothing unrelated or suspend. Note which | not yet verified | | | | |
+| MS-12 | A menu with submenus and a menu opened inside a sheet, in an app that has them, are recorded | not yet verified | | | | |
+| MS-13 | With Fixture Controls across two displays of different scales, a menu on the other one gives no image, with the reason, or a correct one | not yet verified | | | | |
+| MS-14 | Recording stays responsive with a menu open for 20 seconds, and nothing is added to `assets` in that time | not yet verified | | | | |
+| MS-15 | Clicking Colour and then Green as quickly as possible, ten times, gives a step for each click or a "Recording incomplete" message; none is lost without one, and none names a control behind the menu | not yet verified | | | | |
+| MS-16 | With the sheet, a long menu and a large sheet in another app, recording does not suspend because the lookups take too long or find nothing at an edge, and the recorded app stays smooth | not yet verified | | | | |
+
 ## Review
 
 Record a few clicks in Fixture Controls as under Screenshots, press Stop and review the result.
@@ -153,6 +176,7 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and rev
 | RV-09 | Text fields wrap, and accept accented characters, dictation and an input method such as Japanese in the middle of wrapped text | not yet verified | | | | |
 | RV-10 | After `chmod 500` on the session's folder, an edit says that it is not saved, and leaving asks first. "Try again" works after `chmod 700` | not yet verified | | | | |
 | RV-11 | Everything works using only the keyboard, with visible focus that is scrolled into view, and VoiceOver reads steps with their decision, images, details and fields | not yet verified | | | | |
+| RV-12 | With Fixture Controls near the left or bottom edge of the display so that the Colour menu extends beyond it, clicking Green gives a step whose outline is exactly around Green in the image from before | not yet verified | | | | |
 
 ## Fixture app
 

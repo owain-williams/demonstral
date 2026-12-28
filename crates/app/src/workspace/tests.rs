@@ -239,6 +239,7 @@ fn record_synthetic_steps(recording: &mut Recording) {
                 origin: ScreenPoint { x: -900., y: 42. },
                 scale: 2.,
             },
+            window: ScreenPoint { x: -900., y: 42. },
             pixels,
         };
         Screenshot {
@@ -249,6 +250,7 @@ fn record_synthetic_steps(recording: &mut Recording) {
             width: shot.width,
             height: shot.height,
             mapping: shot.mapping,
+            window: Some(shot.window),
         }
     };
     let window = WindowContext {
@@ -385,6 +387,7 @@ fn renders_in_light_and_dark() {
                     origin: ScreenPoint { x: 12., y: 42. },
                     scale: 2.,
                 },
+                window: Some(ScreenPoint { x: 12., y: 42. }),
             }),
         }));
         recording.append(4200, action, vec![]).unwrap();

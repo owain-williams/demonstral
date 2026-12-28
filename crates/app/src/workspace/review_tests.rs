@@ -144,6 +144,7 @@ fn screenshot(
         width,
         height,
         mapping: Mapping { origin, scale },
+        window: origin,
         pixels: [shows, 200, 220, 255].repeat((width * height) as usize),
     };
     Screenshot {
@@ -154,6 +155,7 @@ fn screenshot(
         width,
         height,
         mapping: shot.mapping,
+        window: Some(shot.window),
     }
 }
 

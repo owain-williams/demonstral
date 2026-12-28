@@ -63,6 +63,22 @@ pub struct Screenshot {
     pub width: u32,
     pub height: u32,
     pub mapping: Mapping,
+    /// Where the top left corner of the window was. The image begins further left or higher if
+    /// a menu, sheet or dialog extends beyond the window there. Absent in recordings from before
+    /// those were included: the image then begins at the window.
+    #[serde(default)]
+    pub window: Option<ScreenPoint>,
+}
+
+impl Screenshot {
+    /// The pixel at a place given relative to the window, as targets are.
+    pub fn pixel_at(&self, place: Point) -> (f64, f64) {
+        let window = self.window.unwrap_or(self.mapping.origin);
+        self.mapping.to_pixel(ScreenPoint {
+            x: window.x + place.x,
+            y: window.y + place.y,
+        })
+    }
 }
 
 /// Part of an image, in pixels from its top left corner.
@@ -75,11 +91,17 @@ pub struct PixelArea {
 }
 
 impl Screenshot {
-    /// Where something in the window is in the image. Leaves out what falls outside the image,
-    /// and is `None` if nothing is left.
+    /// Where a target is in the image. Leaves out what falls outside the image, and is `None` if
+    /// nothing is left.
     pub fn area_of(&self, bounds: Bounds) -> Option<PixelArea> {
-        let (left, top) = self.pixel(bounds.x, bounds.y);
-        let (right, bottom) = self.pixel(bounds.x + bounds.width, bounds.y + bounds.height);
+        let (left, top) = self.pixel_at(Point {
+            x: bounds.x,
+            y: bounds.y,
+        });
+        let (right, bottom) = self.pixel_at(Point {
+            x: bounds.x + bounds.width,
+            y: bounds.y + bounds.height,
+        });
         let (x, y) = (left.max(0.0), top.max(0.0));
         let width = right.min(self.width.into()) - x;
         let height = bottom.min(self.height.into()) - y;
@@ -91,21 +113,12 @@ impl Screenshot {
         })
     }
 
-    /// Where a point in the window is in the image, as x and y. `None` if it is outside.
+    /// Where a clicked point is in the image, as x and y. `None` if it is outside.
     pub fn pixel_of(&self, at: Point) -> Option<(f64, f64)> {
-        let (x, y) = self.pixel(at.x, at.y);
+        let (x, y) = self.pixel_at(at);
         let is_inside =
             (0.0..=self.width.into()).contains(&x) && (0.0..=self.height.into()).contains(&y);
         is_inside.then_some((x, y))
-    }
-
-    /// The image starts at the top left of the window, which is what targets are relative to.
-    fn pixel(&self, x: f64, y: f64) -> (f64, f64) {
-        let origin = self.mapping.origin;
-        self.mapping.to_pixel(ScreenPoint {
-            x: origin.x + x,
-            y: origin.y + y,
-        })
     }
 }
 
@@ -113,7 +126,8 @@ impl Screenshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Scope {
-    /// A single window. The number means nothing once the window has closed.
+    /// A single window, with the open menus, sheets and dialogs that are tied to it. Anywhere
+    /// else is blank. The number means nothing once the window has closed.
     Window(u32),
 }
 
@@ -159,8 +173,88 @@ pub struct Shot {
     pub width: u32,
     pub height: u32,
     pub mapping: Mapping,
+    /// Where the top left corner of the window was, wherever the image begins.
+    pub window: ScreenPoint,
     /// RGBA, 8 bits each, in sRGB, row by row without padding. Alpha is not premultiplied.
     pub pixels: Vec<u8>,
+}
+
+impl Shot {
+    /// Puts shots of a window and of what is in front of it into one image, each where it was on
+    /// screen. `front` is back to front. What none of them covers stays blank. `None` if their
+    /// scales differ, or if the result would be too large to be real.
+    pub fn with_in_front(self, front: &[Self]) -> Option<Self> {
+        if front.is_empty() {
+            return Some(self);
+        }
+        let scale = self.mapping.scale;
+        let parts = || std::iter::once(&self).chain(front);
+        if parts().any(|part| part.mapping.scale != scale) {
+            return None;
+        }
+        let origin = parts().fold(self.mapping.origin, |origin, part| ScreenPoint {
+            x: origin.x.min(part.mapping.origin.x),
+            y: origin.y.min(part.mapping.origin.y),
+        });
+        let mapping = Mapping { origin, scale };
+        // In whole pixels from the corner of the image.
+        let place = |part: &Self| {
+            let (x, y) = mapping.to_pixel(part.mapping.origin);
+            (x.round() as usize, y.round() as usize)
+        };
+        let (mut width, mut height) = (0, 0);
+        for part in parts() {
+            let (x, y) = place(part);
+            width = width.max(x.checked_add(part.width as usize)?);
+            height = height.max(y.checked_add(part.height as usize)?);
+        }
+        if width.checked_mul(height)? > MOST_PIXELS {
+            return None;
+        }
+        let mut pixels = vec![0; width * height * 4];
+        for part in parts() {
+            let (x, y) = place(part);
+            let rows = part.pixels.chunks_exact(part.width as usize * 4);
+            for (row, source) in rows.enumerate() {
+                let start = ((y + row) * width + x) * 4;
+                let target = &mut pixels[start..start + source.len()];
+                let source = source.as_chunks::<4>().0;
+                for (below, above) in target.as_chunks_mut::<4>().0.iter_mut().zip(source) {
+                    *below = over(*above, *below);
+                }
+            }
+        }
+        Some(Self {
+            scope: self.scope,
+            width: width.try_into().ok()?,
+            height: height.try_into().ok()?,
+            mapping,
+            window: self.window,
+            pixels,
+        })
+    }
+}
+
+/// More than several of the largest displays together.
+const MOST_PIXELS: usize = 100_000_000;
+
+/// One pixel seen through another. Neither is premultiplied.
+fn over(above: [u8; 4], below: [u8; 4]) -> [u8; 4] {
+    let (a, b) = (u32::from(above[3]), u32::from(below[3]));
+    if a == 255 || b == 0 {
+        return above;
+    }
+    if a == 0 {
+        return below;
+    }
+    // In 255ths of 255ths.
+    let (a, b) = (a * 255, b * (255 - a));
+    let alpha = a + b;
+    let mix = |index: usize| {
+        let sum = u32::from(above[index]) * a + u32::from(below[index]) * b;
+        ((sum + alpha / 2) / alpha) as u8
+    };
+    [mix(0), mix(1), mix(2), ((alpha + 127) / 255) as u8]
 }
 
 /// Leaves out the pixels, so that they cannot end up in a log.
@@ -189,6 +283,7 @@ impl Frame {
             width: self.shot.width,
             height: self.shot.height,
             mapping: self.shot.mapping,
+            window: Some(self.shot.window),
         }
     }
 }
@@ -243,6 +338,7 @@ mod tests {
                         origin: ScreenPoint { x, y },
                         scale,
                     },
+                    window: Some(ScreenPoint { x, y }),
                 };
                 let area = |x, y, width, height| {
                     screenshot.area_of(Bounds {
@@ -287,6 +383,7 @@ mod tests {
                 origin: ScreenPoint { x: -400.0, y: 25.0 },
                 scale: 2.0,
             },
+            window: Some(ScreenPoint { x: -380.0, y: 25.0 }),
         };
         let image = Image::DidNotSettle(screenshot);
         let json = serde_json::to_value(image).unwrap();
@@ -298,9 +395,120 @@ mod tests {
             "width": 800,
             "height": 600,
             "mapping": {"origin": {"x": -400.0, "y": 25.0}, "scale": 2.0},
+            "window": {"x": -380.0, "y": 25.0},
         }});
         assert_eq!(json, expected);
         assert_eq!(serde_json::from_value::<Image>(json).unwrap(), image);
+    }
+
+    /// A shot of one colour at a place on screen.
+    fn part((x, y): (f64, f64), (width, height): (u32, u32), colour: [u8; 4]) -> Shot {
+        let origin = ScreenPoint { x, y };
+        Shot {
+            scope: Scope::Window(1),
+            width,
+            height,
+            mapping: Mapping { origin, scale: 2.0 },
+            window: origin,
+            pixels: colour.repeat((width * height) as usize),
+        }
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const BLANK: [u8; 4] = [0; 4];
+
+    #[test]
+    fn a_menu_beyond_the_window_leaves_the_rest_blank() {
+        // On a display left of the main one. The menu begins one point left of the window and
+        // one point below its top, and ends below it.
+        let window = part((-100.0, 50.0), (4, 4), RED);
+        let menu = part((-101.0, 51.0), (4, 4), BLUE);
+        let shot = window.clone().with_in_front(&[menu]).unwrap();
+        let (r, b, o) = (RED, BLUE, BLANK);
+        let expected = [
+            [o, o, r, r, r, r],
+            [o, o, r, r, r, r],
+            [b, b, b, b, r, r],
+            [b, b, b, b, r, r],
+            [b, b, b, b, o, o],
+            [b, b, b, b, o, o],
+        ];
+        assert_eq!((shot.width, shot.height), (6, 6));
+        assert_eq!(shot.pixels, expected.concat().concat());
+        assert_eq!(shot.mapping.origin, ScreenPoint { x: -101.0, y: 50.0 });
+
+        // Places relative to the window are still found, also outside it.
+        let frame = Frame {
+            shot,
+            taken_from_ms: 0,
+            taken_until_ms: 0,
+        };
+        let mut screenshot = frame.screenshot(AssetId(1));
+        let pixel = |screenshot: &Screenshot, x, y| screenshot.pixel_at(Point { x, y });
+        assert_eq!(pixel(&screenshot, 0.0, 0.0), (2.0, 0.0));
+        assert_eq!(pixel(&screenshot, -1.0, 2.0), (0.0, 4.0));
+        // So is a menu item left of the window and below it.
+        let item = Bounds {
+            x: -1.0,
+            y: 2.0,
+            width: 2.0,
+            height: 1.0,
+        };
+        let expected = PixelArea {
+            x: 0.0,
+            y: 4.0,
+            width: 4.0,
+            height: 2.0,
+        };
+        assert_eq!(screenshot.area_of(item), Some(expected));
+        assert_eq!(
+            screenshot.pixel_of(Point { x: -1.0, y: 2.0 }),
+            Some((0.0, 4.0))
+        );
+        // An older recording, where images begin at the window.
+        screenshot.window = None;
+        assert_eq!(pixel(&screenshot, 1.0, 2.0), (2.0, 4.0));
+
+        // Without anything in front, nothing changes.
+        assert_eq!(window.clone().with_in_front(&[]), Some(window));
+    }
+
+    #[test]
+    fn what_is_in_front_is_seen_in_front() {
+        let window = part((0.0, 0.0), (1, 1), RED);
+        let see_through = part((0.0, 0.0), (1, 1), [0, 0, 255, 51]);
+        let sheet = part((0.0, 0.0), (1, 1), BLUE);
+        let seen = |front: &[Shot]| window.clone().with_in_front(front).unwrap().pixels;
+        assert_eq!(seen(&[see_through.clone(), sheet.clone()]), BLUE);
+        assert_eq!(seen(std::slice::from_ref(&see_through)), [204, 0, 51, 255]);
+        // A rounded corner of a window stays see-through where nothing is behind it.
+        assert_eq!(over([9, 9, 9, 0], BLANK)[3], 0);
+        assert_eq!(over([0, 0, 255, 128], [255, 0, 0, 128]), [85, 0, 170, 192]);
+    }
+
+    #[test]
+    fn parts_that_do_not_fit_together_give_no_image() {
+        let window = part((0.0, 0.0), (1, 1), RED);
+        let mut other_scale = part((0.0, 0.0), (1, 1), BLUE);
+        other_scale.mapping.scale = 1.0;
+        assert_eq!(window.clone().with_in_front(&[other_scale]), None);
+        let far_away = part((1e9, 1e9), (1, 1), BLUE);
+        assert_eq!(window.with_in_front(&[far_away]), None);
+    }
+
+    #[test]
+    fn an_opened_menu_or_sheet_or_a_changed_message_is_another_image() {
+        let window = part((0.0, 0.0), (4, 4), RED);
+        let shown = |at, size, colour| window.clone().with_in_front(&[part(at, size, colour)]);
+        // Within the window, beyond it, and a single pixel that is hardly different.
+        for changed in [
+            shown((0.0, 0.0), (2, 2), BLUE),
+            shown((1.0, 1.0), (4, 4), BLUE),
+            shown((0.0, 0.0), (1, 1), [254, 0, 0, 255]),
+        ] {
+            assert_ne!(changed.unwrap(), window);
+        }
     }
 
     #[test]
@@ -313,6 +521,7 @@ mod tests {
                 origin: ScreenPoint { x: 0.0, y: 0.0 },
                 scale: 1.0,
             },
+            window: ScreenPoint { x: 0.0, y: 0.0 },
             pixels: vec![201, 202, 203, 204],
         };
         assert_eq!(format!("{shot:?}"), "Shot(1 x 1)");

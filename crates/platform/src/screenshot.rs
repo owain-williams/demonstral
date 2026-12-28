@@ -1,10 +1,12 @@
-//! Screenshots of a single window. Needs the Screen Recording permission.
+//! Screenshots of a single window, with the menus, sheets and dialogs that are tied to it.
+//! macOS is asked for each of them alone, never for an area of the screen, so no image can
+//! contain anything else. Needs the Screen Recording permission.
 //!
 //! This is the only code in the app that reads pixels.
 
 use std::{
     sync::mpsc::{SyncSender, sync_channel},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use block2::RcBlock;
@@ -25,7 +27,7 @@ use objc2_screen_capture_kit::{
     SCStreamErrorCode, SCStreamErrorDomain,
 };
 
-use crate::on_screen_windows;
+use crate::{Guard, Window};
 
 /// Longest wait for macOS.
 const TIMEOUT: Duration = Duration::from_secs(1);
@@ -35,7 +37,7 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 pub enum NoShot {
     /// macOS refused for lack of Screen Recording, whatever the permission check says.
     Refused,
-    /// This macOS cannot leave out sheets, menus and other child windows.
+    /// This macOS adds child windows to an image by itself, before anything has checked them.
     SystemTooOld,
     Failed(String),
 }
@@ -48,88 +50,110 @@ impl NoShot {
 
 type Taken = Result<Shot, NoShot>;
 
-/// Takes screenshots of one window, without anything in front of it, any sheet, menu or other
-/// child window, the pointer or a shadow. Create it only once the user has started recording.
-pub struct Camera {
-    id: u32,
-    pid: i32,
-}
+/// Takes screenshots of one window and what is tied to it, without any other window, the
+/// pointer or a shadow. Create it only once the user has started recording.
+pub struct Camera(Guard);
 
 impl Camera {
     pub fn new(id: u32, pid: i32) -> Self {
-        Self { id, pid }
+        Self(Guard::new(id, pid))
     }
 
     /// Takes one now. Waits for macOS, so call it away from the UI thread.
-    pub fn take(&self) -> Taken {
+    pub fn take(&mut self) -> Taken {
         autoreleasepool(|_| {
             // Before asking for anything.
             configuration(1, 1)?;
-            let frame = self.frame()?;
-            let shot = self.capture(frame)?;
-            // Otherwise it is not certain where on screen the image was.
-            if self.frame()? != frame {
-                return Err(NoShot::failed("the window moved meanwhile"));
+            let windows = self.in_view()?;
+            let mut shots = capture(&windows)?.into_iter();
+            // Otherwise it is not certain where on screen the image was, or that everything in
+            // it was tied to the window.
+            let places = |windows: &[Window]| -> Vec<_> {
+                windows
+                    .iter()
+                    .map(|window| (window.id, window.frame))
+                    .collect()
+            };
+            if places(&self.in_view()?) != places(&windows) {
+                return Err(NoShot::failed("the window changed meanwhile"));
             }
-            Ok(shot)
+            let window = shots.next().ok_or_else(|| NoShot::failed("no image"))?;
+            window
+                .with_in_front(shots.as_slice())
+                .ok_or_else(|| NoShot::failed("the images do not fit together"))
         })
     }
 
-    /// Where the window is now, in the coordinates that mouse events use.
-    fn frame(&self) -> Result<CGRect, NoShot> {
-        on_screen_windows()
-            .into_iter()
-            .find(|window| (window.id, window.pid) == (self.id, self.pid))
-            .map(|window| window.frame)
-            .ok_or_else(|| NoShot::failed("the window is not on screen"))
+    /// The window and what is tied to it, back to front.
+    fn in_view(&mut self) -> Result<Vec<Window>, NoShot> {
+        self.0
+            .in_view()
+            .ok_or_else(|| NoShot::failed("the window is not on screen, or not certainly alone"))
     }
+}
 
-    fn capture(&self, frame: CGRect) -> Taken {
-        let (id, pid) = (self.id, self.pid);
-        let (finish, taken) = sync_channel(1);
-        let listed = move |content: *mut SCShareableContent, error: *mut NSError| {
+/// Takes one image of each window, in the same order. The scope of each is the first.
+fn capture(windows: &[Window]) -> Result<Vec<Shot>, NoShot> {
+    let scope = Scope::Window(windows.first().map_or(0, |window| window.id));
+    let deadline = Instant::now() + TIMEOUT;
+    let count = windows.len();
+    // Room for every image and every failure, so that macOS never waits.
+    let (finish, taken) = sync_channel(count * 2 + 1);
+    let asked = windows.to_vec();
+    let listed = move |content: *mut SCShareableContent, error: *mut NSError| {
+        for (index, window) in asked.iter().enumerate() {
             // SAFETY: macOS passes valid objects or null.
             let started = unsafe {
                 match content.as_ref() {
-                    Some(content) => start(content, id, pid, frame, finish.clone()),
+                    Some(content) => start(content, window, scope, index, finish.clone()),
                     None => Err(error.as_ref().into()),
                 }
             };
             if let Err(problem) = started {
-                let _ = finish.try_send(Err(problem));
+                let _ = finish.try_send((index, Err(problem)));
             }
-        };
-        // SAFETY: the block matches the expected signature.
-        unsafe {
-            SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-                true,
-                true,
-                &RcBlock::new(listed),
-            );
         }
-        // One that comes later is dropped.
-        taken
-            .recv_timeout(TIMEOUT)
-            .unwrap_or_else(|_| Err(NoShot::failed("no reply in time")))
+    };
+    // SAFETY: the block matches the expected signature.
+    unsafe {
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+            true,
+            true,
+            &RcBlock::new(listed),
+        );
     }
+    let mut shots: Vec<Option<Shot>> = vec![None; count];
+    for _ in 0..count {
+        // One that comes later is dropped.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (index, shot) = taken
+            .recv_timeout(left)
+            .map_err(|_| NoShot::failed("no reply in time"))?;
+        shots[index] = Some(shot?);
+    }
+    shots
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or_else(|| NoShot::failed("an image is missing"))
 }
 
-/// Asks for the image of one of the windows listed.
+/// Asks for the image of one of the windows listed. The answer comes with `index`.
 fn start(
     content: &SCShareableContent,
-    id: u32,
-    pid: i32,
-    frame: CGRect,
-    finish: SyncSender<Taken>,
+    wanted: &Window,
+    scope: Scope,
+    index: usize,
+    finish: SyncSender<(usize, Taken)>,
 ) -> Result<(), NoShot> {
+    let frame = wanted.frame;
     // SAFETY: plain property access.
     let window = unsafe { content.windows() }
         .iter()
         .find(|window| unsafe {
-            window.windowID() == id
+            window.windowID() == wanted.id
                 && window
                     .owningApplication()
-                    .is_some_and(|app| app.processID() == pid)
+                    .is_some_and(|app| app.processID() == wanted.pid)
         })
         .ok_or_else(|| NoShot::failed("the window is no longer available"))?;
     // SAFETY: this filter shows a single window, wherever it is and whatever covers it.
@@ -158,12 +182,12 @@ fn start(
                 if (CGImage::width(Some(image)), CGImage::height(Some(image)))
                     == (width, height) =>
             {
-                shot(image, Scope::Window(id), mapping)
+                shot(image, scope, mapping)
             }
             Some(_) => Err(NoShot::failed("the image has the wrong size")),
             None => Err(unsafe { error.as_ref() }.into()),
         };
-        let _ = finish.try_send(taken);
+        let _ = finish.try_send((index, taken));
     };
     // SAFETY: the block matches the expected signature.
     unsafe {
@@ -176,7 +200,7 @@ fn start(
     Ok(())
 }
 
-/// An image of the window itself and nothing else.
+/// An image of one window itself and nothing else.
 fn configuration(width: usize, height: usize) -> Result<Retained<SCStreamConfiguration>, NoShot> {
     // SAFETY: plain property access.
     unsafe {
@@ -238,6 +262,7 @@ fn shot(image: &CGImage, scope: Scope, mapping: Mapping) -> Taken {
         scope,
         width: width.try_into().map_err(|_| failed())?,
         height: height.try_into().map_err(|_| failed())?,
+        window: mapping.origin,
         mapping,
         pixels,
     })
@@ -344,7 +369,7 @@ mod tests {
 
     #[test]
     fn a_window_that_does_not_exist_gives_no_screenshot() {
-        let camera = Camera::new(1, std::process::id() as i32);
+        let mut camera = Camera::new(1, std::process::id() as i32);
         assert!(camera.take().is_err());
     }
 }

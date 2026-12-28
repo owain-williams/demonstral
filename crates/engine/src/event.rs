@@ -84,14 +84,16 @@ pub enum LabelSource {
     Description,
 }
 
-/// In points, from the top left of the window.
+/// In points, from the top left of the window. It can lie outside, in a menu, sheet or dialog
+/// that extends beyond the window.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     pub x: f64,
     pub y: f64,
 }
 
-/// In points, from the top left of the window.
+/// In points, from the top left of the window. It can lie outside, in a menu, sheet or dialog
+/// that extends beyond the window.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Bounds {
     pub x: f64,
