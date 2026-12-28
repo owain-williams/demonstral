@@ -19,6 +19,7 @@ mod build;
 mod check;
 mod contract;
 mod destination;
+mod draw;
 mod files;
 mod markdown;
 mod publish;
@@ -29,8 +30,8 @@ use std::{
     time::SystemTime,
 };
 
-use demonstral_model::{EventId, Requirement, StepId};
-use demonstral_storage::{Asset, CleanImage, Session, SessionId, SessionStore};
+use demonstral_model::{Annotations, EventId, Requirement, StepId};
+use demonstral_storage::{Asset, Pixels, Session, SessionId, SessionStore};
 
 use build::Built;
 use check::Contents;
@@ -41,6 +42,7 @@ use publish::Staging;
 pub use check::Problem;
 pub use contract::Counts;
 pub use destination::{Destination, Occupied, inspect};
+pub use draw::{annotate, label_area, unknown_letters, visible_area};
 pub use markdown::Section;
 
 /// Why nothing was exported. Whatever was at the destination is unchanged.
@@ -142,19 +144,34 @@ pub struct PreviewImage {
     pub path: String,
     pub width: u32,
     pub height: u32,
-    asset: Asset,
+    source: Source,
     sha256: String,
 }
 
-impl PreviewImage {
-    fn new(path: &str, asset: &Asset, image: &CleanImage) -> Self {
-        Self {
-            path: path.into(),
-            width: image.width,
-            height: image.height,
-            asset: asset.clone(),
-            sha256: sha256(&image.png),
-        }
+/// What an image of a bundle is made from.
+#[derive(Clone, Debug)]
+struct Source {
+    asset: Asset,
+    annotations: Annotations,
+    /// Pixels per point.
+    scale: f64,
+}
+
+impl Source {
+    /// The captured image, and the one for the bundle, which has the annotations and nothing
+    /// outside the crop.
+    fn read(
+        &self,
+        store: &SessionStore,
+        session: SessionId,
+    ) -> demonstral_storage::Result<((u32, u32), Pixels)> {
+        let captured = store.read_pixels(session, &self.asset)?;
+        let size = (captured.width, captured.height);
+        let image = annotate(captured, &self.annotations, self.scale, false).ok_or_else(|| {
+            let problem = format!("The crop of {} is outside the image", self.asset.id);
+            demonstral_storage::Error::Damaged(problem)
+        })?;
+        Ok((size, image))
     }
 }
 
@@ -272,9 +289,12 @@ impl Preview {
         store: &SessionStore,
         image: &PreviewImage,
     ) -> demonstral_storage::Result<Vec<u8>> {
-        let png = store.read_clean_image(self.id, &image.asset)?.png;
+        let (_, pixels) = image.source.read(store, self.id)?;
+        let encoded = pixels.encode();
+        let png =
+            encoded.map_err(|error| demonstral_storage::Error::Io("prepare the image", error))?;
         if sha256(&png) != image.sha256 {
-            let problem = format!("{} has changed", image.asset.id);
+            let problem = format!("{} has changed", image.source.asset.id);
             return Err(demonstral_storage::Error::Damaged(problem));
         }
         Ok(png)

@@ -4,7 +4,7 @@ use demonstral_engine::{
     Action, Click, Event, Frame, Image, Label, LabelSource, Mapping, NoImage, PauseReason, Scope,
     ScreenPoint, Shot, SuspendReason, Target, WindowContext,
 };
-use demonstral_model::{ApprovalGate, AssetId, BranchNote, Decision, EventId};
+use demonstral_model::{ApprovalGate, Area, AssetId, BranchNote, Decision, EventId, Mark, Spot};
 
 use super::*;
 
@@ -404,7 +404,7 @@ fn unreadable_sessions_are_explained_and_left_unchanged() {
     };
     let newer = r#""schemaVersion": 99"#;
     let session = r#""schemaVersion": 6"#;
-    let workflow = r#""schemaVersion": 7"#;
+    let workflow = r#""schemaVersion": 8"#;
     let cases = [
         (damage("session.json", "{", ""), "session.json", true),
         (
@@ -1254,7 +1254,7 @@ fn only_what_was_exported_is_marked_as_completed() {
 }
 
 #[test]
-fn a_clean_image_has_the_pixels_and_nothing_else() {
+fn a_read_image_has_the_pixels_and_nothing_else() {
     let root = tempfile::tempdir().unwrap();
     let store = SessionStore::new(root.path());
     let id = ready_session(&store);
@@ -1274,9 +1274,114 @@ fn a_clean_image_has_the_pixels_and_nothing_else() {
     recording.finish(9).unwrap();
 
     let session = store.open(id).unwrap();
-    let clean = store
-        .read_clean_image(id, &session.journal.assets[0])
-        .unwrap();
+    let clean = store.read_pixels(id, &session.journal.assets[0]).unwrap();
     assert_eq!((clean.width, clean.height), (3, 2));
-    assert_eq!(clean.png, picture::encode(3, 2, &pixels).unwrap());
+    assert_eq!(
+        clean.encode().unwrap(),
+        picture::encode(3, 2, &pixels).unwrap()
+    );
+}
+
+fn label(text: &str) -> Mark {
+    Mark::Label {
+        at: Spot { x: 1, y: 1 },
+        text: text.into(),
+    }
+}
+
+fn annotate(session: &mut Session, image: u64, mark: Mark) {
+    let step = Some(session.workflow.steps()[0].id);
+    let add = |all: &mut Annotations| all.marks.push(mark);
+    assert!(session.annotate(AssetId(image), Kind::Annotation, step, add));
+}
+
+fn has_text(store: &SessionStore, id: SessionId, text: &str) -> bool {
+    let files = snapshot(&store.dir(id));
+    let is_in = |file: &Vec<u8>| file.windows(text.len()).any(|part| part == text.as_bytes());
+    files.values().any(is_in)
+}
+
+#[test]
+fn annotations_survive_a_restart_and_leave_the_image_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_private_image(&store, true);
+    let assets = store.dir(id).join(ASSETS_DIR);
+    let before = snapshot(&assets);
+    let journal = fs::read(store.dir(id).join(JOURNAL_FILE)).unwrap();
+    let mut session = store.open(id).unwrap();
+    let area = Area {
+        x: 1,
+        y: 0,
+        width: 2,
+        height: 1,
+    };
+    annotate(&mut session, 1, Mark::Highlight(area));
+    let [from, to] = [Spot { x: 0, y: 1 }, Spot { x: 3, y: 0 }];
+    annotate(&mut session, 1, Mark::Arrow { from, to });
+    annotate(&mut session, 1, label("Look here"));
+    let crop = |all: &mut Annotations| all.crop = Some(area);
+    assert!(session.annotate(AssetId(1), Kind::Annotation, None, crop));
+    // The first two steps share the image.
+    assert_eq!(undecided(&session), [1, 2]);
+    // Nothing would ever show or remove this one.
+    assert!(!session.annotate(AssetId(7), Kind::Annotation, None, crop));
+    store.save_workflow(id, &session.workflow).unwrap();
+
+    let reopened = store.open(id).unwrap();
+    assert_eq!(reopened.workflow, session.workflow);
+    let annotations = reopened.workflow.annotations(AssetId(1)).unwrap();
+    assert_eq!((annotations.marks.len(), annotations.crop), (3, Some(area)));
+    assert_eq!(snapshot(&assets), before);
+    let after = fs::read(store.dir(id).join(JOURNAL_FILE)).unwrap();
+    assert_eq!(after, journal);
+}
+
+#[test]
+fn annotations_stay_on_a_redacted_image_and_go_with_a_deleted_one() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_private_image(&store, true);
+    let mut session = store.open(id).unwrap();
+    annotate(&mut session, 1, label("On the shared image"));
+    annotate(&mut session, 2, label("On the other image"));
+    let drawn = session.workflow.annotations(AssetId(1)).cloned();
+    let (new, removal) = session.redact_image(AssetId(1), private_area()).unwrap();
+    store.remove(id, &session.workflow, removal).unwrap();
+    let mut session = store.open(id).unwrap();
+    assert_eq!(session.workflow.annotations(new).cloned(), drawn);
+    assert_eq!(session.workflow.annotations(AssetId(1)), None);
+
+    // Used by the last step only.
+    let removal = session.delete_step(StepId(3));
+    assert_eq!(session.workflow.annotated_images().count(), 1);
+    store.remove(id, &session.workflow, removal).unwrap();
+    assert!(!has_text(&store, id, "On the other image"));
+    let removal = session.delete_step(StepId(2));
+    assert_eq!(session.workflow.annotated_images().count(), 1);
+    store.remove(id, &session.workflow, removal).unwrap();
+    assert!(has_text(&store, id, "On the shared image"));
+    let removal = session.delete_step(StepId(1));
+    store.remove(id, &session.workflow, removal).unwrap();
+    assert!(!has_text(&store, id, "On the shared image"));
+}
+
+#[test]
+fn a_redacted_text_goes_from_annotations_too_and_reopens_their_steps() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    let id = session_with_private_image(&store, true);
+    let mut session = store.open(id).unwrap();
+    annotate(&mut session, 2, label(&format!("Not the {SECRET}")));
+    for step in [1, 2, 3].map(StepId) {
+        session.workflow.decide(step, Decision::Reviewed).unwrap();
+    }
+    let removal = session
+        .redact_text(EventId(2), CapturedText::Label, "code")
+        .unwrap();
+    store.remove(id, &session.workflow, removal).unwrap();
+    assert!(!has_text(&store, id, SECRET));
+    let texts = session.workflow.annotations(AssetId(2)).unwrap();
+    assert_eq!(texts.texts().collect::<Vec<_>>(), ["Not the code"]);
+    assert!(undecided(&store.open(id).unwrap()).contains(&3));
 }

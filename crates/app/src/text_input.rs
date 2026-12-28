@@ -120,6 +120,14 @@ impl TextInput {
         }
     }
 
+    /// Starts with `text`, and always has the height of one line.
+    pub fn with_text(label: impl Into<SharedString>, text: &str, cx: &mut Context<Self>) -> Self {
+        Self {
+            is_wrapped: false,
+            ..Self::wrapped(label, text, cx)
+        }
+    }
+
     /// Changes what assistive technology calls the field.
     pub fn set_label(&mut self, label: impl Into<SharedString>) {
         self.label = label.into();

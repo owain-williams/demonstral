@@ -14,6 +14,7 @@ use crate::{
     library::{Library, LibraryEvent},
     new_demonstration::{NewDemonstration, NewDemonstrationEvent},
     recorder::{Panel, Recorder, RecorderEvent, RecordingScreen},
+    review::Review,
     session_view::{Next, SessionView, SessionViewEvent},
     system::Services,
     theme::{self, CurrentAppearance, TOKENS},
@@ -29,6 +30,8 @@ actions!(
         Back,
         /// Reverses the last change to the demonstration that is being reviewed.
         Undo,
+        /// Makes the change again that was undone last.
+        Redo,
         FocusNext,
         FocusPrevious,
     ]
@@ -40,6 +43,7 @@ pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
         KeyBinding::new("escape", Back, None),
         KeyBinding::new("cmd-[", Back, None),
         KeyBinding::new("cmd-z", Undo, None),
+        KeyBinding::new("cmd-shift-z", Redo, None),
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
     ]
@@ -238,10 +242,21 @@ impl Workspace {
 
     /// Works wherever the focus is.
     fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
-        if let Screen::Session(session) = &self.screen
-            && let Some(review) = session.read(cx).review().cloned()
-        {
+        if let Some(review) = self.review(cx) {
             review.update(cx, |review, cx| review.undo(window, cx));
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(review) = self.review(cx) {
+            review.update(cx, |review, cx| review.redo(window, cx));
+        }
+    }
+
+    fn review(&self, cx: &App) -> Option<Entity<Review>> {
+        match &self.screen {
+            Screen::Session(session) => session.read(cx).review().cloned(),
+            _ => None,
         }
     }
 
@@ -318,6 +333,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &New, window, cx| this.show_new(window, cx)))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .size_full()

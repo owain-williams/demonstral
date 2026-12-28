@@ -6,8 +6,10 @@ use demonstral_engine::{
     Action, CapturedText, Event, Image, LabelSource, Screenshot, SecureFieldCheck, Target,
     role_name,
 };
+use demonstral_exporter::annotate;
+use demonstral_model::Annotations;
 use demonstral_policy::{MaskedArea, mask};
-use demonstral_storage::Error;
+use demonstral_storage::{Error, Pixels};
 use gpui::RenderImage;
 use image::{Frame, ImageFormat, RgbaImage};
 
@@ -264,11 +266,42 @@ pub fn decode(
     if pixels.dimensions() != size {
         return Err("its file does not have the size that was recorded");
     }
-    // GPUI wants BGRA.
+    swap_red_and_blue(&mut pixels);
+    Ok(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
+}
+
+/// The image with its annotations, as `demonstral_exporter::annotate` draws them for the bundle.
+/// `scale` is in pixels per point. The error completes "The image cannot be shown: …". Can take a
+/// while.
+pub fn annotated(
+    image: &RenderImage,
+    annotations: &Annotations,
+    scale: f64,
+    is_whole: bool,
+) -> Result<Arc<RenderImage>, &'static str> {
+    const PROBLEM: &str = "its annotations could not be drawn";
+    let size = image.size(0);
+    let mut pixels = Pixels {
+        width: size.width.0 as u32,
+        height: size.height.0 as u32,
+        rgba: image.as_bytes(0).ok_or(PROBLEM)?.to_vec(),
+    };
+    swap_red_and_blue(&mut pixels.rgba);
+    let Pixels {
+        width,
+        height,
+        mut rgba,
+    } = annotate(pixels, annotations, scale, is_whole).ok_or(PROBLEM)?;
+    swap_red_and_blue(&mut rgba);
+    let pixels = RgbaImage::from_raw(width, height, rgba).ok_or(PROBLEM)?;
+    Ok(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
+}
+
+/// GPUI wants BGRA, everything else RGBA.
+fn swap_red_and_blue(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    Ok(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
 }
 
 /// The same image with these areas in solid black. The error completes "The image cannot be

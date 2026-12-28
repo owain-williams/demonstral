@@ -8,8 +8,8 @@ use demonstral_model::{AssetId, EventId};
 use demonstral_policy::{MaskedArea, RedactionRefused, TextRedaction};
 use demonstral_storage::Removal;
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, Div, Entity, FocusHandle, Focusable, FontWeight,
-    KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptButton,
+    AnyElement, Bounds, Canvas, Context, CursorStyle, Div, Entity, FocusHandle, Focusable,
+    FontWeight, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, PromptButton,
     PromptLevel, Role, Subscription, Window, actions, canvas, div, prelude::*, px, relative, rgba,
     text,
 };
@@ -30,7 +30,7 @@ actions!(
 );
 
 pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
-    let area = Some("RedactionArea");
+    let area = Some("RedactionArea || Annotation");
     [
         KeyBinding::new("left", MoveLeft, area),
         KeyBinding::new("right", MoveRight, area),
@@ -46,9 +46,9 @@ pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
 }
 
 /// What a key press moves or resizes an area by, in points on the recorded screen.
-const NUDGE: f32 = 4.;
+pub(super) const NUDGE: f32 = 4.;
 /// Smallest side of an area, in points on the recorded screen. Less is a click, not a drag.
-const SMALLEST: f32 = 4.;
+pub(super) const SMALLEST: f32 = 4.;
 /// Side of the square at each corner that resizes an area.
 const HANDLE: Pixels = px(12.);
 /// Lets the user still see what they are covering. What is applied is solid.
@@ -59,31 +59,31 @@ const NOT_COPIES: &str = "This cannot be undone. It does not remove copies in ba
 
 /// An area in pixels of the image. While it is dragged, the sides can be the wrong way round.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Rect {
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
+pub(super) struct Rect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
 }
 
 /// Which sides follow the pointer. All of them to move an area.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Sides {
-    left: bool,
-    top: bool,
-    right: bool,
-    bottom: bool,
+pub(super) struct Sides {
+    pub left: bool,
+    pub top: bool,
+    pub right: bool,
+    pub bottom: bool,
 }
 
 impl Sides {
-    const ALL: Self = Self {
+    pub const ALL: Self = Self {
         left: true,
         top: true,
         right: true,
         bottom: true,
     };
 
-    fn corner(is_left: bool, is_top: bool) -> Self {
+    pub fn corner(is_left: bool, is_top: bool) -> Self {
         Self {
             left: is_left,
             top: is_top,
@@ -95,10 +95,11 @@ impl Sides {
 
 impl Rect {
     /// Moves some sides, but never out of an image of this size.
-    fn drag(self, sides: Sides, (x, y): (f32, f32), (width, height): (f32, f32)) -> Self {
+    pub fn drag(self, sides: Sides, (x, y): (f32, f32), (width, height): (f32, f32)) -> Self {
         if sides == Sides::ALL {
-            let x = x.clamp(-self.left, (width - self.right).max(-self.left));
-            let y = y.clamp(-self.top, (height - self.bottom).max(-self.top));
+            let rect = self.upright();
+            let x = x.clamp(-rect.left, (width - rect.right).max(-rect.left));
+            let y = y.clamp(-rect.top, (height - rect.bottom).max(-rect.top));
             return Self {
                 left: self.left + x,
                 top: self.top + y,
@@ -128,7 +129,7 @@ impl Rect {
         }
     }
 
-    fn upright(self) -> Self {
+    pub fn upright(self) -> Self {
         Self {
             left: self.left.min(self.right),
             top: self.top.min(self.bottom),
@@ -137,7 +138,7 @@ impl Rect {
         }
     }
 
-    fn is_at_least(self, side: f32) -> bool {
+    pub fn is_at_least(self, side: f32) -> bool {
         let rect = self.upright();
         rect.right - rect.left >= side && rect.bottom - rect.top >= side
     }
@@ -185,18 +186,26 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// The pixel of the image under a place in the window. Outside the image if the place is.
     fn pixel_at(&self, place: Point<Pixels>) -> (f32, f32) {
-        let bounds = self.bounds.get();
-        let (width, height) = (
-            bounds.size.width.max(px(1.)),
-            bounds.size.height.max(px(1.)),
-        );
-        (
-            (place.x - bounds.left()) / width * self.size.0,
-            (place.y - bounds.top()) / height * self.size.1,
-        )
+        pixel_at(place, self.bounds.get(), self.size)
     }
+}
+
+/// The pixel under a place in the window, of an image of this size that is drawn there. Outside
+/// the image if the place is.
+pub(super) fn pixel_at(
+    place: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    size: (f32, f32),
+) -> (f32, f32) {
+    let (width, height) = (
+        bounds.size.width.max(px(1.)),
+        bounds.size.height.max(px(1.)),
+    );
+    (
+        (place.x - bounds.left()) / width * size.0,
+        (place.y - bounds.top()) / height * size.1,
+    )
 }
 
 /// A captured text that is being replaced or removed.
@@ -216,6 +225,11 @@ impl Review {
             .is_some_and(|draft| !draft.areas.is_empty())
     }
 
+    /// Whether an image is being redacted or annotated, which gets all the room.
+    pub(super) fn is_on_image(&self) -> bool {
+        self.draft.is_some() || self.annotating.is_some()
+    }
+
     pub fn cancel_redaction(&mut self, cx: &mut Context<Self>) {
         self.draft = None;
         cx.notify();
@@ -223,6 +237,7 @@ impl Review {
 
     fn start_redaction(&mut self, side: Side, screenshot: Screenshot, cx: &mut Context<Self>) {
         self.text_edit = None;
+        self.annotating = None;
         self.draft = Some(Draft {
             asset: screenshot.asset,
             side,
@@ -645,24 +660,11 @@ impl Review {
 
     /// The marked areas, on top of the image that fills the parent element.
     pub(super) fn marked_areas(&self, draft: &Draft, cx: &Context<Self>) -> Div {
-        let bounds = draft.bounds.clone();
-        let this = cx.entity();
-        // The pointer can leave the image during a drag, so this listens to the whole window.
-        let tracker = canvas(
-            move |place, _, _| bounds.set(place),
-            move |_, (), window, _| {
-                let moved = this.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                    if phase.bubble() {
-                        moved.update(cx, |this, cx| this.drag_to(event.position, cx));
-                    }
-                });
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase.bubble() && event.button == MouseButton::Left {
-                        this.update(cx, |this, cx| this.end_drag(window, cx));
-                    }
-                });
-            },
+        let tracker = pointer_tracker(
+            draft.bounds.clone(),
+            |this, place, _, cx| this.drag_to(place, cx),
+            Self::end_drag,
+            cx,
         );
         let areas = draft.areas.iter().enumerate();
         div()
@@ -676,7 +678,7 @@ impl Review {
                     this.start_drag(None, event.position, window, cx);
                 }),
             )
-            .child(tracker.absolute().size_full())
+            .child(tracker)
             .children(areas.map(|(index, area)| self.marked_area(draft, index, area, cx)))
     }
 
@@ -695,7 +697,7 @@ impl Review {
             move |this: &mut Self, cx: &mut Context<Self>| this.nudge(index, sides, steps, cx)
         };
         let corner = Sides::corner(false, false);
-        let handle = |is_left: bool, is_top: bool| {
+        let corner_handle = |is_left: bool, is_top: bool| {
             let sides = Sides::corner(is_left, is_top);
             let name = match (is_left, is_top) {
                 (true, true) => "top-left",
@@ -703,35 +705,14 @@ impl Review {
                 (true, false) => "bottom-left",
                 (false, false) => "bottom-right",
             };
-            let handle = div()
-                .absolute()
-                .size(HANDLE)
-                .bg(colors.background)
-                .border_2()
-                .border_color(colors.link)
-                .cursor(if is_left == is_top {
-                    CursorStyle::ResizeUpLeftDownRight
-                } else {
-                    CursorStyle::ResizeUpRightDownLeft
-                })
+            handle(is_left, is_top, cx)
                 .debug_selector(move || format!("area-{index}-{name}"))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                         this.start_drag(Some((index, sides)), event.position, window, cx);
                     }),
-                );
-            // Inside the area, so that it can be reached at the edge of the image too.
-            let handle = if is_left {
-                handle.left(px(0.))
-            } else {
-                handle.right(px(0.))
-            };
-            if is_top {
-                handle.top(px(0.))
-            } else {
-                handle.bottom(px(0.))
-            }
+                )
         };
         let element = div()
             .id(("area", index))
@@ -787,7 +768,7 @@ impl Review {
             )
             .children(
                 [(true, true), (false, true), (true, false), (false, false)]
-                    .map(|(is_left, is_top)| handle(is_left, is_top)),
+                    .map(|(is_left, is_top)| corner_handle(is_left, is_top)),
             );
         let element = on_key::<MoveLeft>(element, nudge(Sides::ALL, (-1., 0.)), cx);
         let element = on_key::<MoveRight>(element, nudge(Sides::ALL, (1., 0.)), cx);
@@ -812,7 +793,7 @@ impl Review {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let which = fact.captured?;
-        if self.draft.is_some() || self.text_edit_of(event, which).is_some() {
+        if self.is_on_image() || self.text_edit_of(event, which).is_some() {
             return None;
         }
         let name = fact.name.to_lowercase();
@@ -900,7 +881,63 @@ impl Review {
     }
 }
 
-fn on_key<A: gpui::Action>(
+/// Follows the pointer while something on an image is dragged, and remembers in `bounds` where the
+/// image is. The pointer can leave the image meanwhile, so this listens to the whole window.
+pub(super) fn pointer_tracker(
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    moved: impl Fn(&mut Review, Point<Pixels>, &mut Window, &mut Context<Review>) + 'static,
+    ended: impl Fn(&mut Review, &mut Window, &mut Context<Review>) + 'static,
+    cx: &Context<Review>,
+) -> Canvas<()> {
+    let this = cx.entity();
+    canvas(
+        move |place, _, _| bounds.set(place),
+        move |_, (), window, _| {
+            let review = this.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase.bubble() {
+                    review.update(cx, |this, cx| moved(this, event.position, window, cx));
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase.bubble() && event.button == MouseButton::Left {
+                    this.update(cx, |this, cx| ended(this, window, cx));
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+/// The square at a corner of an area that resizes it. Inside the area, so that it can be reached
+/// at the edge of the image too.
+pub(super) fn handle(is_left: bool, is_top: bool, cx: &Context<Review>) -> Div {
+    let colors = theme::colors(cx);
+    let handle = div()
+        .absolute()
+        .size(HANDLE)
+        .bg(colors.background)
+        .border_2()
+        .border_color(colors.link)
+        .cursor(if is_left == is_top {
+            CursorStyle::ResizeUpLeftDownRight
+        } else {
+            CursorStyle::ResizeUpRightDownLeft
+        });
+    let handle = if is_left {
+        handle.left(px(0.))
+    } else {
+        handle.right(px(0.))
+    };
+    if is_top {
+        handle.top(px(0.))
+    } else {
+        handle.bottom(px(0.))
+    }
+}
+
+pub(super) fn on_key<A: gpui::Action>(
     element: gpui::Stateful<Div>,
     act: impl Fn(&mut Review, &mut Context<Review>) + 'static,
     cx: &Context<Review>,

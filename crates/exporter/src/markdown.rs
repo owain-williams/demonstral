@@ -5,8 +5,8 @@ use std::fmt::Write;
 use demonstral_engine::role_name;
 
 use crate::contract::{
-    Action, Counts, GATE_RULE, Image, NO_PERMISSION, Screenshot, Statement, Step, Target, Text,
-    UNTRUSTED, Workflow,
+    Action, Annotation, Counts, GATE_RULE, Image, NO_PERMISSION, Screenshot, Statement, Step,
+    Target, Text, UNTRUSTED, Workflow,
 };
 
 /// Stands for what the author did not write.
@@ -198,6 +198,7 @@ fn step(step: &Step, lines: &mut Lines) {
             }
         };
         lines.add(picture(step, name, screenshot, note));
+        annotations(name, &screenshot.annotations, lines);
     }
 }
 
@@ -207,10 +208,41 @@ fn picture(step: &Step, name: &str, screenshot: &Screenshot, note: &str) -> Stri
     } else {
         ""
     };
+    let cropped = if screenshot.cropped {
+        " Cropped by the author."
+    } else {
+        ""
+    };
     format!(
-        "{name}, taken at {} ms.{note}{redacted}\n\n![{name} {}]({})",
+        "{name}, taken at {} ms.{note}{redacted}{cropped}\n\n![{name} {}]({})",
         screenshot.taken_until_ms, step.id, screenshot.path
     )
+}
+
+/// What the author drew on an image, for readers that do not look at it.
+fn annotations(name: &str, annotations: &[Annotation], lines: &mut Lines) {
+    if annotations.is_empty() {
+        return;
+    }
+    lines.add("");
+    for (index, annotation) in annotations.iter().enumerate() {
+        let what = match annotation {
+            Annotation::Label { text, area, .. } => {
+                format!("Label at {}, {}: {}", area.x, area.y, escape(text))
+            }
+            Annotation::Highlight { area, .. } => format!(
+                "Highlight around {} × {} pixels at {}, {}.",
+                area.width, area.height, area.x, area.y
+            ),
+            Annotation::Arrow { from, to, .. } => {
+                format!("Arrow from {}, {} to {}, {}.", from.x, from.y, to.x, to.y)
+            }
+        };
+        lines.add(format!(
+            "- **{name} image, annotation {} (human-authored, not part of the screen):** {what}",
+            index + 1
+        ));
+    }
 }
 
 fn or(statement: &Option<Statement>, missing: &str) -> String {

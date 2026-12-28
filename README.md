@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and notes where the keyboard focus went and where text may have been entered, but never what was typed. Each of these becomes a step that you can review, edit, redact and permanently delete. A reviewed recording can be previewed and exported as a folder that is readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps single clicks, with screenshots of the chosen window from before and after, and notes where the keyboard focus went and where text may have been entered, but never what was typed. Each of these becomes a step that you can review, edit, annotate, redact and permanently delete. A reviewed recording can be previewed and exported as a folder that is readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -69,11 +69,11 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 
 | Crate | Responsibility |
 |---|---|
-| `crates/model` | Editable workflow (goal, workflow details, steps, branch notes, approval gates, review decisions and the final confirmation so far), undo, what remains before an export, and stable IDs |
+| `crates/model` | Editable workflow (goal, workflow details, steps, branch notes, approval gates, annotations of images, review decisions and the final confirmation so far), undo and redo, what remains before an export, and stable IDs |
 | `crates/policy` | Which apps and windows may be recorded, and when a recording must be suspended |
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
-| `crates/exporter` | Deterministic, portable workflow bundles. Their JSON Schemas are in `schemas/bundle` |
+| `crates/exporter` | Deterministic, portable workflow bundles, and drawing annotations into images. Their JSON Schemas are in `schemas/bundle` |
 | `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the look at which control has the keyboard focus, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
@@ -170,7 +170,7 @@ Images are PNG files without metadata, and identical ones share a file. The jour
 
 Opening a finished recording shows its steps on the left, the evidence of the selected step in the centre, and what you can edit on the right. In a window under 900 by 560 points they are stacked instead.
 
-- **Evidence:** the images from before and after, each with its time, or the reason why there is none; and the action, time, app, window and target. The target is outlined on the image from before, or on the one from after if that is the only one. Fallback evidence is marked as a point, not as a control.
+- **Evidence:** the images from before and after, each with its time, or the reason why there is none; and the action, time, app, window and target. The target is outlined on the image from before, or on the one from after if that is the only one. Fallback evidence is marked as a point, not as a control. This outline is only on screen, not in exported images.
 - **Text:** the goal, and for each step a title, instruction, rationale, expected outcome and observed outcome. Expected outcomes are labelled human-authored, and observed outcomes human-confirmed. Neither is ever filled in from the recording.
 - **Text entry:** the step has no instruction until you write what to enter, which is labelled human-authored. Until then it cannot be marked reviewed. Leave private values out. If nothing was entered, exclude it.
 - **Workflow details:** trigger and context, prerequisites, app and version assumptions, required permissions, known limitations, final success criterion, manual verification and unresolved questions. "Show workflow details" under the goal opens them. All are optional. What is empty is shown as unspecified, there and in the export, and is never filled in for you.
@@ -195,9 +195,20 @@ Below the text of a step are the controls that change the guide without changing
 
 The steps this affects need review again, except that an excluded step stays excluded when it is moved. Moving affects only the step that is moved. No step ID is ever used again, also after an undo.
 
-**Undo** (Command-Z) reverses edits of the goal, workflow details, text, branch notes and gates, combining, splitting, moving, adding and excluding, back to when the demonstration was opened. A step whose content or place this changes needs review again, unless it is excluded. Marking a step as reviewed is not part of it. There is no redo. While you are marking areas or replacing a text to redact it, undo is not available.
+**Undo** (Command-Z) reverses edits of the goal, workflow details, text, branch notes and gates, annotations, combining, splitting, moving, adding and excluding, back to when the demonstration was opened. A step whose content or place this changes needs review again, unless it is excluded. Marking a step as reviewed is not part of it. **Redo** (Shift-Command-Z) makes the change again that was undone last, until you make another change, redact or delete something. While you are marking areas or replacing a text to redact it, neither is available.
 
-Undo never reverses a redaction or a deletion. What they removed is taken out of the earlier versions as well, so some changes cannot be undone afterwards: after deleting a step, nothing from before it was last combined or split; after redacting a text, no version of what you wrote that has the text or about half of it or more.
+Neither ever reverses a redaction or a deletion. What they removed is taken out of the earlier versions as well, so some changes cannot be undone afterwards: after deleting a step, nothing from before it was last combined or split; after redacting a text, no version of what you wrote that has the text or about half of it or more.
+
+### Annotating images
+
+"Annotate" above an image lets you guide the reader with **highlights**, **arrows** and **labels**, and **crop** the image to what matters. Each button adds one in the middle. Drag it to move it. Drag a corner of a highlight or crop, or either end of an arrow, to change it. The text of the selected label is in the field above the image. With the keyboard, Tab goes from one to the next, the arrow keys move it, Shift with the arrow keys resizes it or moves the tip of an arrow, and Delete removes it. "Done" or Escape ends this.
+
+- Annotations are saved like other edits, apart from the image, which stays as it was captured. They can be changed at any later time.
+- They belong to the image, so every step that uses it shows them. Changing one returns each of these steps to "Needs review", unless it is excluded, and a new final privacy check is needed.
+- After "Done", the image is shown as it will be exported: the same code draws both. Only then can the step be marked reviewed. A label without text prevents that.
+- A label is moved and wrapped so that it stays inside the crop. Letters that its font does not have, such as emoji, are drawn as an empty box, and the screen says which.
+
+**A crop is not a redaction.** What is outside it is not exported, but stays in Demonstral's storage. To remove it for good, redact the image, which shows all of it for that. Annotations stay in place on a redacted image, and redacting a text also changes labels that contain it.
 
 ### Redacting
 
@@ -249,6 +260,7 @@ If an export fails or you cancel it, whatever was there is unchanged and the hid
 The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 
 - **Left out:** window titles (there is only a neutral `window-1`), the name of the demonstration, positions on the screen, the journal, and everything that was deleted or redacted. Of excluded steps there is only the number. Images are written anew from their pixels, without any other data.
+- **Annotations** are part of the pixels of an image. Of a cropped image only what is inside the crop is in the file, and its size and position are those of the crop. `workflow.md` and `workflow.json` also describe every annotation in words, with the text of each label, as human-authored and not part of the screen.
 - **Included:** app names, and when recording was paused, suspended or incomplete, with a general reason.
 - **Order:** the steps are in the order of the guide. Each names its recorded events and their times, and `events.jsonl` stays in the order things happened. If the two orders differ, the known limitations say so. Steps that a person added are marked human-authored.
 - **Unknown or missing** values are `null` or say why. Expected outcomes are marked human-authored, and observed ones human-confirmed.
@@ -267,7 +279,7 @@ Each demonstration is a folder in `~/Library/Application Support/Demonstral/Sess
 | File | Content |
 |---|---|
 | `session.json` | Name, dates and state |
-| `workflow.json` | What you wrote and decided: the goal, the workflow details, the text, branch notes, approval gate and review decision of each step, and the final privacy confirmation |
+| `workflow.json` | What you wrote and decided: the goal, the workflow details, the text, branch notes, approval gate and review decision of each step, the annotations of images, and the final privacy confirmation |
 | `journal.jsonl` | When recording started, paused, resumed and stopped, what was observed, and when something may be missing. One record per line, in order. Rewritten only when a step is deleted or something is redacted |
 | `assets/` | Captured images, named by asset ID |
 

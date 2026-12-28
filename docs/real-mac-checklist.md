@@ -209,6 +209,11 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and rev
 | RV-22 | Steps can be combined, split, moved and added with the buttons under "Order and grouping", and moved with Option-Up and Option-Down in the list. Each keeps showing its recorded position, and an added one says "Human-authored". The same holds after reopening the app, and `journal.jsonl` has not changed | not yet verified | | | | |
 | RV-23 | Command-Z, Edit > Undo and the Undo button reverse typing, also in the workflow details and branch notes, combining, splitting, moving, adding and excluding, one after the other. In a text field, the focus stays there and typing goes on | not yet verified | | | | |
 | RV-24 | After redacting a text and deleting a step, undoing as far as possible brings back neither. Searching the session's folder for the text finds nothing | not yet verified | | | | |
+| RV-25 | Highlights, arrows, labels and a crop can be added, moved, changed and removed with a mouse, a trackpad and the keyboard. They follow the pointer exactly and without lag, also with "Larger images", after scrolling and on a Retina display | not yet verified | | | | |
+| RV-26 | After reopening the app, annotations are where they were and can still be changed, and the files in `assets` have not changed | not yet verified | | | | |
+| RV-27 | Changing an annotation returns every step that uses the image to "Needs review". Command-Z and Shift-Command-Z, Edit > Undo and Redo and both buttons reverse it and make it again | not yet verified | | | | |
+| RV-28 | After redacting an annotated and cropped image, the annotations are in the same place, the marked areas are solid black, and the old file is gone | not yet verified | | | | |
+| RV-29 | VoiceOver reads each annotation with its kind, place and text | not yet verified | | | | |
 
 ## Export
 
@@ -235,6 +240,8 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and pre
 | EX-17 | "Cancel export" during the export of a long recording, over an earlier one, leaves the earlier one unchanged | not yet verified | | | | |
 | EX-18 | After deleting an image from the session's `assets`, opening "Export…" names the step and export is not possible | not yet verified | | | | |
 | EX-19 | After moving, combining and adding steps, `workflow.md` has them in the order of the guide, names the recorded events of each, and marks the added one as human-authored | not yet verified | | | | |
+| EX-20 | Exported images have the annotations exactly as on the review screen and in the preview, sharp on a Retina display, and `workflow.md` describes them as human-authored | not yet verified | | | | |
+| EX-21 | An exported cropped image opens in Preview with the size of the crop, and nothing outside the crop is in it | not yet verified | | | | |
 
 ## Fixture app
 

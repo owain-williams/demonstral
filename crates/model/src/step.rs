@@ -136,6 +136,12 @@ impl Step {
         self.authored == other.authored && self.source_events == other.source_events
     }
 
+    pub(crate) fn has_any_of(&self, events: &[EventId]) -> bool {
+        self.source_events
+            .iter()
+            .any(|event| events.contains(event))
+    }
+
     pub(crate) fn with_decision(mut self, decision: Decision) -> Self {
         self.decision = decision;
         self
@@ -178,7 +184,6 @@ impl Step {
         [start, end]
     }
 
-    /// What to call the step where there is room for one line.
     /// Whether text was entered here. All of its instruction then comes from a person.
     pub fn is_text_entry(&self) -> bool {
         self.is_text_entry

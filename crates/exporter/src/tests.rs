@@ -15,7 +15,9 @@ use demonstral_engine::{
     LabelSource, Mapping, NoImage, Point, Scope, ScreenPoint, Screenshot, SecureFieldCheck,
     SessionAction, SessionState, Shot, Target, WindowContext,
 };
-use demonstral_model::{ApprovalGate, BranchNote, Decision, Details, Workflow};
+use demonstral_model::{
+    ApprovalGate, Area, BranchNote, Decision, Details, Kind, Mark, Spot, Workflow,
+};
 use demonstral_storage::Recording;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1555,4 +1557,223 @@ fn a_combined_step_around_another_counts_as_a_changed_order() {
     assert!(markdown(&bundle).contains(CHANGED));
     let limitations = json(&bundle, "workflow.json")["limitations"].to_string();
     assert!(limitations.contains(CHANGED));
+}
+
+/// Where the secret is in the image of `one_large_image`, and what is cropped to.
+const SECRET_AT: (u32, u32) = (190, 90);
+const CROP: Area = Area {
+    x: 10,
+    y: 20,
+    width: 170,
+    height: 65,
+};
+
+/// A click with the same image, of 200 by 100 pixels, before and after it, with one secret pixel.
+fn one_large_image() -> Fixture {
+    Fixture::new(|recording| {
+        let origin = ScreenPoint { x: 0., y: 0. };
+        let mut pixels = [90, 90, 90, 255].repeat(200 * 100);
+        let secret = ((SECRET_AT.1 * 200 + SECRET_AT.0) * 4) as usize;
+        pixels[secret..secret + 4].copy_from_slice(&SECRET_PIXEL);
+        let shot = Shot {
+            scope: Scope::Window(1),
+            width: 200,
+            height: 100,
+            mapping: Mapping { origin, scale: 1. },
+            window: origin,
+            pixels,
+        };
+        let image = Image::Captured(Screenshot {
+            asset: recording.save_shot(&shot).unwrap(),
+            scope: shot.scope,
+            taken_from_ms: 900,
+            taken_until_ms: 901,
+            width: 200,
+            height: 100,
+            mapping: shot.mapping,
+            window: Some(origin),
+        });
+        click(recording, 1000, button(Some("Approve")), image, image);
+    })
+}
+
+fn annotate_first_image(fixture: &Fixture, edit: impl FnOnce(&mut Annotations)) {
+    let mut session = fixture.store.open(fixture.id).unwrap();
+    let image = session.journal.assets[0].id;
+    assert!(session.annotate(image, Kind::Annotation, None, edit));
+    let workflow = &session.workflow;
+    fixture.store.save_workflow(fixture.id, workflow).unwrap();
+}
+
+fn draw_everything(all: &mut Annotations) {
+    let area = Area {
+        x: 40,
+        y: 40,
+        width: 30,
+        height: 10,
+    };
+    let outside = Area {
+        x: 185,
+        y: 0,
+        ..area
+    };
+    all.crop = Some(CROP);
+    all.marks = vec![
+        Mark::Highlight(area),
+        Mark::Highlight(outside),
+        Mark::Arrow {
+            from: Spot { x: 5, y: 45 },
+            to: Spot { x: 34, y: 45 },
+        },
+        Mark::Label {
+            at: Spot { x: 90, y: 30 },
+            text: "*Free* slot".into(),
+        },
+    ];
+}
+
+fn decode(png: &[u8]) -> (u32, u32, Vec<u8>) {
+    let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    (info.width, info.height, pixels)
+}
+
+#[test]
+fn annotations_are_part_of_the_image_and_described_as_written_by_a_person() {
+    let fixture = one_large_image();
+    annotate_first_image(&fixture, draw_everything);
+    fixture.finish_review();
+    let preview = fixture.preview().unwrap();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+
+    // The preview shows the same file.
+    let path = "screenshots/step-001-before.png";
+    let file = files(&bundle)[path].clone();
+    let line = format!("![Before step-001]({path})");
+    let shown = preview.image_in(&line).unwrap();
+    assert_eq!((shown.width, shown.height), (170, 65));
+    assert_eq!(preview.read_image(&fixture.store, shown).unwrap(), file);
+
+    // What is on screen during the review is drawn from the same captured pixels.
+    let session = fixture.store.open(fixture.id).unwrap();
+    let asset = &session.journal.assets[0];
+    let captured = fixture.store.read_pixels(fixture.id, asset).unwrap();
+    let annotations = session.workflow.annotations(asset.id).unwrap();
+    let reviewed = annotate(captured, annotations, 1., false).unwrap();
+    let (width, height, pixels) = decode(&file);
+    assert_eq!((width, height), (170, 65));
+    assert_eq!(pixels, reviewed.rgba);
+    let has = |colour: [u8; 4]| pixels.as_chunks::<4>().0.contains(&colour);
+    assert!(has([0xFF, 0x5B, 0x35, 255]) && has([0x16, 0x17, 0x16, 255]));
+
+    let image = &json(&bundle, "workflow.json")["steps"][0]["evidence"]["before"];
+    assert_eq!(image["cropped"], true);
+    assert_eq!(
+        (&image["width"], &image["height"]),
+        (&170.into(), &65.into())
+    );
+    let origin = serde_json::json!({"x": -10.0, "y": -20.0});
+    assert_eq!(image["windowOrigin"], origin);
+    // All places are in the cropped image. What is outside it is left out.
+    let source = "human-authored";
+    let label = &image["annotations"][2];
+    assert_eq!(label["text"], "*Free* slot");
+    assert_eq!(
+        (&label["area"]["x"], &label["area"]["y"]),
+        (&80.into(), &10.into())
+    );
+    let expected = serde_json::json!([
+        {"kind": "highlight", "area": {"x": 30, "y": 20, "width": 30, "height": 10}, "source": source},
+        {"kind": "arrow", "from": {"x": -5, "y": 25}, "to": {"x": 24, "y": 25}, "source": source},
+        {"kind": "label", "text": "*Free* slot", "area": label["area"], "source": source},
+    ]);
+    assert_eq!(image["annotations"], expected);
+    let guide = markdown(&bundle);
+    for line in [
+        "Before, taken at 901 ms. Cropped by the author.",
+        r"- **Before image, annotation 3 (human-authored, not part of the screen):** Label at 80, 10: \*Free\* slot",
+        "- **After image, annotation 1 (human-authored, not part of the screen):** Highlight around \
+         30 × 10 pixels at 30, 20.",
+    ] {
+        assert!(guide.contains(line), "{line}\n{guide}");
+    }
+}
+
+#[test]
+fn nothing_outside_a_crop_is_in_the_bundle() {
+    let fixture = one_large_image();
+    fixture.finish_review();
+    let whole = fixture.export("whole").unwrap();
+    assert!(has_pixel(&whole, SECRET_PIXEL));
+    annotate_first_image(&fixture, |all| all.crop = Some(CROP));
+    // What was confirmed is no longer what would be exported.
+    assert!(matches!(fixture.preview(), Err(Error::Remaining(_))));
+    fixture.finish_review();
+    let cropped = fixture.export("cropped").unwrap();
+    assert_sound(&cropped);
+    assert!(!has_pixel(&cropped, SECRET_PIXEL));
+    // Nothing follows the image in its file, where it could be hidden.
+    let file = &files(&cropped)["screenshots/step-001-before.png"];
+    assert!(file.ends_with(&[b"IEND".as_slice(), &[0xAE, 0x42, 0x60, 0x82]].concat()));
+    // It is still whole here.
+    let session = fixture.store.open(fixture.id).unwrap();
+    let asset = &session.journal.assets[0];
+    let captured = fixture.store.read_pixels(fixture.id, asset).unwrap();
+    assert_eq!((captured.width, captured.height), (200, 100));
+
+    // A crop that makes no sense never means the whole image.
+    fixture.tamper(|workflow| {
+        let image = &mut workflow["annotations"]["asset-001"];
+        image["crop"]["x"] = 5000.into();
+    });
+    let error = fixture.preview().unwrap_err();
+    assert!(matches!(error, Error::Image(StepId(1), Moment::Before, _)));
+}
+
+#[test]
+fn annotations_stay_in_place_on_an_image_that_is_redacted_later() {
+    let fixture = one_large_image();
+    annotate_first_image(&fixture, |all| {
+        draw_everything(all);
+        all.crop = None;
+    });
+    fixture.finish_review();
+    let before = fixture.export("before").unwrap();
+    assert!(has_pixel(&before, SECRET_PIXEL));
+
+    let mut session = fixture.store.open(fixture.id).unwrap();
+    let area = demonstral_policy::MaskedArea {
+        x: 186,
+        y: 86,
+        width: 10,
+        height: 10,
+    };
+    let image = session.journal.assets[0].id;
+    let (_, removal) = session.redact_image(image, vec![area]).unwrap();
+    let workflow = &session.workflow;
+    fixture.store.remove(fixture.id, workflow, removal).unwrap();
+    assert_eq!(session.workflow.undecided().count(), 1);
+    fixture.finish_review();
+    let after = fixture.export("after").unwrap();
+    assert!(!has_pixel(&after, SECRET_PIXEL));
+    let assets = fs::read_dir(fixture.folder().join("assets")).unwrap();
+    assert_eq!(assets.count(), 1);
+
+    let path = "screenshots/step-001-before.png";
+    let [(_, _, before_pixels), (width, _, after_pixels)] =
+        [&before, &after].map(|bundle| decode(&files(bundle)[path]));
+    let pixels = before_pixels.chunks(4).zip(after_pixels.chunks(4));
+    for (index, (before, after)) in pixels.enumerate() {
+        let (x, y) = (index as u32 % width, index as u32 / width);
+        let is_covered = (186..196).contains(&x) && (86..96).contains(&y);
+        let expected = if is_covered { &[0, 0, 0, 255] } else { before };
+        assert_eq!(after, expected, "{x}, {y}");
+    }
+    let drawn = |bundle: &Path| {
+        let workflow = json(bundle, "workflow.json");
+        workflow["steps"][0]["evidence"]["before"]["annotations"].clone()
+    };
+    assert_eq!(drawn(&before), drawn(&after));
 }

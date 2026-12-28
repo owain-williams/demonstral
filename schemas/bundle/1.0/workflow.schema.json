@@ -527,6 +527,127 @@
       ],
       "additionalProperties": false
     },
+    "pixel": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "integer"
+        },
+        "y": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "additionalProperties": false
+    },
+    "pixelArea": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "y": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "additionalProperties": false
+    },
+    "annotation": {
+      "description": "Drawn by a person and never observed.",
+      "oneOf": [
+        {
+          "description": "An outline around the area.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "highlight"
+            },
+            "area": {
+              "$ref": "#/$defs/pixelArea"
+            },
+            "source": {
+              "const": "human-authored"
+            }
+          },
+          "required": [
+            "kind",
+            "area",
+            "source"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Points at the pixel in 'to'. Either end can be outside a cropped image.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "arrow"
+            },
+            "from": {
+              "$ref": "#/$defs/pixel"
+            },
+            "to": {
+              "$ref": "#/$defs/pixel"
+            },
+            "source": {
+              "const": "human-authored"
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "to",
+            "source"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "A text on a box that covers the area.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "label"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1
+            },
+            "area": {
+              "$ref": "#/$defs/pixelArea"
+            },
+            "source": {
+              "const": "human-authored"
+            }
+          },
+          "required": [
+            "kind",
+            "text",
+            "area",
+            "source"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
     "image": {
       "oneOf": [
         {
@@ -582,6 +703,17 @@
             "redacted": {
               "type": "boolean",
               "description": "Parts were covered in solid black."
+            },
+            "cropped": {
+              "type": "boolean",
+              "description": "A person left out what is around this part of the window."
+            },
+            "annotations": {
+              "description": "What a person drew on the image. Not part of what was on screen. In pixels from the top left corner of this image.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/annotation"
+              }
             }
           },
           "required": [
@@ -593,7 +725,9 @@
             "height",
             "pixelsPerPoint",
             "windowOrigin",
-            "redacted"
+            "redacted",
+            "cropped",
+            "annotations"
           ],
           "additionalProperties": false
         },

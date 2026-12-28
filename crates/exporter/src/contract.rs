@@ -225,6 +225,48 @@ pub struct Screenshot {
     pub window_origin: Point,
     /// Parts were covered in solid black.
     pub redacted: bool,
+    /// A person left out what is around this part of the window.
+    pub cropped: bool,
+    /// What a person drew on it. Not part of what was on screen.
+    pub annotations: Vec<Annotation>,
+}
+
+/// Something a person drew on an image, in pixels from the top left corner of the image as it is
+/// in the bundle.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Annotation {
+    /// An outline around this area.
+    Highlight {
+        area: PixelArea,
+        source: &'static str,
+    },
+    /// Points at `to`. Either end can be outside a cropped image.
+    Arrow {
+        from: Pixel,
+        to: Pixel,
+        source: &'static str,
+    },
+    /// A text on a box in this area.
+    Label {
+        text: String,
+        area: PixelArea,
+        source: &'static str,
+    },
+}
+
+#[derive(Serialize)]
+pub struct Pixel {
+    pub x: i64,
+    pub y: i64,
+}
+
+#[derive(Serialize)]
+pub struct PixelArea {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// One line of `events.jsonl`.

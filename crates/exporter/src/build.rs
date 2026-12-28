@@ -8,18 +8,20 @@ use std::{
 use demonstral_engine::{
     self as engine, CapturedText, LabelSource, NoImage, Point, SecureFieldCheck,
 };
-use demonstral_model::{self as model, AssetId, Decision};
+use demonstral_model::{self as model, Annotations, Area, AssetId, Decision, Mark, Spot};
 use demonstral_storage::{Session, SessionId, SessionStore};
 use serde::Serialize;
 
 use crate::{
-    Error, Moment, PreviewImage, Result,
+    Error, Moment, PreviewImage, Result, Source,
     contract::{
-        self, Action, BranchNote, Counts, Event, Evidence, FileEntry, GATE_RULE, Gate, Generator,
-        Image, Incomplete, Manifest, NO_PERMISSION, Notices, Pause, Recording, Review,
-        SCHEMA_VERSION, Screenshot, Statement, Step, Target, Text, Timing, UNTRUSTED, Workflow,
+        self, Action, Annotation, BranchNote, Counts, Event, Evidence, FileEntry, GATE_RULE, Gate,
+        Generator, Image, Incomplete, Manifest, NO_PERMISSION, Notices, Pause, Pixel, PixelArea,
+        Recording, Review, SCHEMA_VERSION, Screenshot, Statement, Step, Target, Text, Timing,
+        UNTRUSTED, Workflow,
     },
-    files::Files,
+    draw,
+    files::{Files, sha256},
     markdown::{self, Section},
     screenshot_path,
 };
@@ -345,24 +347,46 @@ impl Pictures<'_> {
                 let problem = format!("{} is not listed", screenshot.asset);
                 failed(demonstral_storage::Error::Damaged(problem))
             })?;
+        let annotations = self.session.workflow.annotations(asset.id);
+        let annotations = annotations.cloned().unwrap_or_default();
         let path = match self.paths.get(&asset.id) {
             Some(path) => path.clone(),
             None => {
                 files.may_go_on()?;
-                let clean = self.store.read_clean_image(self.session.id, asset);
-                let clean = clean.map_err(failed)?;
+                let source = Source {
+                    asset: asset.clone(),
+                    annotations: annotations.clone(),
+                    scale: screenshot.mapping.scale,
+                };
+                let read = source.read(self.store, self.session.id);
+                let (size, image) = read.map_err(failed)?;
                 // Positions would be wrong, and it cannot be what was recorded.
-                if (clean.width, clean.height) != (screenshot.width, screenshot.height) {
+                if size != (screenshot.width, screenshot.height) {
                     let problem = format!("{} does not have the recorded size", asset.id);
                     return Err(failed(demonstral_storage::Error::Damaged(problem)));
                 }
-                let path = files.add_shared(screenshot_path(step, moment), &clean.png)?;
-                let image = || PreviewImage::new(&path, asset, &clean);
+                let png = image.encode()?;
+                let path = files.add_shared(screenshot_path(step, moment), &png)?;
+                let image = || PreviewImage {
+                    path: path.clone(),
+                    width: image.width,
+                    height: image.height,
+                    source,
+                    sha256: sha256(&png),
+                };
                 self.images.entry(path.clone()).or_insert_with(image);
                 self.paths.insert(asset.id, path.clone());
                 path
             }
         };
+        let size = (screenshot.width, screenshot.height);
+        // There is no image otherwise.
+        let visible = draw::visible_area(size, &annotations).ok_or_else(|| {
+            let problem = format!("{} is cropped to nothing", asset.id);
+            failed(demonstral_storage::Error::Damaged(problem))
+        })?;
+        let scale = screenshot.mapping.scale;
+        let screenshot = screenshot.cropped(visible);
         let (x, y) = screenshot.pixel_at(Point { x: 0., y: 0. });
         Ok(describe(Screenshot {
             path,
@@ -373,8 +397,53 @@ impl Pictures<'_> {
             pixels_per_point: screenshot.mapping.scale,
             window_origin: Point { x, y },
             redacted: asset.redacted,
+            cropped: (visible.width, visible.height) != size,
+            annotations: described(&annotations, visible, scale),
         }))
     }
+}
+
+/// What is drawn on an image, in words and numbers. Leaves out what cannot be seen because it is
+/// outside the visible part. A label never is.
+fn described(annotations: &Annotations, visible: Area, scale: f64) -> Vec<Annotation> {
+    let place = |area: Area| PixelArea {
+        x: area.x - visible.x,
+        y: area.y - visible.y,
+        width: area.width,
+        height: area.height,
+    };
+    let pixel = |at: Spot| Pixel {
+        x: i64::from(at.x) - i64::from(visible.x),
+        y: i64::from(at.y) - i64::from(visible.y),
+    };
+    let describe = |mark: &Mark| match mark {
+        Mark::Highlight(area) => Some(Annotation::Highlight {
+            area: place(area.within(&visible)?),
+            source: HUMAN,
+        }),
+        Mark::Arrow { from, to } => {
+            // One more, because a line straight across has no height.
+            let around = Area {
+                x: from.x.min(to.x),
+                y: from.y.min(to.y),
+                width: from.x.abs_diff(to.x).saturating_add(1),
+                height: from.y.abs_diff(to.y).saturating_add(1),
+            };
+            around.within(&visible)?;
+            Some(Annotation::Arrow {
+                from: pixel(*from),
+                to: pixel(*to),
+                source: HUMAN,
+            })
+        }
+        Mark::Label { text, .. } if text.trim().is_empty() => None,
+        Mark::Label { at, text } => Some(Annotation::Label {
+            text: text.clone(),
+            area: place(draw::label_area(*at, text, visible, scale)),
+            source: HUMAN,
+        }),
+    };
+    annotations.marks.iter().filter_map(describe).collect()
 }
 
 /// Leaves out the window's title and everything else that is not part of the contract.

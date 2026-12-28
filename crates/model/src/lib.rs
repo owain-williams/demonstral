@@ -4,13 +4,17 @@
 //! Must not depend on GPUI or macOS capture code (enforced by `demonstral-boundaries`).
 #![forbid(unsafe_code)]
 
+mod annotation;
 mod details;
 mod history;
 mod id;
 mod step;
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
+pub use annotation::{AnnotationId, Annotations, Area, Mark, Spot};
 pub use details::Details;
 pub use history::{History, Kind};
 pub use id::{AssetId, EventId, InvalidId, StepId};
@@ -26,6 +30,10 @@ pub struct Workflow {
     #[serde(default)]
     details: Details,
     steps: Vec<Step>,
+    /// Only of images that have some. Changed only through `annotate`, so that no change escapes
+    /// review.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    annotations: BTreeMap<AssetId, Annotations>,
     /// Number of the most recently issued step ID, so that IDs are never reused.
     last_step: u32,
     /// Increases with every change to anything above, including decisions.
@@ -175,6 +183,50 @@ impl Workflow {
         self.count(changed)
     }
 
+    /// What is drawn on an image, if there is anything.
+    pub fn annotations(&self, image: AssetId) -> Option<&Annotations> {
+        self.annotations.get(&image)
+    }
+
+    /// Every image with annotations.
+    pub fn annotated_images(&self) -> impl Iterator<Item = (AssetId, &Annotations)> {
+        let all = self.annotations.iter();
+        all.map(|(image, annotations)| (*image, annotations))
+    }
+
+    /// Changes what is drawn on an image. `events` are those that use it. If that makes a
+    /// difference, every reviewed step with one of them needs review again; an excluded one stays
+    /// excluded. Returns whether it did.
+    pub fn annotate(
+        &mut self,
+        image: AssetId,
+        events: &[EventId],
+        edit: impl FnOnce(&mut Annotations),
+    ) -> bool {
+        let old = self.annotations(image).cloned().unwrap_or_default();
+        let mut new = old.clone();
+        edit(&mut new);
+        new.tidy();
+        let changed = new != old;
+        if changed {
+            if new.is_empty() {
+                self.annotations.remove(&image);
+            } else {
+                self.annotations.insert(image, new);
+            }
+            self.reopen_reviewed(events);
+        }
+        self.count(changed)
+    }
+
+    fn reopen_reviewed(&mut self, events: &[EventId]) {
+        for step in &mut self.steps {
+            if step.decision() == Decision::Reviewed && step.has_any_of(events) {
+                step.reopen();
+            }
+        }
+    }
+
     /// Records the user's decision about a step. An incomplete step cannot be marked as
     /// reviewed; the error says what it lacks. Returns whether anything changed.
     pub fn decide(&mut self, id: StepId, decision: Decision) -> Result<bool, Vec<Missing>> {
@@ -186,22 +238,34 @@ impl Workflow {
 
     /// Follows a redaction: changes every text for which `rewrite` returns another. The steps
     /// with a changed text or one of these changed events need review again, also excluded ones.
+    /// The events have to include those of images whose annotations change.
     pub fn redact(&mut self, events: &[EventId], rewrite: impl Fn(&str) -> Option<String>) {
         if let Some(goal) = self.goal.as_deref().and_then(&rewrite) {
             self.set_goal(&goal);
         }
         self.edit_details(|details| details.rewrite(&rewrite));
         for step in &mut self.steps {
-            let has_event = step
-                .source_events
-                .iter()
-                .any(|event| events.contains(event));
-            if step.rewrite(&rewrite) || has_event {
+            if step.rewrite(&rewrite) || step.has_any_of(events) {
                 step.reopen();
             }
         }
+        for annotations in self.annotations.values_mut() {
+            annotations.rewrite(&rewrite);
+        }
         // Even if nothing here says so, what would be exported is no longer the same.
         self.count(true);
+    }
+
+    /// Moves the annotations of an image to the one that takes its place. That has the same size,
+    /// so everything stays where it is. Does not count as a change by itself.
+    pub fn replace_image(&mut self, old: AssetId, new: AssetId) {
+        replace_key(&mut self.annotations, old, new);
+    }
+
+    /// Forgets the annotations of images that are not there any more, for which `is_there` returns
+    /// false. Does not count as a change by itself.
+    pub fn forget_images(&mut self, is_there: impl Fn(AssetId) -> bool) {
+        self.annotations.retain(|image, _| is_there(*image));
     }
 
     /// Starts a new revision if something changed. Returns whether it did.
@@ -345,6 +409,12 @@ impl Workflow {
     }
 }
 
+fn replace_key(all: &mut BTreeMap<AssetId, Annotations>, old: AssetId, new: AssetId) {
+    if let Some(annotations) = all.remove(&old) {
+        all.insert(new, annotations);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,10 +537,52 @@ mod tests {
     }
 
     #[test]
+    fn annotating_reopens_every_reviewed_step_with_the_image() {
+        let mut workflow = Workflow::default();
+        let ids: Vec<_> = (1..=4)
+            .map(|n| workflow.add_step("Click", vec![EventId(n)]))
+            .collect();
+        for id in &ids {
+            workflow.decide(*id, Decision::Reviewed).unwrap();
+        }
+        workflow.decide(ids[2], Decision::Excluded).unwrap();
+        let image = AssetId(7);
+        let events = [1, 2, 3].map(EventId);
+        let label = |text: &str| Mark::Label {
+            at: Spot { x: 3, y: 4 },
+            text: text.into(),
+        };
+        assert!(workflow.annotate(image, &events, |all| all.marks.push(label(" Here "))));
+        let decisions = |workflow: &Workflow| -> Vec<_> {
+            workflow.steps().iter().map(Step::decision).collect()
+        };
+        use Decision::{Excluded, NeedsReview, Reviewed};
+        assert_eq!(
+            decisions(&workflow),
+            [NeedsReview, NeedsReview, Excluded, Reviewed]
+        );
+        assert_eq!(workflow.annotations(image).unwrap().marks, [label("Here")]);
+
+        let json = serde_json::to_string(&workflow).unwrap();
+        assert_eq!(serde_json::from_str::<Workflow>(&json).unwrap(), workflow);
+        // Neither of these is a change.
+        workflow.decide(ids[0], Reviewed).unwrap();
+        let revision = workflow.revision();
+        assert!(!workflow.annotate(image, &events, |all| all.marks = vec![label("Here ")]));
+        assert!(!workflow.annotate(AssetId(8), &events, |_| {}));
+        assert_eq!(workflow.revision(), revision);
+        assert_eq!(decisions(&workflow)[0], Reviewed);
+        // Nothing is left of the last one.
+        assert!(workflow.annotate(image, &events, |all| all.marks.clear()));
+        assert_eq!(workflow.annotated_images().count(), 0);
+    }
+
+    #[test]
     fn a_workflow_saved_before_details_existed_has_none() {
         let json = r#"{"goal":"Book a slot","steps":[],"lastStep":0}"#;
         let workflow: Workflow = serde_json::from_str(json).unwrap();
         assert_eq!(*workflow.details(), Details::default());
         assert_eq!(workflow.unresolved_items(), 0);
+        assert_eq!(workflow.annotated_images().count(), 0);
     }
 }
