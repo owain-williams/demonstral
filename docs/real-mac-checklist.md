@@ -62,7 +62,7 @@ Open a draft in the library. Start the fixture with `./scripts/fixture`. To repe
 
 ## Recorder panel and lifecycle
 
-Open a draft, choose a Fixture window, press Start recording and click in that window. The recording is "Suspended" until you do, because Demonstral's own window is active. This build records only timing, so Steps stays at 0. A session's `journal.jsonl` shows what was kept.
+Open a draft, choose a Fixture window, press Start recording and click in that window. The recording is "Suspended" until you do, because Demonstral's own window is active. Steps counts the clicks that are saved. A session's `journal.jsonl` shows what was kept.
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
@@ -99,6 +99,25 @@ Start the fixture with `./scripts/fixture`, choose Fixture Controls and start re
 | AS-13 | All text fits in the panel for each reason, and VoiceOver reads the state and the reason | not yet verified | | | | |
 | AS-14 | Opening a menu bar extra such as Wi-Fi or Control Centre over Fixture Controls, a system dialog in front of it, and a notification on it each suspend, and recording resumes when they are gone. The recorder panel, the Dock and the menu bar do not suspend, also when the panel is over the window | not yet verified | | | | |
 | AS-15 | Try several ordinary apps, including a browser and one built with Electron. Note any that always suspends because it cannot report focus, or because a tool floats above it | not yet verified | | | | |
+
+## Clicks
+
+Start the fixture with `./scripts/fixture`, choose Fixture Controls unless the item says otherwise, start recording and click once in the window's background so that recording begins. That click does not count.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| CL-01 | Clicking Approve in Fixture Controls raises Steps by one. After Stop there is one step, "Click “Approve” (button)", with the right time, app, window title and bounds | not yet verified | | | | |
+| CL-02 | Clicking the "Mystery" box gives one step with a point in the window, marked as fallback evidence and "Secure-field check unavailable", with no role or label | not yet verified | | | | |
+| CL-03 | Clicking Passcode suspends and adds no step. `journal.jsonl` has a gap and neither "Passcode" nor coordinates. Repeat with a password field on a local web page | not yet verified | | | | |
+| CL-04 | Clicks in another Fixture window, another app, the Dock where it overlaps Fixture Controls, and the menu bar add no step | not yet verified | | | | |
+| CL-05 | Moving the recorder panel over Fixture Controls and clicking or dragging it, including its buttons, adds no step | not yet verified | | | | |
+| CL-06 | Clicks in Fixture Controls while paused add no step, and neither does the click that returns to it from another app | not yet verified | | | | |
+| CL-07 | Dragging the card in Fixture Canvas, right-clicking and Control-clicking add no step. A double-click adds two | not yet verified | | | | |
+| CL-08 | Ten quick clicks on Approve add ten steps in order, and the mouse stays smooth. Note any "Recording incomplete" message | not yet verified | | | | |
+| CL-09 | With the window on a display left of or above the main one, and on a Retina display, points and bounds within the window are right | not yet verified | | | | |
+| CL-10 | Clicking links and buttons in a browser and in an Electron app gives the right role and label, or the fallback. Note any that is left out or marked incomplete | not yet verified | | | | |
+| CL-11 | Turning off Input Monitoring during a recording suspends it. After turning it on again and pressing Resume, clicks are recorded. Note whether Demonstral has to be reopened | not yet verified | | | | |
+| CL-12 | The step list is readable in light and dark, and VoiceOver reads each step with its details | not yet verified | | | | |
 
 ## Fixture app
 

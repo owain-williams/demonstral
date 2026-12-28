@@ -387,7 +387,7 @@ fn unreadable_sessions_are_explained_and_left_unchanged() {
         id
     };
     let newer = r#""schemaVersion": 99"#;
-    let session = r#""schemaVersion": 2"#;
+    let session = r#""schemaVersion": 3"#;
     let workflow = r#""schemaVersion": 1"#;
     let cases = [
         (damage("session.json", "{", ""), "session.json", true),
@@ -470,4 +470,33 @@ fn missing_assets_are_reported() {
         ]
     );
     assert_eq!(session.journal.events.len(), 2);
+}
+
+#[test]
+fn every_recorded_event_becomes_one_step() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(root.path());
+    for is_finished in [true, false] {
+        let id = ready_session(&store);
+        let mut recording = store.start_recording(id).unwrap();
+        let first = recording.append(1, checkpoint("a"), vec![]).unwrap();
+        let second = recording.append(2, checkpoint("b"), vec![]).unwrap();
+        if is_finished {
+            recording.finish(9).unwrap();
+            let saved = document::read_workflow(&store.dir(id)).unwrap();
+            assert_eq!(saved.steps().len(), 2);
+        } else {
+            drop(recording);
+        }
+        let workflow = store.open(id).unwrap().workflow;
+        let steps: Vec<_> = workflow
+            .steps()
+            .iter()
+            .map(|step| (step.id.0, &*step.instruction, step.source_events.clone()))
+            .collect();
+        assert_eq!(steps, [(1, "a", vec![first]), (2, "b", vec![second])]);
+        // Opening again, or after an edit, adds nothing.
+        store.save_workflow(id, &workflow).unwrap();
+        assert_eq!(store.open(id).unwrap().workflow, workflow);
+    }
 }

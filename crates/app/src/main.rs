@@ -1,6 +1,7 @@
 //! Demonstral desktop app: presentation only. Capture lives in `demonstral-platform`.
 
 mod assets;
+mod capture;
 mod library;
 mod new_demonstration;
 mod recorder;

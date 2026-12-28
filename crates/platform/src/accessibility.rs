@@ -82,6 +82,22 @@ impl Element {
         Self::new(unsafe { AXUIElement::new_application(pid) })
     }
 
+    /// Stands for whatever is in front, of any app.
+    pub fn system_wide() -> Self {
+        // SAFETY: takes no arguments and has no preconditions.
+        Self::new(unsafe { AXUIElement::new_system_wide() })
+    }
+
+    /// The process this belongs to.
+    pub fn pid(&self) -> Result<i32, AXError> {
+        let mut pid = 0;
+        // SAFETY: the call only writes the number.
+        match unsafe { self.0.pid(NonNull::from(&mut pid)) } {
+            AXError::Success => Ok(pid),
+            error => Err(error),
+        }
+    }
+
     /// The timeout applies to one element only, so every new one needs it.
     fn new(element: CFRetained<AXUIElement>) -> Self {
         // SAFETY: the element is valid and the timeout is positive.

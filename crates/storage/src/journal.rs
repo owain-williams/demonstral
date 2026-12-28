@@ -8,7 +8,7 @@ use std::{
     path::{Component, Path},
 };
 
-use demonstral_engine::{Event, Gap, Lifecycle, gaps};
+use demonstral_engine::{Event, Gap, Incomplete, Lifecycle, gaps};
 use demonstral_model::{AssetId, EventId};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,7 @@ pub enum Record {
     Lifecycle(Lifecycle),
     Event(Event),
     Asset(Asset),
+    Incomplete(Incomplete),
 }
 
 /// A captured file, saved before the journal mentions it.
@@ -39,6 +40,8 @@ pub struct Journal {
     pub lifecycle: Vec<Lifecycle>,
     pub events: Vec<Event>,
     pub assets: Vec<Asset>,
+    /// Where interactions may be missing, in the order this was noticed.
+    pub incomplete: Vec<Incomplete>,
     /// The last record was cut short, so it was ignored.
     pub ignored_last_record: bool,
 }
@@ -104,6 +107,7 @@ impl Journal {
                 }
                 self.assets.push(asset);
             }
+            Record::Incomplete(incomplete) => self.incomplete.push(incomplete),
         }
         Ok(())
     }

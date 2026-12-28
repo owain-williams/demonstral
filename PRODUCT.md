@@ -11,7 +11,7 @@ web
 - **App:** native macOS-first desktop app in Rust with GPUI. The `web` value above is the closest one the schema allows (`web`, `ios`, `android`, `adaptive`); it does not mean the app has a browser interface. iOS and Android guidance does not apply.
 - **App tokens:** `brand/design/tokens.json`.
 - **Web surfaces (marketing site and similar):** `brand/design/tokens.css`. Framework and host are undecided.
-- **Status:** the library creates, lists, opens and deletes named drafts, which are stored locally. Opening a draft shows permission status, lets the user choose one window and manages blocked apps. A recording can be started, paused, resumed and stopped from an always-on-top panel, but keeps only its timing. It suspends itself when the chosen window is not safely in use; this is tested only with a stand-in for macOS. None of this has been checked by a person on a real Mac. Durable storage and crash recovery are tested with synthetic events only; capturing interactions and screenshots, review and export are not implemented. A developer probe has tried part of the macOS capture approach; `docs/capture-trial.md` lists what is still unverified. See `README.md`.
+- **Status:** the library creates, lists, opens and deletes named drafts, which are stored locally. Opening a draft shows permission status, lets the user choose one window and manages blocked apps. A recording can be started, paused, resumed and stopped from an always-on-top panel, and keeps single clicks, each of which becomes a step with its target and time. It suspends itself when the chosen window is not safely in use; this and click capture are tested only with a stand-in for macOS. None of this has been checked by a person on a real Mac. Durable storage and crash recovery are tested with synthetic events only; capturing other interactions and screenshots, editing steps and export are not implemented. A developer probe has tried part of the macOS capture approach; `docs/capture-trial.md` lists what is still unverified. See `README.md`.
 
 ## Users
 
@@ -46,7 +46,7 @@ Which agents or tools consume the bundle is undecided.
 
 ## Capabilities and Constraints
 
-Of the behaviour below, only visible recording state, immediate pause and stop, and automatic suspension exist, for recordings that keep timing alone. These are the product rules future work must preserve:
+Of the behaviour below, only visible recording state, immediate pause and stop, and automatic suspension exist, for recordings of single clicks. These are the product rules future work must preserve:
 
 - Recording is never invisible. Capture state, source scope, elapsed time, and pause and stop controls are always clear.
 - Stop and pause respond immediately.

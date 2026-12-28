@@ -8,8 +8,8 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Gate, Interruption, Interval, InvalidTransition, NotRecording, PauseReason,
-    SessionAction, SessionState, SuspendReason,
+    Action, Gate, Incomplete, IncompleteCause, Interruption, Interval, InvalidTransition,
+    NotRecording, PauseReason, SessionAction, SessionState, SuspendReason,
 };
 use demonstral_policy::Surroundings;
 
@@ -71,6 +71,10 @@ struct Live {
     /// What the last check found, and when that was.
     risk: Option<SuspendReason>,
     checked_at: u64,
+    /// When the checks last went from finding a risk to finding none.
+    safe_since: u64,
+    /// The start of the latest stretch of recording, and its end if it has ended.
+    stretch: (u64, Option<u64>),
     queue: VecDeque<Entry>,
     steps: usize,
     problem: Option<String>,
@@ -80,6 +84,7 @@ enum Entry {
     /// Made by the user or by a check, so there are few of these.
     Change(SessionAction, u64),
     Observation(Observation),
+    Incomplete(Incomplete),
 }
 
 impl LiveRecording {
@@ -92,6 +97,8 @@ impl LiveRecording {
                 // Nothing has been checked yet.
                 risk: Some(SuspendReason::PolicyUnavailable),
                 checked_at: 0,
+                safe_since: 0,
+                stretch: (0, None),
                 queue: VecDeque::new(),
                 steps: 0,
                 problem: None,
@@ -119,12 +126,27 @@ impl LiveRecording {
         live.gate.interval().filter(|_| live.risk.is_none())
     }
 
+    /// The current stretch of recording, and the time in milliseconds, for something that
+    /// happened at `at`. `None` if that was before this stretch, even if it is only noticed
+    /// now, or if nothing may be observed.
+    pub fn interval_at(&self, at: Instant) -> Option<(Interval, u64)> {
+        let at_ms = self.ms(at);
+        let live = self.live();
+        let interval = live.gate.interval().filter(|_| live.risk.is_none())?;
+        // In the same millisecond, the order is unknown.
+        (at_ms > live.stretch.0.max(live.safe_since)).then_some((interval, at_ms))
+    }
+
     /// Suspends or resumes as the surroundings require. Returns whether that changed
     /// anything, which then has to be saved.
     pub fn check(&self, surroundings: Surroundings, now: Instant) -> bool {
         let at_ms = self.ms(now);
         let mut live = self.live();
-        live.risk = surroundings.risk();
+        let risk = surroundings.risk();
+        if live.risk.is_some() && risk.is_none() {
+            live.safe_since = at_ms;
+        }
+        live.risk = risk;
         live.checked_at = at_ms;
         live.respond(at_ms)
     }
@@ -172,13 +194,26 @@ impl LiveRecording {
         self.live().change(action, self.ms(now))
     }
 
-    /// Accepts an observation for saving, or drops it for good.
+    /// Remembers that interactions between these times may be missing. Only the part in the
+    /// latest stretch of recording counts. Returns whether there is something to save.
+    pub fn mark_incomplete(&self, from: Instant, until: Instant, cause: IncompleteCause) -> bool {
+        let (from, until) = (self.ms(from), self.ms(until));
+        self.live().mark_incomplete(from, until, cause)
+    }
+
+    /// Accepts an observation for saving, or drops it for good. If there is no room, that
+    /// moment is marked as incomplete, which then has to be saved.
     pub fn offer(&self, observation: Observation) -> Result<(), Refused> {
         let mut live = self.live();
         live.gate
             .admit(observation.during)
             .map_err(|NotRecording| Refused::NotRecording)?;
         if live.queue.len() >= QUEUE {
+            live.mark_incomplete(
+                observation.at_ms,
+                observation.at_ms,
+                IncompleteCause::QueueFull,
+            );
             return Err(Refused::QueueFull);
         }
         live.queue.push_back(Entry::Observation(observation));
@@ -231,8 +266,40 @@ impl LiveRecording {
 impl Live {
     fn change(&mut self, action: SessionAction, at_ms: u64) -> Result<(), InvalidTransition> {
         let at_ms = self.gate.apply(action, at_ms)?;
+        if self.gate.interval().is_some() {
+            self.stretch = (at_ms, None);
+        } else {
+            self.stretch.1.get_or_insert(at_ms);
+        }
         self.queue.push_back(Entry::Change(action, at_ms));
         Ok(())
+    }
+
+    fn mark_incomplete(&mut self, from_ms: u64, until_ms: u64, cause: IncompleteCause) -> bool {
+        let (began, ended) = self.stretch;
+        let start_ms = from_ms.max(began);
+        let end_ms = until_ms.min(ended.unwrap_or(u64::MAX));
+        let can_save = matches!(
+            self.gate.state(),
+            SessionState::Recording | SessionState::Paused(_)
+        );
+        if !can_save || start_ms > end_ms {
+            return false;
+        }
+        // Keeps the queue short however much is missed.
+        if let Some(Entry::Incomplete(last)) = self.queue.back_mut()
+            && last.cause == cause
+        {
+            last.start_ms = last.start_ms.min(start_ms);
+            last.end_ms = last.end_ms.max(end_ms);
+        } else {
+            self.queue.push_back(Entry::Incomplete(Incomplete {
+                start_ms,
+                end_ms,
+                cause,
+            }));
+        }
+        true
     }
 
     fn is_stale(&self, now_ms: u64) -> bool {
@@ -267,6 +334,7 @@ fn write(writer: &mut Option<Recording>, entry: Entry) -> Result<(), Error> {
     };
     match entry {
         Entry::Change(action, at_ms) => recording.transition(action, at_ms),
+        Entry::Incomplete(incomplete) => recording.mark_incomplete(incomplete),
         Entry::Observation(observation) => {
             let images = observation.images.iter();
             let evidence = images
@@ -291,7 +359,7 @@ pub enum ResumeRefused {
 pub enum Refused {
     /// Recording was paused or stopped, now or since it was observed.
     NotRecording,
-    /// The disk is not keeping up. What was missed has to be marked as incomplete.
+    /// The disk is not keeping up. The moment is marked as incomplete instead.
     QueueFull,
 }
 
@@ -524,19 +592,80 @@ mod tests {
         for _ in 0..QUEUE {
             test.offer(during, 1, "queued").unwrap();
         }
-        assert_eq!(test.offer(during, 1, "queued"), Err(Refused::QueueFull));
+        for at_ms in [2, 7] {
+            let refused = test.offer(during, at_ms, SECRET);
+            assert_eq!(refused, Err(Refused::QueueFull));
+        }
         test.live.pause(test.at(10)).unwrap();
         test.live.save();
         assert_eq!(test.live.status(test.at(20)).steps, QUEUE);
-        assert_eq!(test.open_gaps(), 1);
+        // While it is still being recorded.
+        let journal = crate::Journal::read(&test.dir(), false).unwrap();
+        assert_eq!(journal.gaps().len(), 1);
+        assert_eq!(journal.events.len(), QUEUE);
+        let missed = Incomplete {
+            start_ms: 2,
+            end_ms: 7,
+            cause: IncompleteCause::QueueFull,
+        };
+        assert_eq!(journal.incomplete, [missed]);
+        assert!(!contains(&test.dir(), SECRET));
     }
 
-    impl Fixture {
-        /// Reads the journal of a session that is still being recorded.
-        fn open_gaps(&self) -> usize {
-            let journal = crate::Journal::read(&self.dir(), false).unwrap();
-            journal.gaps().len()
+    #[test]
+    fn what_happened_before_a_stretch_does_not_count_as_part_of_it() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(root.path());
+        let recording = store.start_recording(ready_session(&store)).unwrap();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let accepts = |live: &LiveRecording, ms| live.interval_at(at(ms)).is_some();
+
+        let live = LiveRecording::new(recording, start);
+        assert!(!accepts(&live, 5));
+        live.check(SAFE, at(10));
+        assert!(!accepts(&live, 5), "before the first check");
+        assert!(!accepts(&live, 10));
+        assert!(accepts(&live, 11));
+
+        live.pause(at(100)).unwrap();
+        assert!(!accepts(&live, 90));
+        live.resume(at(200)).unwrap();
+        for (ms, expected) in [(90, false), (150, false), (200, false), (201, true)] {
+            assert_eq!(accepts(&live, ms), expected, "{ms}");
         }
+
+        live.check(AWAY, at(300));
+        assert!(!accepts(&live, 250));
+        live.check(SAFE, at(400));
+        assert!(!accepts(&live, 350));
+        assert_eq!(live.interval_at(at(450)).unwrap().1, 450);
+    }
+
+    #[test]
+    fn only_the_recorded_part_is_marked_as_incomplete() {
+        let test = Fixture::new();
+        let mark = |from, until| {
+            let cause = IncompleteCause::ObserverStopped;
+            test.live
+                .mark_incomplete(test.at(from), test.at(until), cause)
+        };
+        test.live.pause(test.at(100)).unwrap();
+        // Noticed after the pause began, and entirely within it.
+        assert!(mark(50, 150));
+        assert!(!mark(110, 150));
+        test.live.resume(test.at(200)).unwrap();
+        assert!(mark(150, 250));
+        test.live.stop(test.at(300)).unwrap();
+        assert!(!mark(250, 300));
+        test.live.save();
+        let journal = test.open().journal;
+        let marked: Vec<_> = journal
+            .incomplete
+            .iter()
+            .map(|part| (part.start_ms, part.end_ms))
+            .collect();
+        assert_eq!(marked, [(50, 100), (200, 250)]);
     }
 
     fn suspended(reason: SuspendReason) -> SessionState {

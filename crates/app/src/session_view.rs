@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use demonstral_engine::{Interruption, SessionState};
+use demonstral_engine::{
+    Action, Event, Image, Incomplete, IncompleteCause, Interruption, LabelSource, NoImage,
+    SecureFieldCheck, SessionState, Target, role_name,
+};
 use demonstral_platform::AppWindow;
 use demonstral_storage::{LiveRecording, MissingAsset, Result, Session, SessionId};
 use gpui::{
@@ -154,16 +157,11 @@ fn steps(session: &Session, cx: &Context<SessionView>) -> AnyElement {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .children(
-                no_steps(session.journal.events.len())
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, line)| {
-                        div()
-                            .when(index > 0, |line| line.text_color(colors.muted))
-                            .child(text!(id = ("empty", index), line))
-                    }),
-            )
+            .children(no_steps().into_iter().enumerate().map(|(index, line)| {
+                div()
+                    .when(index > 0, |line| line.text_color(colors.muted))
+                    .child(text!(id = ("empty", index), line))
+            }))
             .into_any_element();
     }
     div()
@@ -174,6 +172,7 @@ fn steps(session: &Session, cx: &Context<SessionView>) -> AnyElement {
             div()
                 .id(("step", index))
                 .role(Role::ListItem)
+                .debug_selector(move || format!("step-{index}"))
                 .flex()
                 .gap(px(16.))
                 .py(px(12.))
@@ -190,23 +189,115 @@ fn steps(session: &Session, cx: &Context<SessionView>) -> AnyElement {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(text!(id = "instruction", step.instruction.clone())),
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(text!(id = "instruction", step.instruction.clone()))
+                        .children(
+                            step.source_events
+                                .iter()
+                                .filter_map(|id| {
+                                    let events = &session.journal.events;
+                                    let index = events.binary_search_by_key(id, |event| event.id);
+                                    Some(&events[index.ok()?])
+                                })
+                                .flat_map(observed)
+                                .enumerate()
+                                .map(|(index, line)| {
+                                    div()
+                                        .text_color(colors.muted)
+                                        .child(text!(id = ("observed", index), line))
+                                }),
+                        ),
                 )
         }))
         .into_any_element()
 }
 
-/// What to say when there are no steps, and what to do about it.
-fn no_steps(events: usize) -> [String; 2] {
-    if events > 0 {
-        return [
-            "No steps yet.".into(),
-            format!(
-                "{} saved, but not turned into steps.",
-                ui::count(events, "recorded event is", "recorded events are")
-            ),
-        ];
+/// What was recorded for a step: when, where, the target and the evidence.
+fn observed(event: &Event) -> Vec<String> {
+    let time = format!("At {}", ui::format_duration(event.at_ms));
+    let Action::Click(click) = &event.action else {
+        return vec![time];
+    };
+    let title = click.window.title.as_deref().unwrap_or("Untitled window");
+    let mut lines = vec![format!("{time} in {}: {title}", click.window.app)];
+    match &click.target {
+        Target::Accessibility {
+            role,
+            label,
+            bounds,
+        } => {
+            let label = match label {
+                Some(label) => {
+                    let source = match label.source {
+                        LabelSource::Title => "title",
+                        LabelSource::Description => "description",
+                    };
+                    format!("“{}” (from its {source})", label.text)
+                }
+                None => "no label available".into(),
+            };
+            let bounds = match bounds {
+                Some(bounds) => format!(
+                    "{:.0} × {:.0} points at {:.0}, {:.0} in the window",
+                    bounds.width, bounds.height, bounds.x, bounds.y
+                ),
+                None => "position unavailable".into(),
+            };
+            lines.push(format!(
+                "Target from macOS Accessibility: {}, {label}, {bounds}",
+                role_name(role)
+            ));
+        }
+        Target::Fallback {
+            at,
+            secure_field_check: SecureFieldCheck::Unavailable,
+        } => {
+            lines.push(format!(
+                "Fallback evidence: point {:.0}, {:.0} in the window. This does not identify \
+                 the control.",
+                at.x, at.y
+            ));
+            lines.push("Secure-field check unavailable".into());
+        }
     }
+    let (Image::Unavailable(before), Image::Unavailable(after)) = (click.before, click.after);
+    lines.extend(
+        [("Before", before), ("After", after)]
+            .map(|(name, reason)| format!("{name} image unavailable: {}", no_image(reason))),
+    );
+    lines
+}
+
+fn no_image(reason: NoImage) -> &'static str {
+    match reason {
+        NoImage::NotSupported => "this version of Demonstral could not take screenshots",
+    }
+}
+
+fn describe_incomplete(part: &Incomplete) -> String {
+    let (start, end) = (
+        ui::format_duration(part.start_ms),
+        ui::format_duration(part.end_ms),
+    );
+    let when = if start == end {
+        format!("at {start}")
+    } else {
+        format!("from {start} to {end}")
+    };
+    let cause = match part.cause {
+        IncompleteCause::QueueFull => "too much happened at once",
+        IncompleteCause::ObserverStopped => "macOS stopped reporting mouse clicks",
+        IncompleteCause::CheckFailed => {
+            "Demonstral could not check that a click was safe to record"
+        }
+    };
+    format!("{when}, because {cause}")
+}
+
+/// What to say when there are no steps, and what to do about it.
+fn no_steps() -> [String; 2] {
     [
         "This recording has no steps.".into(),
         format!(
@@ -236,6 +327,14 @@ fn problems(session: &Session) -> Vec<(&'static str, String)> {
             message.push_str(" The last entry was only partly written and has been left out.");
         }
         problems.push(("Recording interrupted", message));
+    }
+    if !session.journal.incomplete.is_empty() {
+        let parts = session.journal.incomplete.iter();
+        let list: Vec<_> = parts.map(describe_incomplete).collect();
+        problems.push((
+            "Recording incomplete",
+            format!("Clicks may be missing {}.", list.join("; ")),
+        ));
     }
     if !session.missing_assets.is_empty() {
         let list: Vec<_> = session

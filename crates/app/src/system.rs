@@ -2,7 +2,7 @@
 
 use std::{any::Any, sync::Arc};
 
-use demonstral_platform::{AppWindow, Frame, Guard, Outline, Permission};
+use demonstral_platform::{AppWindow, Frame, Guard, Handler, Observer, Outline, Permission};
 use demonstral_policy::Surroundings;
 use demonstral_storage::{BlockedAppsStore, SessionStore};
 
@@ -16,8 +16,15 @@ pub struct Services {
 /// Checks once whether a selected window is safely in use. Can take a moment.
 pub type Check = Box<dyn FnMut() -> Surroundings + Send>;
 
-/// What setting up and guarding a recording needs from macOS. There is deliberately nothing
-/// here that observes input or reads a window's pixels.
+/// What records one window.
+pub struct Watch {
+    pub check: Check,
+    /// Clicks are observed until this is dropped.
+    pub observer: Box<dyn Any>,
+}
+
+/// What setting up and making a recording needs from macOS. Only `watch` observes input, and
+/// nothing reads a window's pixels.
 pub trait System: Send + Sync {
     fn is_granted(&self, permission: Permission) -> bool;
     /// May show a macOS prompt.
@@ -26,8 +33,9 @@ pub trait System: Send + Sync {
     fn windows(&self) -> Vec<AppWindow>;
     /// Outlines an area of the screen until the result is dropped. Main thread only.
     fn outline(&self, frame: Frame, color: [f64; 3]) -> Option<Box<dyn Any>>;
-    /// Prepares to guard a recording of this window.
-    fn guard(&self, window: &AppWindow) -> Check;
+    /// Starts to observe clicks in this window, and prepares to guard its recording. Only for
+    /// a recording that the user has started.
+    fn watch(&self, window: &AppWindow, handler: Handler) -> Watch;
 }
 
 pub struct Mac;
@@ -49,9 +57,20 @@ impl System for Mac {
         Some(Box::new(Outline::new(frame, color)?))
     }
 
-    fn guard(&self, window: &AppWindow) -> Check {
+    fn watch(&self, window: &AppWindow, handler: Handler) -> Watch {
         let mut guard = Guard::new(window.id, window.pid);
-        Box::new(move || guard.surroundings())
+        let observer = Observer::start(window.id, window.pid, handler);
+        let is_working = observer.status();
+        Watch {
+            check: Box::new(move || {
+                let mut surroundings = guard.surroundings();
+                // macOS turns off the observer when a permission is withdrawn, which can show
+                // before the permission check does.
+                surroundings.has_permissions &= is_working();
+                surroundings
+            }),
+            observer: Box::new(observer),
+        }
     }
 }
 
@@ -60,7 +79,10 @@ pub mod fake {
     use std::{
         path::Path,
         sync::{Mutex, MutexGuard},
+        time::Instant,
     };
+
+    use demonstral_platform::{Found, Input};
 
     use demonstral_policy::App;
 
@@ -77,6 +99,8 @@ pub mod fake {
         pub outlines: Arc<Mutex<Vec<Frame>>>,
         /// What the guard finds.
         pub surroundings: Surroundings,
+        /// Present only while clicks are observed.
+        handler: Arc<Mutex<Option<Handler>>>,
     }
 
     impl Default for State {
@@ -87,6 +111,7 @@ pub mod fake {
                 windows: Vec::new(),
                 outlines: Arc::default(),
                 surroundings: Surroundings::SAFE,
+                handler: Arc::default(),
             }
         }
     }
@@ -94,6 +119,33 @@ pub mod fake {
     impl FakeMac {
         pub fn state(&self) -> MutexGuard<'_, State> {
             self.0.lock().unwrap()
+        }
+
+        pub fn is_observing(&self) -> bool {
+            self.state().handler.lock().unwrap().is_some()
+        }
+
+        /// Passes on input, if it is observed.
+        pub fn input(&self, input: Input) {
+            let handler = self.state().handler.clone();
+            if let Some(handler) = &mut *handler.lock().unwrap() {
+                handler(input);
+            }
+        }
+
+        /// Clicks, and returns whether anyone looked at what was clicked.
+        pub fn click(&self, at: Instant, found: Found) -> bool {
+            let mut was_seen = false;
+            let mut look = || {
+                was_seen = true;
+                found.clone()
+            };
+            self.input(Input::Down {
+                at,
+                look: &mut look,
+            });
+            self.input(Input::Up { is_click: true });
+            was_seen
         }
 
         /// The outlines on screen now.
@@ -129,9 +181,20 @@ pub mod fake {
             Some(Box::new(Shown(outlines, frame)))
         }
 
-        fn guard(&self, _: &AppWindow) -> Check {
+        fn watch(&self, _: &AppWindow, handler: Handler) -> Watch {
+            struct Observing(Arc<Mutex<Option<Handler>>>);
+            impl Drop for Observing {
+                fn drop(&mut self) {
+                    *self.0.lock().unwrap() = None;
+                }
+            }
+            let observed = self.state().handler.clone();
+            *observed.lock().unwrap() = Some(handler);
             let state = self.0.clone();
-            Box::new(move || state.lock().unwrap().surroundings)
+            Watch {
+                check: Box::new(move || state.lock().unwrap().surroundings),
+                observer: Box::new(Observing(observed)),
+            }
         }
     }
 

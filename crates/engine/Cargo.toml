@@ -13,3 +13,6 @@ workspace = true
 demonstral-model.workspace = true
 demonstral-policy.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

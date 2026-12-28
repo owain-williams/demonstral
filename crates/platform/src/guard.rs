@@ -1,6 +1,10 @@
 //! Whether the selected window is safely in use. Reports only the facts that
 //! `demonstral-policy` needs, never which other app or window it saw.
 
+mod look;
+
+pub use look::Found;
+
 use demonstral_policy::{Focus, Surroundings, WindowOwnership};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
@@ -330,15 +334,16 @@ fn overlap(a: CGRect, b: CGRect) -> bool {
 mod tests {
     use std::cell::{Cell, RefCell};
 
+    use demonstral_engine::LabelSource;
     use demonstral_policy::SuspendReason;
     use objc2_core_foundation::{CGPoint, CGSize};
 
     use super::*;
 
-    const APP: i32 = 7;
-    const OTHER: i32 = 8;
+    pub const APP: i32 = 7;
+    pub const OTHER: i32 = 8;
 
-    fn window(
+    pub fn window(
         id: u32,
         pid: i32,
         layer: i32,
@@ -354,7 +359,7 @@ mod tests {
             },
             alpha: 1.0,
             is_on_screen: true,
-            title: None,
+            title: Some("Synthetic".into()),
         }
     }
 
@@ -421,11 +426,38 @@ mod tests {
 
     const PLACE: (f64, f64, f64, f64) = (100.0, 100.0, 500.0, 400.0);
 
+    /// What a click finds: element 50, usually in window 1.
+    pub struct Control {
+        pub found: Result<u32, AXError>,
+        pub role: Result<String, AXError>,
+        pub title: Result<String, AXError>,
+        pub description: Result<String, AXError>,
+        pub secure: Secure,
+        pub parent: Result<u32, AXError>,
+        pub parent_role: &'static str,
+        pub parent_secure: Secure,
+    }
+
+    impl Default for Control {
+        fn default() -> Self {
+            Self {
+                found: Ok(50),
+                role: Err(AXError::NoValue),
+                title: Err(AXError::NoValue),
+                description: Err(AXError::NoValue),
+                secure: Secure::No,
+                parent: Ok(1),
+                parent_role: "AXWindow",
+                parent_secure: Secure::No,
+            }
+        }
+    }
+
     /// An app that keeps closed windows in the window list, as some do. Its elements are
     /// window IDs.
-    struct Fake {
-        front: Cell<i32>,
-        on_screen: RefCell<Vec<Window>>,
+    pub struct Fake {
+        pub front: Cell<i32>,
+        pub on_screen: RefCell<Vec<Window>>,
         off_screen: RefCell<Vec<Window>>,
         /// Windows that Accessibility knows.
         open: RefCell<Vec<Window>>,
@@ -434,11 +466,15 @@ mod tests {
         /// Closes this window as soon as the app is next asked for its windows, or for the
         /// one that has focus.
         closes_during_check: Cell<Option<u32>>,
+        pub focused_secure: Cell<Secure>,
+        pub app_at: Cell<Result<i32, AXError>>,
+        pub control: RefCell<Control>,
+        pub was_asked_for_control: Cell<bool>,
     }
 
     impl Fake {
         /// Shows window 1, while another app is active.
-        fn watched() -> Watch<Self> {
+        pub fn watched() -> Watch<Self> {
             let selected = window(1, APP, 0, PLACE);
             let fake = Self {
                 front: Cell::new(OTHER),
@@ -448,6 +484,10 @@ mod tests {
                 focused: Cell::new(1),
                 answers: Cell::new(true),
                 closes_during_check: Cell::new(None),
+                focused_secure: Cell::new(Secure::No),
+                app_at: Cell::new(Err(AXError::NoValue)),
+                control: RefCell::default(),
+                was_asked_for_control: Cell::new(false),
             };
             Watch::new(1, APP, fake)
         }
@@ -512,7 +552,7 @@ mod tests {
         }
 
         fn focused_control(&self) -> Result<Secure, AXError> {
-            Ok(Secure::No)
+            Ok(self.focused_secure.get())
         }
 
         fn is_ordinary(&self, _: &u32) -> bool {
@@ -521,6 +561,52 @@ mod tests {
 
         fn is_gone(&self, id: &u32) -> bool {
             !self.open.borrow().iter().any(|window| window.id == *id)
+        }
+    }
+
+    impl look::Controls for Fake {
+        fn app_at(&self, _: CGPoint) -> Result<i32, AXError> {
+            self.app_at.get()
+        }
+
+        fn control_at(&self, _: CGPoint) -> Result<u32, AXError> {
+            self.was_asked_for_control.set(true);
+            self.control.borrow().found
+        }
+
+        fn parent(&self, element: &u32) -> Result<u32, AXError> {
+            assert_eq!(*element, 50, "a window has no parent to follow");
+            self.control.borrow().parent
+        }
+
+        fn secure(&self, element: &u32) -> Secure {
+            let control = self.control.borrow();
+            if *element == 50 {
+                control.secure
+            } else {
+                control.parent_secure
+            }
+        }
+
+        fn role(&self, element: &u32) -> Result<String, AXError> {
+            let control = self.control.borrow();
+            if Ok(*element) == control.found {
+                control.role.clone()
+            } else {
+                Ok(control.parent_role.into())
+            }
+        }
+
+        fn label(&self, _: &u32, source: LabelSource) -> Result<String, AXError> {
+            let control = self.control.borrow();
+            match source {
+                LabelSource::Title => control.title.clone(),
+                LabelSource::Description => control.description.clone(),
+            }
+        }
+
+        fn frame(&self, _: &u32) -> Option<CGRect> {
+            Some(window(50, APP, 0, (120.0, 140.0, 80.0, 30.0)).frame)
         }
     }
 

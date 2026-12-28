@@ -6,7 +6,7 @@
 //! suspends or resumes it. While the recording is paused, its results are only used to decide
 //! whether Resume is allowed.
 
-use std::{sync::Arc, time::Duration};
+use std::{any::Any, sync::Arc, time::Duration};
 
 use demonstral_engine::{PauseReason, SessionState, SuspendReason};
 use demonstral_platform::AppWindow;
@@ -18,8 +18,9 @@ use gpui::{
 };
 
 use crate::{
+    capture::Capture,
     library::recording_availability,
-    system::Check,
+    system::{Check, System, Watch},
     theme::{self, CurrentAppearance, TOKENS},
     ui,
     workspace::{FocusNext, FocusPrevious},
@@ -48,6 +49,8 @@ pub struct Recorder {
     status: Status,
     /// Why the last press of Resume did nothing.
     refused: Option<SuspendReason>,
+    /// Observes clicks. `None` once the recording has ended.
+    observer: Option<Box<dyn Any>>,
     _guard: Task<()>,
     _tick: Task<()>,
     _quit: Subscription,
@@ -61,9 +64,16 @@ impl Recorder {
         name: String,
         window: &AppWindow,
         live: Arc<LiveRecording>,
-        check: Check,
+        system: &dyn System,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut capture = Capture::new(
+            live.clone(),
+            window.app.name.clone(),
+            cx.background_executor().clone(),
+        );
+        let Watch { check, observer } =
+            system.watch(window, Box::new(move |input| capture.receive(input)));
         let guard = guard(live.clone(), check, cx);
         let tick = cx.spawn(async move |this, cx| {
             loop {
@@ -84,6 +94,7 @@ impl Recorder {
         let quit = cx.on_app_quit(|this, cx| {
             // Fails only if it was stopped already.
             let _ = this.live.stop(cx.background_executor().now());
+            this.observer = None;
             // GPUI gives the returned future only a moment, so wait for the disk here.
             this.live.save();
             async {}
@@ -96,6 +107,7 @@ impl Recorder {
             status: live.status(cx.background_executor().now()),
             live,
             refused: None,
+            observer: Some(observer),
             _guard: guard,
             _tick: tick,
             _quit: quit,
@@ -152,6 +164,9 @@ impl Recorder {
         if self.status.risk != self.refused {
             self.refused = None;
         }
+        if matches!(self.status.state, SessionState::Stopping) || !self.is_active() {
+            self.observer = None;
+        }
         if was_active && !self.is_active() {
             cx.emit(RecorderEvent::Ended);
         }
@@ -185,6 +200,11 @@ impl Recorder {
     #[cfg(test)]
     pub fn live(&self) -> &LiveRecording {
         &self.live
+    }
+
+    #[cfg(test)]
+    pub fn shared_live(&self) -> Arc<LiveRecording> {
+        self.live.clone()
     }
 
     #[cfg(test)]
