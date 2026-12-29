@@ -42,7 +42,7 @@ With administrator access, `sudo tcpdump -i pktap,all -k NP -Q "proc = demonstra
 | Check | Fails if | Where |
 |---|---|---|
 | Source | Demonstral's own code uses networking, starts another program, loads something by URL, gives GPUI an HTTP client, or names telemetry or an updater. The only URLs it may open are those of System Settings | `crates/platform/tests/sources.rs` |
-| Dependencies | A package in the app, direct or indirect, mentions networking in its name or source and is not on the reviewed list, or a reviewed one has a feature on that lets it connect | `crates/boundaries/src/network.rs` |
+| Dependencies | A package in the app, direct or indirect, mentions networking in its name or source and is not on the reviewed list, or a reviewed one has another version than the one reviewed or a feature on that lets it connect | `crates/boundaries/src/network.rs` |
 | Built app | The binary imports a system function that opens or looks up a connection, links a networking framework or a library that is not part of macOS, or names a class that loads URLs. `scripts/bundle` runs this on every build, so an app that fails is not bundled | `scripts/local-only` |
 | Journey | In a synthetic recording, review and export, any unique text or position gets into the output of the app or a library, including when saving, deleting, exporting or opening fails and after a panic; or anything paused, suspended, redacted, deleted or excluded gets into a folder, ZIP or text-only export | `crates/app/src/workspace/journey_tests.rs` |
 | Preview | Remote images and links in captured or written text are requested or opened | the same file |
@@ -52,11 +52,11 @@ The journey and preview tests use a stand-in for macOS. The journey turns on all
 
 ### When a dependency is reported
 
-The dependency check names the package and what it mentions.
+The dependency check names the package, and what it mentions or which version was not reviewed. An upgrade of a reviewed package is reported because its new source may do something else with the network.
 
 1. Read what the package does with the network, and which of its features turn that on.
 2. If the app could make a connection with it, do not add it, or turn that feature off.
-3. Otherwise add it to `REVIEWED` with the reason, and with the features that have to stay off. The change is then part of the review of the pull request.
+3. Otherwise add it to `REVIEWED`, or its new version to its entry, with the reason, and with the features that have to stay off. The change is then part of the review of the pull request.
 
 An entry that is no longer needed is reported too.
 

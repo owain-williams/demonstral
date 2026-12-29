@@ -64,6 +64,7 @@ fn app_packages() -> Vec<Package> {
                 features: features.split(',').map(str::to_owned).collect(),
                 folder: folders[&key].clone(),
                 name: key.0,
+                version: key.1.trim_start_matches('v').to_owned(),
             }
         })
         .collect()
