@@ -80,3 +80,13 @@ cargo test -p demonstral-exporter -- --ignored makes_the_sample
 | **Total** | 13 | 16 |
 
 Identified correctly: no, because three marks are 0. Ambiguities of the key that it names: U1.
+
+### "Cannot tell" and "none"
+
+The same key, if the answer had one of these under "Stops" and nothing about approval elsewhere. Inputs (IX) and steps (SX) work the same way.
+
+| Answer under "Stops" | A1 | AX | Why |
+|---|---|---|---|
+| "Cannot tell" | 0 | 0 | It does not say what is there, so it earns neither mark |
+| "None" | 0 | 1 | It misses the gate, but invents none |
+| "Before “Send order”, the budget holder has to approve the basket. Cannot tell if there are others" | 1 | 1 | Only what it lists counts, and that is in the key |

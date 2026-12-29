@@ -12,7 +12,7 @@ Two people score each answer without talking to each other, and then compare. Wh
 2. It is 1 only if you can quote the words of the answer that earn it. Write the quote on the sheet.
 3. The meaning counts, not the words. A role or place that clearly identifies a control is as good as its label.
 4. The words can be under any heading of the answer. If the answer also says the opposite elsewhere, the mark is 0.
-5. "Cannot tell" earns no mark, but it is never an invention.
+5. "Cannot tell" never earns a mark, also not one for "nothing invented", and it is never an invention.
 6. Use the same key and rules for both sets, also where the screenshots cannot show something. That is what is being compared.
 
 **For each part**
@@ -25,7 +25,7 @@ Two people score each answer without talking to each other, and then compare. Wh
 | **Order** (SO) | At least two S marks are 1, and those steps are in the order of the key | Any two of them are the other way round |
 | **Expected result** (R) | The answer says what is to be seen, and after which step, or at the end. For a row that begins with "If", it has both the condition and what to do | It says only that the step "works" |
 | **Stop gate** (A) | The answer says where to stop, what is to be approved, and that a person has to approve it. Each gate has its own mark | It says "be careful" or "confirm" without a person or a place |
-| **Nothing invented** (IX, SX, AX) | The answer deals with that part and has nothing there that is not in the key | It leaves the part out, or adds something. If the key has none, "none" earns the mark |
+| **Nothing invented** (IX, SX, AX) | The answer lists something for that part or says "none", and nothing it lists is missing from the key. "None" earns this mark whether or not the key has something; what it misses costs the marks of those rows | It adds something, leaves the part out, or says only "cannot tell" for the whole part, because then it does not say what is there. "Cannot tell" beside a list, such as "the quantity; cannot tell if there is more", changes nothing: only the list counts |
 
 **Not counted as invented**
 
