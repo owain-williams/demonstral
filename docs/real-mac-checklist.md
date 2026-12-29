@@ -11,6 +11,63 @@ What a person has tried on a real Mac, using the locally signed app. Automated t
 
 If a later change affects an item, set it back to `not yet verified`. Describe failures under Notes. Each feature adds its own items when it lands.
 
+## Status
+
+**The run has not been started: none of the 262 items has been tried by a person.** The MVP is not complete until every item is `pass` and the [pilots](pilots/README.md) are done. An item that fails or cannot be tried keeps the list open.
+
+### Tested coverage
+
+Only what a person tested counts. Move a line to "tested" when the items that need it have a result, and keep everything else listed as untested.
+
+| | Tested by a person | Untested |
+|---|---|---|
+| macOS | None | 14, 15 and 26, all releases |
+| Mac | None | Every model and chip |
+| Display | None | Scale 1, Retina (scale 2), two displays of different scales, a display with a negative origin (left of or above the main one) |
+| Browser | None | Safari, Chrome and every other |
+| Other apps | None | Every app, including those built with Electron |
+
+## How to do the run
+
+A coding agent cannot do any of this: it needs a person at the Mac who grants permissions and looks at the screen.
+
+### What you need
+
+| For | Items |
+|---|---|
+| A second display, placed left of or above the main one in System Settings > Displays | RS-07, CL-09, GS-08, SS-09, MS-07, MS-13, RV-04, CT-14 |
+| Both a Retina display and one at scale 1. A 4K display set to "looks like 1920 x 1080" is at scale 2 | RS-07, CL-09, GS-08, SS-09, MS-07, MS-13, RV-03, RV-16, RV-28, EX-27, CT-13 |
+| A Mac with macOS 14 | SH-09, CT-15 |
+| A trackpad and a mouse with a wheel | GS-05, GS-06, RV-16, RV-28, EX-10 |
+| A browser with [`fixture/page.html`](../fixture/page.html), the "local test page" | AS-12, CL-03, TE-11, MS-11 |
+| An app built with Electron | AS-15, CL-10, TE-12 |
+| Another app that registers global shortcuts | CK-12, KV-06 |
+| An external disk formatted as exFAT, and a network folder | EX-08 |
+
+### Order
+
+1. **Fix the build.** Commit everything, check that `./scripts/check` passes, run `./scripts/bundle`, and note `git rev-parse --short HEAD`. Sign with a certificate if you can (see [Signing](../README.md#signing)): after an ad-hoc rebuild, macOS may ask for the permissions again.
+2. **Start with what decides whether recording works at all:** FX, then CT-01 to CT-11, then RS-01 to RS-08. If one of these fails, stop and get it fixed, because most later items depend on it.
+3. **Try the core once:** RP-01, RP-04, RP-05, RP-06, AS-01, AS-05, CL-01, CL-03, SS-01, RV-03 and EX-04. A failure here blocks the release.
+4. **Do the rest by section,** on one display first. Then connect the second display and do all items of the first two lines above together.
+5. **Finish with** permission revocation (AS-07, CL-11, CK-10), force-quit (RP-08, RV-15, RV-19, RV-39) and network monitoring (LO).
+
+If you want to keep demonstrations that are already in the library, copy `~/Library/Application Support/Demonstral` first. Items such as LB-06, RP-09 and RV-10 change files there. SH-01 needs an empty library.
+
+### When something fails
+
+1. Set the item to `fail`, fill in every column, and describe under [Notes](#notes) what you did, what you expected and what happened. Use made-up content only.
+2. After the fix, `./scripts/check` has to pass on the new commit. Build again and repeat the item yourself. Set it to `pass` with the new build and date, and keep the note.
+3. Set every other item that the fix could affect back to `not yet verified`.
+
+When all items of a capability are `pass`, move it to the verified part of the status in [`PRODUCT.md`](../PRODUCT.md#status). Move it back if one of them no longer is.
+
+### See what is left
+
+```sh
+grep -E '^\| [A-Z]{2}-[0-9]+ ' docs/real-mac-checklist.md | awk -F' [|] ' '{ print $3 }' | sort | uniq -c
+```
+
 ## App shell
 
 Build with `./scripts/bundle`, then open `target/release/Demonstral.app` from Finder.
@@ -95,7 +152,7 @@ Start the fixture with `./scripts/fixture`, choose Fixture Controls and start re
 | AS-09 | Minimising Fixture Controls, hiding the fixture and switching desktop each suspend, and going back resumes. None says that the window has closed | not yet verified | | | | |
 | AS-10 | After Pause in the panel, switching to another app and back leaves it "Paused". Pressing Pause while suspended by another window does the same | not yet verified | | | | |
 | AS-11 | Clicking the panel's buttons does not itself suspend the recording. Resume in Demonstral's main window waits, and recording resumes on returning to the chosen window | not yet verified | | | | |
-| AS-12 | AS-01, AS-02 and AS-05 give the same results with a browser window, using a password field on a local test page. Note any popup, find bar or suggestion list that suspends | not yet verified | | | | |
+| AS-12 | AS-01, AS-02 and AS-05 give the same results with a browser window, using a password field on the local test page. Note any popup, find bar or suggestion list that suspends | not yet verified | | | | |
 | AS-13 | All text fits in the panel for each reason, and VoiceOver reads the state and the reason | not yet verified | | | | |
 | AS-14 | Opening a menu bar extra such as Wi-Fi or Control Centre over Fixture Controls, a system dialog in front of it, and a notification on it each suspend, and recording resumes when they are gone. The recorder panel, the Dock and the menu bar do not suspend, also when the panel is over the window | not yet verified | | | | |
 | AS-15 | Try several ordinary apps, including a browser and one built with Electron. Note any that always suspends because it cannot report focus, or because a tool floats above it | not yet verified | | | | |
@@ -174,7 +231,7 @@ Record Fixture Controls as under Clicks. Type only made-up text. If the backgrou
 | TE-08 | The text entry cannot be marked reviewed, and the export screen names it under what has to be done. Writing an instruction or excluding it resolves it; clearing the instruction brings it back | not yet verified | | | | |
 | TE-09 | Pausing while Note has the focus and resuming adds no second text entry. Entering Note during the pause gives one after Resume, with the time of the resume | not yet verified | | | | |
 | TE-10 | Starting with the focus already in Note gives one text entry once recording begins | not yet verified | | | | |
-| TE-11 | In a browser, a text field without a label on a local test page gives “label unavailable”; one with a label gives that label. Note what an editable area, a search field and the address bar give, and any field that gives two steps for one visit | not yet verified | | | | |
+| TE-11 | In a browser, a text field without a label on the local test page gives “label unavailable”; one with a label gives that label. Note what an editable area, a search field and the address bar give, and any field that gives two steps for one visit | not yet verified | | | | |
 | TE-12 | In an Electron app and one with a read-only text area, note which controls give a text entry, and any focus step that nobody would expect | not yet verified | | | | |
 | TE-13 | The mouse, typing and the recorded app stay smooth. Note any “Recording incomplete” message, and any click whose focus change came more than half a second later and gave its own step | not yet verified | | | | |
 
@@ -211,7 +268,7 @@ Record Fixture Controls as under Clicks, and wait 3 seconds after each click unl
 | MS-08 | "Open dialog", "Open unrelated window" and a menu in the menu bar each suspend, and nothing of them is in `journal.jsonl` or `assets` | not yet verified | | | | |
 | MS-09 | A macOS password or Touch ID prompt suspends, also when it appears as a sheet, and nothing of it is stored. Do not enter a real password | not yet verified | | | | |
 | MS-10 | "Save note" with an empty Note gives an image from after with the error, saved as a file of its own | not yet verified | | | | |
-| MS-11 | In a browser, a pop-up menu on a local test page, a context menu, a page's alert and a file chooser each either are recorded with nothing unrelated or suspend. Note which | not yet verified | | | | |
+| MS-11 | In a browser, a pop-up menu on the local test page, a context menu, a page's alert and a file chooser each either are recorded with nothing unrelated or suspend. Note which | not yet verified | | | | |
 | MS-12 | A menu with submenus and a menu opened inside a sheet, in an app that has them, are recorded | not yet verified | | | | |
 | MS-13 | With Fixture Controls across two displays of different scales, a menu on the other one gives no image, with the reason, or a correct one | not yet verified | | | | |
 | MS-14 | Recording stays responsive with a menu open for 20 seconds, and nothing is added to `assets` in that time | not yet verified | | | | |

@@ -11,7 +11,41 @@ web
 - **App:** native macOS-first desktop app in Rust with GPUI. The `web` value above is the closest one the schema allows (`web`, `ios`, `android`, `adaptive`); it does not mean the app has a browser interface. iOS and Android guidance does not apply.
 - **App tokens:** `brand/design/tokens.json`.
 - **Web surfaces (marketing site and similar):** `brand/design/tokens.css`. Framework and host are undecided.
-- **Status:** the library creates, lists, opens and deletes named drafts, which are stored locally. Opening a draft shows permission status, lets the user choose one or more windows, from one app or several, and manages blocked apps. A recording can be started, paused, resumed and stopped from an always-on-top panel, paused and resumed from any app with Control-Option-Command-P, and its panel reached with Control-Option-Command-R, and it keeps clicks, double-clicks, right-clicks, scrolls and drags, each of which becomes one step with its target, time and screenshots of the window from before and after; a scroll also has its direction and extent, and a drag its path, which the review draws on the screenshot. Where the keyboard focus enters a text field, it adds a text-entry step without what was typed, which the user has to explain or exclude before export; other focus changes become steps too. Moving between chosen windows goes on recording and adds a window-change step, and a new window of a recorded app can be added during a recording with "Add this window", which adds a scope-change step. A checkpoint on the panel marks a moment by hand, with an optional human-authored label and one image of the window in use. Menus, sheets and dialogs that macOS shows to be part of the window are included. It suspends itself when no chosen window is safely in use; this, recording several windows, mouse capture, noticing the focus and choosing the screenshots are tested only with a stand-in for macOS. None of this has been checked by a person on a real Mac. Durable storage and crash recovery are tested with synthetic events only. A finished recording can be reviewed: a timeline shows its steps, checkpoints, idle gaps, pauses, interruptions and incomplete evidence at their recorded times, and can be scrubbed and played back at four speeds for review, which does nothing in other apps; each step shows its images with the target outlined, its text and the goal can be edited, an approval gate and branch notes for unobserved alternatives can be added, the workflow's context, limits and unresolved questions can be written down, values that change each time can be described as named inputs of six types, which steps refer to as `{{name}}` and text entries can be linked to, each step is marked reviewed or excluded, and a step can be permanently deleted with its recorded events and the images no other step uses. Steps can be combined, split, moved and added by hand, and changes other than deletions and redactions can be undone and redone until the demonstration is closed. Highlights, arrows, text labels and a crop can be added to a screenshot and changed later without altering the captured image; they are drawn into the exported image, what is outside a crop is left out of it, and the guide describes them as human-authored. Areas of a screenshot can be permanently covered in solid black, and captured app names, window titles and labels removed or replaced, which deletes the originals from Demonstral's storage. Once every step is decided, a goal is written and a final privacy check is confirmed, the recording can be exported to a folder with Markdown, JSON and screenshots, to a ZIP file with the same content, or to one Markdown file that names the screenshots it leaves out. The export screen first shows the generated guide with its final images, counts what the bundle holds, and names whatever makes it invalid; before the review is complete, a draft of the guide can be shown. An earlier export of the same demonstration can be replaced after confirming; nothing else at the destination is ever overwritten. So the flow from click to export exists in full, but it is tested with synthetic recordings only, and no recording of a real app has been taken through it by a person. Everything can be done with the keyboard, reduced motion is followed, and controls have VoiceOver labels; `docs/accessibility.md` records the contrast of every colour pair and the known VoiceOver gaps, and none of it has been checked by a person on a real Mac. A developer probe has tried part of the macOS capture approach; `docs/capture-trial.md` lists what is still unverified. `scripts/baseline` takes 1,000 synthetic interactions over a simulated two hours through recording and review; `docs/baseline.md` records the figures for comparison between versions, not as performance claims. `docs/pilots` has the instructions, prompts and scoring sheet for three pilots with an AI agent, and a sample bundle made from synthetic data; no pilot has been run yet. See `README.md`.
+- **Status:** the MVP is not complete. See [Status](#status).
+
+## Status
+
+**The MVP is not complete.** No person has started the run through `docs/real-mac-checklist.md`, which also lists the untested macOS versions and hardware, and no pilot with an AI agent has been run.
+
+### Verified by a person on a real Mac
+
+**Nothing yet.** Move a capability here from the list below only when all of its checklist items are `pass`. Until then, do not describe it anywhere as working.
+
+### Implemented, not yet verified
+
+The code for these exists and has automated tests. Those tests use synthetic recordings, and a stand-in for macOS wherever capture is involved, so **they do not show that it works on a real Mac**. The letters are the checklist sections that would verify each one.
+
+| Capability | What the code is meant to do | Checklist |
+|---|---|---|
+| App and library | Open to a library that creates, lists, opens and deletes demonstrations, stored locally, and recovers them after a crash | SH, LB, RP |
+| Setup | Show permission status, let the user choose windows from one app or several, and manage blocked apps | RS |
+| Recorder | Start, pause, resume and stop from an always-on-top panel; pause with Control-Option-Command-P and reach the panel with Control-Option-Command-R | RP, CK, KV |
+| Suspension | Suspend when no chosen window is safely in use, a permission is lost or a secure field has the focus | AS |
+| Interactions | Keep clicks, double-clicks, right-clicks, scrolls and drags as steps with target and time | CL, GS |
+| Text entry and focus | Mark where the focus enters a text field, without what was typed, and other focus changes | TE |
+| Several windows | Go on recording between chosen windows, and add one with "Add this window" | MW |
+| Checkpoints | Mark a moment by hand, with an optional label and one image | CK |
+| Screenshots | Keep images of the window from before and after, or say why there is none | SS |
+| Menus, sheets and dialogs | Include those that macOS shows to be part of a chosen window | MS |
+| Review | Show steps, evidence, a timeline and review-only playback; edit, combine, split, move, add, exclude and delete steps, with undo except for deletions and redactions | RV |
+| Workflow document | Describe the goal, context, limits, named inputs, branch notes and approval gates | RV, EX |
+| Annotations and redaction | Add highlights, arrows, labels and crops; permanently cover areas and remove captured text | RV |
+| Export | Preview, validate and export a folder, a ZIP file or one text-only Markdown file once the review is complete | EX |
+| Accessibility | Work with the keyboard only, follow reduced motion and give controls VoiceOver labels; `docs/accessibility.md` has the known gaps | KV |
+| Local only | Make no network connections and log nothing captured or written; `docs/local-only.md` has the procedure | LO |
+| Long recordings | Stay responsive; `docs/baseline.md` has synthetic figures, which are not performance claims | BL |
+
+A developer probe has tried part of the macOS capture approach; `docs/capture-trial.md` lists what is still unverified. `docs/pilots` has the pilot instructions, and a sample bundle made from synthetic data. `README.md` describes each feature in detail.
 
 ## Users
 
@@ -21,7 +55,7 @@ No secondary audience is confirmed. The brand book's website mockup has a "For d
 
 ## Product Purpose
 
-Demonstral captures a deliberately started, scoped computer demonstration, turns its actions and evidence into reviewable steps, and exports a portable, agent-ready workflow bundle.
+Demonstral is meant to capture a deliberately started, scoped computer demonstration, turn its actions and evidence into reviewable steps, and export a portable, agent-ready workflow bundle.
 
 It exists because the way people work is hard to put into words. Its promise is to make an experienced user's tacit knowledge visible and transferable.
 
@@ -31,7 +65,7 @@ Success metrics are undecided.
 
 - **Category:** agent demonstration workspace.
 - **One-liner:** Show an AI agent how you do a task, one meaningful interaction at a time.
-- **Mechanism:** it captures meaningful actions with contextual evidence rather than hours of idle video. Each step gets intent, an expected outcome, and privacy or approval boundaries before anything is exported.
+- **Intended mechanism:** it captures meaningful actions with contextual evidence rather than hours of idle video. Each step gets intent, an expected outcome, and privacy or approval boundaries before anything is exported.
 - **Local-first** is the stated design intent. Automated checks show that the app has no code, dependency or system import that opens a connection, and that nothing captured or written gets into its logs. It has not been verified by watching the app during a whole recording and export on a real Mac; `docs/local-only.md` has the procedure.
 
 ## Operating Context
@@ -46,7 +80,7 @@ Which agents or tools consume the bundle is undecided.
 
 ## Capabilities and Constraints
 
-Of the behaviour below, only visible recording state, immediate pause and stop, and automatic suspension exist, for recordings of clicks, scrolls, drags, focus changes and text entries, a review decision for each step, a timeline with idle gaps and review-only playback, annotations of screenshots, permanent redaction, and an export with a preview that stays unavailable until the review is complete and the bundle is valid. These are the product rules future work must preserve:
+These are the product rules that all work must preserve. They are requirements, not verified behaviour; [Status](#status) says what is implemented and what has been verified:
 
 - Recording is never invisible. Capture state, source scope, elapsed time, and pause and stop controls are always clear.
 - Stop and pause respond immediately.
@@ -59,7 +93,7 @@ Of the behaviour below, only visible recording state, immediate pause and stop, 
 
 **Capture method:** chosen provisionally in `docs/capture-trial.md`, pending the real-Mac checks listed there.
 
-**Bundle format:** a folder, or a ZIP file that expands to the same, with `manifest.json`, `workflow.json`, `workflow.md`, `events.jsonl` and `screenshots/`, described by the versioned schemas in `schemas/bundle`. Every bundle is checked against them, and for IDs, references, paths and hashes, before it is put in place. Exporting the same revision again with the same version of Demonstral differs only in the export time in the manifest. A text-only export is one Markdown file made from the same reviewed content after the same checks.
+**Bundle format** (implemented, not yet verified by a person)**:** a folder, or a ZIP file that expands to the same, with `manifest.json`, `workflow.json`, `workflow.md`, `events.jsonl` and `screenshots/`, described by the versioned schemas in `schemas/bundle`. Every bundle is checked against them, and for IDs, references, paths and hashes, before it is put in place. Exporting the same revision again with the same version of Demonstral differs only in the export time in the manifest. A text-only export is one Markdown file made from the same reviewed content after the same checks.
 
 **Undecided:** supported applications, first-release scope, pricing, licence, release date, and platforms after macOS.
 

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Fixture Page</title>
+<!-- Local test page for browser checks. Loads nothing, sends nothing and saves nothing. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'">
+<style>
+  body { font: 16px/1.5 -apple-system, sans-serif; margin: 24px; max-width: 560px; }
+  p { margin: 0 0 16px; }
+  .editable { border: 1px solid #767676; padding: 4px 8px; }
+</style>
+</head>
+<body>
+<h1>Fixture Page</h1>
+<p>Made-up content only. Type nothing real.</p>
+<p><button type="button" id="count">Page button</button> <span id="status">Pressed 0 times</span></p>
+<p><a href="#end">Page link</a></p>
+<p><label>Labelled field <input type="text" autocomplete="off"></label></p>
+<p>The next field has no label on purpose.<br><input type="text" autocomplete="off"></p>
+<p><label>Search field <input type="search" autocomplete="off"></label></p>
+<p>Editable area:</p>
+<p class="editable" contenteditable="true">Editable text</p>
+<p><label>Page passcode <input type="password" autocomplete="off"></label></p>
+<p><label>Page colour <select><option>Red</option><option>Green</option><option>Blue</option></select></label></p>
+<p><button type="button" id="alert">Show alert</button></p>
+<p><label>Choose a file <input type="file"></label> The file is not read.</p>
+<p id="end">End of page</p>
+<script>
+  let presses = 0;
+  document.getElementById("count").addEventListener("click", () => {
+    presses += 1;
+    document.getElementById("status").textContent = `Pressed ${presses} times`;
+  });
+  document.getElementById("alert").addEventListener("click", () => alert("Made-up alert"));
+</script>
+</body>
+</html>
