@@ -357,6 +357,15 @@ Follow [Watch the app for connections](local-only.md#watch-the-app-for-connectio
 | LO-04 | With Wi-Fi off and no cable, recording, review, preview and all three export formats work the same | not yet verified | | | | |
 | LO-05 | In `~/Library/Logs`, including `DiagnosticReports`, there is no file of Demonstral with any of the texts | not yet verified | | | | |
 
+## Long recordings
+
+[`baseline.md`](baseline.md) has figures from a synthetic recording, without a screen or a real event tap. These need a person.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| BL-01 | After recording Fixture Controls for at least 30 minutes with long breaks, the timeline follows the arrow keys and the pointer without a noticeable delay | not yet verified | | | | |
+| BL-02 | During that recording, clicking, dragging and scrolling in other apps feel the same as without Demonstral | not yet verified | | | | |
+
 ## Fixture app
 
 Build and launch with `./scripts/fixture`. The controls are described in [`fixture/README.md`](../fixture/README.md).

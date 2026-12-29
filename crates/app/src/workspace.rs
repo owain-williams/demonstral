@@ -407,3 +407,6 @@ mod keyboard_tests;
 
 #[cfg(all(test, target_os = "macos"))]
 mod journey_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod baseline_tests;

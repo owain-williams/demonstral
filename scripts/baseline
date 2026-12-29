@@ -1,0 +1,47 @@
+#!/bin/bash
+# Records and reviews 1,000 synthetic interactions, and reports storage and response times next to
+# the recorded baseline. Takes about a minute after building. See docs/baseline.md.
+#
+# Needs a GPU, but no macOS permission. Close other apps first: they change the times.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+[[ $# == 0 ]] || { echo "baseline: unknown option $1" >&2; exit 1; }
+
+# The same command builds and runs, so that nothing is built during the measurement.
+run=(cargo test --release --locked -p demonstral-app -p demonstral-platform --lib --bins)
+"${run[@]}" --no-run
+
+log="${CARGO_TARGET_DIR:-target}/baseline.log"
+echo 'Measuring, which takes about a minute...'
+if ! "${run[@]}" -- --ignored --nocapture --test-threads=1 measures_ > "$log" 2>&1; then
+  cat "$log"
+  echo 'FAIL: the recording is not as it was made, or could not be measured.' >&2
+  exit 1
+fi
+# A renamed test would otherwise pass without running.
+grep -q '^| Timeline selection' "$log" && grep -q '^| Input callback' "$log" \
+  || { cat "$log"; echo 'FAIL: not everything was measured.' >&2; exit 1; }
+
+commit="$(git rev-parse --short HEAD)"
+[[ -z "$(git status --porcelain)" ]] || commit+=' with changes'
+memory="$(($(sysctl -n hw.memsize) / 1024 / 1024 / 1024)) GB"
+
+printf '\nThis run\n\n'
+echo '| | |'
+echo '|---|---|'
+echo "| Date | $(date +%Y-%m-%d) |"
+echo "| Commit | $commit |"
+echo "| Build type | release (optimised), $(rustc --version | cut -d' ' -f1,2) |"
+echo "| macOS | $(sw_vers -productVersion) ($(sw_vers -buildVersion)) |"
+echo "| Machine | $(sysctl -n hw.model), $(sysctl -n machdep.cpu.brand_string), $memory |"
+grep '^| ' "$log"
+
+printf '\nRecorded baseline, from docs/baseline.md\n\n'
+sed -n '/<!-- baseline -->/,/<!-- end -->/p' docs/baseline.md | grep '^|' \
+  || echo 'None yet.'
+
+printf '\nPASS: %s\n' "$(grep 'interactions in order' "$log")"
+if grep '^ISSUE' "$log"; then
+  echo 'Record each delay over 200 ms under "Issues" in docs/baseline.md.'
+fi

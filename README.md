@@ -25,6 +25,14 @@ Two further tests render the screens and the recorder panel off screen in light 
 DEMONSTRAL_RENDER_DIR=/tmp cargo test -p demonstral-app -- --ignored
 ```
 
+To compare storage and response times of a long recording with an earlier run, on a Mac with a GPU:
+
+```sh
+./scripts/baseline
+```
+
+It records 1,000 synthetic interactions over a simulated two hours. [`docs/baseline.md`](docs/baseline.md) has the recorded baseline and what it does and does not say. The figures are not a performance claim.
+
 ## Build and open the app
 
 ```sh

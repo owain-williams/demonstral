@@ -240,6 +240,8 @@ pub mod fake {
         pub shows: u8,
         /// Its width and height, in pixels.
         pub size: (u32, u32),
+        /// What the window shows instead of one colour. Has to be of that size.
+        pub picture: Option<Arc<Vec<u8>>>,
         /// Changes what it shows after every screenshot.
         pub is_moving: bool,
         /// Why there is no screenshot.
@@ -277,6 +279,7 @@ pub mod fake {
                 looks: 0,
                 shows: 1,
                 size: (4, 2),
+                picture: None,
                 is_moving: false,
                 no_shot: None,
                 shots: 0,
@@ -351,7 +354,10 @@ pub mod fake {
                     scale: 2.,
                 },
                 window: ScreenPoint { x: 1., y: 50. },
-                pixels: [shows, 0, 0, 255].repeat((width * height) as usize),
+                pixels: match &state.picture {
+                    Some(picture) => picture.to_vec(),
+                    None => [shows, 0, 0, 255].repeat((width * height) as usize),
+                },
             })
         }
 
