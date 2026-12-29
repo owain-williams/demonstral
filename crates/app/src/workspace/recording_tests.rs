@@ -43,6 +43,14 @@ impl Test {
     }
 
     pub(super) fn ready_for(name: &str, window: AppWindow, cx: &mut TestAppContext) -> Self {
+        let mut test = Self::draft(name, window, cx);
+        test.click("open-0");
+        test.click("window-1");
+        test
+    }
+
+    /// The library with a draft, and one window open in another app.
+    fn draft(name: &str, window: AppWindow, cx: &mut TestAppContext) -> Self {
         cx.executor().allow_parking();
         cx.update(crate::bind_keys);
         let root = tempfile::tempdir().unwrap();
@@ -57,17 +65,51 @@ impl Test {
         let main = VisualTestContext::from_window(handle.into(), cx);
         main.simulate_resize(size(px(960.), px(3000.)));
         main.run_until_parked();
-        let mut test = Self {
+        Self {
             root,
             store,
             id,
             mac,
             workspace,
             main,
-        };
-        test.click("open-0");
-        test.click("window-1");
+        }
+    }
+
+    /// Recording these windows. Uses no places on screen, which GPUI knows only in debug builds.
+    pub(super) fn started_without_clicks(
+        name: &str,
+        windows: Vec<AppWindow>,
+        cx: &mut TestAppContext,
+    ) -> Self {
+        let mut test = Self::draft(name, windows[0].clone(), cx);
+        test.mac.state().windows = windows.clone();
+        let (workspace, id) = (test.workspace.clone(), test.id);
+        workspace.update_in(&mut test.main, |workspace, window, cx| {
+            workspace.show_session(id, window, cx);
+        });
+        test.main.run_until_parked();
+        let setup = workspace.read_with(&test.main, |workspace, cx| {
+            let Screen::Session(view) = &workspace.screen else {
+                panic!("not opened");
+            };
+            view.read(cx).setup().unwrap().clone()
+        });
+        setup.update(&mut test.main, |setup, cx| {
+            for window in windows {
+                setup.toggle(window.id, cx);
+            }
+        });
+        test.main.run_until_parked();
+        setup.update(&mut test.main, |setup, cx| setup.begin(cx));
+        drop(setup);
+        test.main.run_until_parked();
+        assert!(test.is_recording_screen());
         test
+    }
+
+    pub(super) fn stop_without_clicks(&self, cx: &mut TestAppContext) {
+        self.recorder().update(cx, |recorder, cx| recorder.stop(cx));
+        self.main.run_until_parked();
     }
 
     fn started(cx: &mut TestAppContext) -> Self {
@@ -114,7 +156,7 @@ impl Test {
         self.wait(500);
     }
 
-    fn recorder(&self) -> Entity<Recorder> {
+    pub(super) fn recorder(&self) -> Entity<Recorder> {
         self.workspace.read_with(&self.main, |workspace, cx| {
             let Screen::Recording(screen) = &workspace.screen else {
                 panic!("not recording");
@@ -588,7 +630,7 @@ const WINDOW: ScreenArea = ScreenArea {
 };
 
 impl Test {
-    fn now(&self) -> std::time::Instant {
+    pub(super) fn now(&self) -> std::time::Instant {
         self.main.executor().now()
     }
 

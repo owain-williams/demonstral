@@ -1174,6 +1174,15 @@ impl Review {
         self.timeline.position.ms
     }
 
+    pub fn track_focus(&self) -> &FocusHandle {
+        &self.timeline.track_focus
+    }
+
+    /// Where the track is on screen, without the room at its ends.
+    pub fn track_on_screen(&self) -> Bounds<Pixels> {
+        self.timeline.track.get()
+    }
+
     pub fn moment_shown(&self) -> String {
         self.moment()
     }

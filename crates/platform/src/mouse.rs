@@ -814,6 +814,9 @@ impl Drop for Observer {
 }
 
 #[cfg(test)]
+mod baseline_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
