@@ -130,6 +130,23 @@ pub fn before_and_after(events: &[&Event]) -> Option<(Image, Image)> {
     ))
 }
 
+/// What a checkpoint without a label is called.
+const CHECKPOINT: &str = "Checkpoint";
+
+/// Whether the instruction of a step made only of checkpoints is in the user's own words: a label
+/// they gave, or something they wrote since. False for the text that stands in for a label, also
+/// if several such steps were combined, and for any other step.
+pub fn is_own_instruction(events: &[&Event], instruction: &str) -> bool {
+    let is_checkpoint = |event: &&Event| matches!(event.action, Action::Checkpoint(_));
+    if events.is_empty() || !events.iter().all(is_checkpoint) {
+        return false;
+    }
+    let has_label = events
+        .iter()
+        .any(|event| event.text(CapturedText::Label).is_some());
+    has_label || instruction.split(". ").any(|part| part != CHECKPOINT)
+}
+
 /// What the user did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -428,7 +445,7 @@ impl Action {
         let instruction = match self {
             Self::Checkpoint(checkpoint) => match &checkpoint.label {
                 Some(label) => label.clone(),
-                None => "Checkpoint".into(),
+                None => CHECKPOINT.into(),
             },
             Self::Click(click) => format!("Click {}", click.target.describe()),
             Self::DoubleClick(on) => format!("Double-click {}", on.target.describe()),
@@ -903,6 +920,31 @@ mod tests {
         checkpoint.redact_text(CapturedText::Label, None);
         assert_eq!(checkpoint.text(CapturedText::Label), None);
         assert_eq!(checkpoint.text(CapturedText::App), None);
+    }
+
+    #[test]
+    fn only_a_label_or_an_edit_makes_the_instruction_of_a_checkpoint_the_users_own() {
+        let event = |action| Event {
+            id: EventId(1),
+            at_ms: 5,
+            action,
+            evidence: Vec::new(),
+            redacted: Vec::new(),
+        };
+        let unlabelled = event(Action::Checkpoint(Box::default()));
+        let labelled = event(Action::Checkpoint(Box::new(Checkpoint {
+            label: Some("Price shown".into()),
+            ..Checkpoint::default()
+        })));
+        let click = event(Action::Click(Box::new(slider())));
+        let default = unlabelled.action.instruction().unwrap();
+        assert!(!is_own_instruction(&[&unlabelled], &default));
+        let combined = format!("{default}. {default}");
+        assert!(!is_own_instruction(&[&unlabelled, &unlabelled], &combined));
+        assert!(is_own_instruction(&[&unlabelled], "Check the price"));
+        assert!(is_own_instruction(&[&labelled], "Price shown"));
+        assert!(!is_own_instruction(&[&labelled, &click], "Price shown"));
+        assert!(!is_own_instruction(&[], "Anything"));
     }
 
     #[test]

@@ -104,8 +104,8 @@ macOS tells Demonstral only about this one combination (a Carbon hot key), so no
 
 **Checkpoint** on the panel marks a moment that no click would, such as a result or something that appears while the pointer hovers. You can first write a label for it; Return in that field adds the checkpoint without moving the pointer.
 
-- **Saved:** the time, the app and title of the chosen window in use, your label, and one image: the last screenshot of that window from the second before, or the reason why there is none. In review and in an export the image is the one from after, and the one from before is marked unavailable.
-- **The label is yours,** so it is marked human-authored in review and in exports. It also becomes the step's first instruction. Without one, that is "Checkpoint".
+- **Saved:** the time, the app and title of the chosen window in use, your label, and one image: the last screenshot of that window from the second before, or the reason why there is none. One from before the last click, scroll or drag is never used, so a checkpoint straight after one may have no image. In review and in an export the image is the one from after, and the one from before is marked unavailable.
+- **The label is yours,** so it is marked human-authored in review and in exports. It also becomes the step's first instruction. Without one, that is "Checkpoint", which is not marked human-authored.
 - **Not recorded:** the click on the panel itself.
 - **Unavailable** while paused or suspended. What you wrote as a label stays there until it is used.
 - A click or scroll just before it no longer waits for its image from after, as with any next interaction.

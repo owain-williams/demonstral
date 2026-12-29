@@ -333,6 +333,7 @@ impl LiveRecording {
         live.gate
             .admit(press.during)
             .map_err(|NotRecording| Refused::NotRecording)?;
+        live.used(press.at_ms);
         let finished = live.frames.hold(press.at_ms, held);
         Ok(live.queue_finished(finished))
     }
@@ -346,6 +347,7 @@ impl LiveRecording {
         if live.gate.admit(press.during).is_err() {
             return false;
         }
+        live.used(at_ms);
         let finished = live.frames.drag_to(press.at_ms, at_ms, to);
         live.queue_finished(finished)
     }
@@ -518,6 +520,7 @@ impl LiveRecording {
         live.gate
             .admit(press.during)
             .map_err(|NotRecording| Refused::NotRecording)?;
+        live.used(released_ms);
         if !live.frames.is_held(press.at_ms) {
             // What was missed since includes its release, and is marked.
             return Err(Refused::NotRecording);
@@ -546,6 +549,7 @@ impl LiveRecording {
     ) -> Result<(), Refused> {
         let until_ms = self.ms(until);
         let mut live = self.live();
+        live.used(until_ms);
         live.admit_press(press)?;
         let finished = live
             .frames
@@ -560,7 +564,12 @@ impl LiveRecording {
     /// still going on, also because recording broke off.
     pub fn scroll_on(&self, from: Instant, until: Instant, more: Extent) -> bool {
         let (from_ms, until_ms) = (self.ms(from), self.ms(until));
-        self.live().frames.scroll_on(from_ms, until_ms, more)
+        let mut live = self.live();
+        let goes_on = live.frames.scroll_on(from_ms, until_ms, more);
+        if goes_on {
+            live.used(until_ms);
+        }
+        goes_on
     }
 
     /// Accepts a change of focus, or drops it like `offer` does. If a click explains it, only a
@@ -758,6 +767,19 @@ impl Live {
             is_due,
         };
         self.later.insert(index, later);
+    }
+
+    /// The pointer was used at `at_ms`. A checkpoint after that may have been made before this was
+    /// reported, with an image that is now known to be from before it.
+    fn used(&mut self, at_ms: u64) {
+        self.frames.used(at_ms);
+        for later in self.later.iter_mut().filter(|later| later.at_ms >= at_ms) {
+            if let Entry::Checkpoint { image, .. } = &mut later.entry
+                && image.is_outdated(at_ms)
+            {
+                *image = Chosen::Unavailable(NoImage::NotInTime);
+            }
+        }
     }
 
     /// Every press from before `at_ms` has been passed on.
@@ -1834,6 +1856,56 @@ mod tests {
             let expected = [(1000, "click"), (1100, "checkpoint")];
             assert_eq!(test.kinds(1300), expected, "{is_late}");
         }
+    }
+
+    #[test]
+    fn a_checkpoint_never_shows_the_window_from_before_the_last_use_of_the_pointer() {
+        let image = |test: &Fixture, index: usize| {
+            let events = test.open().journal.events;
+            events[index].action.images().unwrap().1
+        };
+        let none = Image::Unavailable(NoImage::NotInTime);
+        // The click is reported before the checkpoint, or only afterwards.
+        for is_late in [false, true] {
+            let test = Fixture::new();
+            test.use_window(100);
+            test.sample(500, 550, 4);
+            if !is_late {
+                test.click(600).unwrap();
+            }
+            test.checkpoint(950, None).unwrap();
+            if is_late {
+                test.click(600).unwrap();
+            }
+            // The click no longer waits, which does not make the old image any better.
+            test.checkpoint(960, None).unwrap();
+            test.sample(1000, 1050, 5);
+            test.checkpoint(1100, None).unwrap();
+            let expected = [
+                (600, "click"),
+                (950, "checkpoint"),
+                (960, "checkpoint"),
+                (1100, "checkpoint"),
+            ];
+            assert_eq!(test.kinds(1200), expected, "{is_late}");
+            assert_eq!([image(&test, 1), image(&test, 2)], [none, none]);
+            assert!(matches!(image(&test, 3), Image::Captured(_)));
+        }
+
+        // Nor from the middle of a scroll.
+        let test = Fixture::new();
+        test.use_window(100);
+        let press = test.live.press_to_scroll(test.at(600)).unwrap();
+        let (window, target) = on();
+        let more = Extent::new(0.0, 10.0);
+        test.live
+            .scroll(press, test.at(600), more, WINDOW, window, target)
+            .unwrap();
+        test.sample(650, 700, 4);
+        assert!(test.live.scroll_on(test.at(800), test.at(800), more));
+        test.checkpoint(950, None).unwrap();
+        assert_eq!(test.kinds(1200), [(600, "scroll"), (950, "checkpoint")]);
+        assert_eq!(image(&test, 1), none);
     }
 
     #[test]

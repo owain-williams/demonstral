@@ -39,6 +39,16 @@ pub enum Chosen {
     Unavailable(NoImage),
 }
 
+impl Chosen {
+    /// Whether this is an image that does not show what the window became at `at_ms`.
+    pub fn is_outdated(&self, at_ms: u64) -> bool {
+        match self {
+            Self::Captured(frame) | Self::DidNotSettle(frame) => frame.taken_from_ms <= at_ms,
+            Self::Unavailable(_) => false,
+        }
+    }
+}
+
 /// Something done with the pointer, with all of its evidence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Finished {
@@ -118,6 +128,8 @@ pub struct Frames {
     missed: Vec<u64>,
     /// When the user made checkpoints. This too can be known before a click that came earlier.
     checkpoints: Vec<u64>,
+    /// When the pointer was last used in a selected window, as far as is known.
+    used_ms: Option<u64>,
 }
 
 impl Frames {
@@ -185,10 +197,22 @@ impl Frames {
         })
     }
 
+    /// The pointer was pressed, moved while held, released or scrolled at `at_ms`. What was taken
+    /// before that does not show the window as it is since.
+    pub fn used(&mut self, at_ms: u64) {
+        self.used_ms = self.used_ms.max(Some(at_ms));
+    }
+
     /// The user marked this moment. Returns the image of the window at that moment, and what was
-    /// waiting, which this ends like any other interaction.
+    /// waiting, which this ends like any other interaction. A frame from before the last use of the
+    /// pointer does not count. One that is reported only later has to be checked with
+    /// `Chosen::is_outdated`.
     pub fn checkpoint(&mut self, at_ms: u64, scope: Option<Scope>) -> (Chosen, Option<Finished>) {
-        let is_shown = |frame: &&Arc<Frame>| Some(frame.shot.scope) == scope;
+        let used_ms = self.used_ms;
+        let is_shown = |frame: &&Arc<Frame>| {
+            Some(frame.shot.scope) == scope
+                && used_ms.is_none_or(|used_ms| frame.taken_from_ms > used_ms)
+        };
         let shown = self.recent(at_ms).find(is_shown).cloned();
         let image = match shown {
             Some(frame) => Chosen::Captured(frame),

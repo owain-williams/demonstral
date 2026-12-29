@@ -248,9 +248,10 @@ fn step(
         );
     }
 
-    let is_checkpoint =
-        |event: &&engine::Event| matches!(event.action, engine::Action::Checkpoint(_));
     let authored = step.authored();
+    let is_own = events.is_empty()
+        || step.is_text_entry()
+        || engine::is_own_instruction(&events, &authored.instruction);
     let gate = authored.approval_gate.as_ref();
     Ok(Step {
         id: step.id,
@@ -258,15 +259,11 @@ fn step(
         kind: if events.is_empty() { HUMAN } else { "recorded" },
         source_event_ids: step.source_events.clone(),
         title: statement(&authored.title, HUMAN),
-        // It starts as a description of the event, and may still be that. That of a checkpoint is
-        // the user's own label.
+        // It starts as a description of the event, and may still be that. That of a checkpoint
+        // can be the user's own label.
         instruction: Statement {
             text: authored.instruction.clone(),
-            source: if step.is_text_entry() || events.iter().all(is_checkpoint) {
-                HUMAN
-            } else {
-                REVIEWED
-            },
+            source: if is_own { HUMAN } else { REVIEWED },
         },
         rationale: statement(&authored.rationale, HUMAN),
         approval_required: gate.is_some(),

@@ -502,6 +502,9 @@ fn unknown_and_missing_things_are_named() {
     assert!(markdown.contains("not a selector") && markdown.contains("Secure-field check unavail"));
     let label = serde_json::json!({"text": null, "source": "unspecified"});
     assert_eq!(steps[4]["actions"][0]["label"], label);
+    // Nobody wrote this.
+    let instruction = serde_json::json!({"text": "Checkpoint", "source": "human-reviewed"});
+    assert_eq!(steps[4]["instruction"], instruction);
     assert_eq!(steps[5]["kind"], "human-authored");
     assert_eq!(steps[5]["evidence"]["after"]["reason"], "not-recorded");
 

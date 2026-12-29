@@ -13,7 +13,9 @@ mod structure;
 
 use std::{collections::HashMap, ops::Range, sync::Arc, thread, time::Duration};
 
-use demonstral_engine::{Action, Event, Image, Screenshot, SessionState, before_and_after};
+use demonstral_engine::{
+    Action, Event, Image, Screenshot, SessionState, before_and_after, is_own_instruction,
+};
 use demonstral_exporter::visible_area;
 use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Kind, Step, StepId};
 use demonstral_storage::{Error, Session, SessionStore};
@@ -1369,16 +1371,12 @@ impl Review {
             return Vec::new();
         };
         let events = self.events(step);
-        // It starts as the user's own label.
-        let is_checkpoint = !events.is_empty()
-            && events
-                .iter()
-                .all(|event| matches!(event.action, Action::Checkpoint(_)));
+        let is_own = is_own_instruction(&events, &step.authored().instruction);
         let show = |field_: Field| {
             let input = editor.input(field_);
             let mut origin = field_.origin(field_.read(step.authored()).is_empty());
             let mut hint = field_.hint();
-            if field_ == Field::Instruction && is_checkpoint {
+            if field_ == Field::Instruction && is_own {
                 origin = Some("Human-authored");
             }
             if field_ == Field::Instruction && step.is_text_entry() {
