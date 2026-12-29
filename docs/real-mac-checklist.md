@@ -60,6 +60,8 @@ If you want to keep demonstrations that are already in the library, copy `~/Libr
 2. After the fix, `./scripts/check` has to pass on the new commit. Build again and repeat the item yourself. Set it to `pass` with the new build and date, and keep the note.
 3. Set every other item that the fix could affect back to `not yet verified`.
 
+When all items of a capability are `pass`, move it to the verified part of the status in [`PRODUCT.md`](../PRODUCT.md#status). Move it back if one of them no longer is.
+
 ### See what is left
 
 ```sh
