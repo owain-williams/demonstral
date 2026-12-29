@@ -3,7 +3,7 @@
 use demonstral_model::{AssetId, EventId, literal};
 use serde::{Deserialize, Serialize};
 
-use crate::{Button, CutShort, Extent, Image};
+use crate::{Button, CutShort, Extent, Image, NoImage};
 
 /// One observed interaction. Authored steps refer to it by ID. Changed only to redact it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,13 +37,11 @@ impl CapturedText {
 impl Event {
     /// `None` if it was not captured, or was removed.
     pub fn text(&self, which: CapturedText) -> Option<&str> {
-        if let Action::Checkpoint { label } = &self.action {
-            return label.as_deref().filter(|_| which == CapturedText::Label);
-        }
-        match which {
-            CapturedText::App => self.action.window()?.app.as_deref(),
-            CapturedText::WindowTitle => self.action.window()?.title.as_deref(),
-            CapturedText::Label => match self.action.target()? {
+        match (which, &self.action) {
+            (CapturedText::App, action) => action.window()?.app.as_deref(),
+            (CapturedText::WindowTitle, action) => action.window()?.title.as_deref(),
+            (CapturedText::Label, Action::Checkpoint(checkpoint)) => checkpoint.label.as_deref(),
+            (CapturedText::Label, action) => match action.target()? {
                 Target::Accessibility { label, .. } => label.as_ref().map(|label| &*label.text),
                 Target::Fallback { .. } => None,
             },
@@ -57,10 +55,11 @@ impl Event {
             return;
         }
         let (window, target) = match &mut self.action {
-            Action::Checkpoint { label } => {
-                *label = replacement.clone();
+            Action::Checkpoint(checkpoint) if which == CapturedText::Label => {
+                checkpoint.label = replacement.clone();
                 (None, None)
             }
+            Action::Checkpoint(checkpoint) => (checkpoint.window.as_mut(), None),
             Action::Focus(focus) | Action::TextEntry(focus) => {
                 (Some(&mut focus.window), Some(&mut focus.target))
             }
@@ -93,20 +92,24 @@ impl Event {
             }
         };
         self.evidence.iter_mut().for_each(&mut replace);
-        if let Some(on) = self.action.interaction_mut() {
-            for image in [&mut on.before, &mut on.after] {
-                if let Some(screenshot) = image.screenshot_mut() {
-                    replace(&mut screenshot.asset);
-                }
+        let mut replace_in = |image: &mut Image| {
+            if let Some(screenshot) = image.screenshot_mut() {
+                replace(&mut screenshot.asset);
             }
+        };
+        if let Action::Checkpoint(checkpoint) = &mut self.action {
+            replace_in(&mut checkpoint.image);
+        } else if let Some(on) = self.action.interaction_mut() {
+            replace_in(&mut on.before);
+            replace_in(&mut on.after);
         }
         has_changed
     }
 
     /// Every asset it refers to. One can occur more than once.
     pub fn assets(&self) -> impl Iterator<Item = AssetId> {
-        let on = self.action.interaction();
-        let shown = on.into_iter().flat_map(|on| [on.before, on.after]);
+        let images = self.action.images().into_iter();
+        let shown = images.flat_map(|(before, after)| before.into_iter().chain([after]));
         self.evidence
             .iter()
             .copied()
@@ -115,13 +118,16 @@ impl Event {
 }
 
 /// The first image from before and the last from after, of events in the order they happened. The
-/// two can be of different events. Passes over events that never have images, such as checkpoints and
-/// text entries. `None` if there is nothing else.
+/// two can be of different events. Passes over events that never have images, such as text entries.
+/// `None` if there is nothing else. The one image of a checkpoint counts as from after.
 pub fn before_and_after(events: &[&Event]) -> Option<(Image, Image)> {
-    let mut shown = events.iter().filter_map(|event| event.action.interaction());
-    let first = shown.next()?;
-    let last = shown.next_back().unwrap_or(first);
-    Some((first.before, last.after))
+    let shown = || events.iter().filter_map(|event| event.action.images());
+    let (_, after) = shown().next_back()?;
+    let before = shown().find_map(|(before, _)| before);
+    Some((
+        before.unwrap_or(Image::Unavailable(NoImage::Checkpoint)),
+        after,
+    ))
 }
 
 /// What the user did.
@@ -129,7 +135,7 @@ pub fn before_and_after(events: &[&Event]) -> Option<(Image, Image)> {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Action {
     /// The user marked this moment by hand.
-    Checkpoint { label: Option<String> },
+    Checkpoint(Box<Checkpoint>),
     /// One press and release of the main mouse button, without dragging.
     Click(Box<Interaction>),
     /// Two of them in quick succession.
@@ -150,6 +156,34 @@ pub enum Action {
     /// While recording was suspended, the user chose to have another window recorded too. Says
     /// nothing about what the window shows.
     ScopeChange(Box<WindowUsed>),
+}
+
+/// A moment that the user marked with the recorder panel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Checkpoint {
+    /// Written by the user, never captured.
+    pub label: Option<String>,
+    /// The selected window in use. `None` only if it was not recorded.
+    #[serde(default)]
+    pub window: Option<WindowContext>,
+    /// What that window showed.
+    #[serde(default = "no_image")]
+    pub image: Image,
+}
+
+fn no_image() -> Image {
+    Image::Unavailable(NoImage::NotSupported)
+}
+
+impl Default for Checkpoint {
+    fn default() -> Self {
+        Self {
+            label: None,
+            window: None,
+            image: no_image(),
+        }
+    }
 }
 
 /// The window that the user went to, or added. Has no images, because nothing was done in it yet.
@@ -316,9 +350,10 @@ pub enum IncompleteCause {
 }
 
 impl Action {
-    /// The window it happened in, or that it is about. `None` for a checkpoint.
+    /// The window it happened in, or that it is about.
     pub fn window(&self) -> Option<&WindowContext> {
         match self {
+            Self::Checkpoint(checkpoint) => checkpoint.window.as_ref(),
             Self::Focus(focus) | Self::TextEntry(focus) => Some(&focus.window),
             Self::WindowChange(to) | Self::ScopeChange(to) => Some(&to.window),
             action => action.interaction().map(|on| &on.window),
@@ -333,13 +368,22 @@ impl Action {
         }
     }
 
+    /// The images from before and after. A checkpoint has only the second. `None` if this kind of
+    /// action never has any.
+    pub fn images(&self) -> Option<(Option<Image>, Image)> {
+        match self {
+            Self::Checkpoint(checkpoint) => Some((None, checkpoint.image)),
+            action => action.interaction().map(|on| (Some(on.before), on.after)),
+        }
+    }
+
     /// What everything done with the pointer has in common. `None` for anything else.
     pub fn interaction(&self) -> Option<&Interaction> {
         match self {
             Self::Click(on) | Self::DoubleClick(on) | Self::RightClick(on) => Some(on),
             Self::Scroll(scroll) => Some(&scroll.on),
             Self::Drag(drag) => Some(&drag.on),
-            Self::Checkpoint { .. }
+            Self::Checkpoint(_)
             | Self::Focus(_)
             | Self::TextEntry(_)
             | Self::WindowChange(_)
@@ -352,7 +396,7 @@ impl Action {
             Self::Click(on) | Self::DoubleClick(on) | Self::RightClick(on) => Some(on),
             Self::Scroll(scroll) => Some(&mut scroll.on),
             Self::Drag(drag) => Some(&mut drag.on),
-            Self::Checkpoint { .. }
+            Self::Checkpoint(_)
             | Self::Focus(_)
             | Self::TextEntry(_)
             | Self::WindowChange(_)
@@ -382,8 +426,10 @@ impl Action {
     /// can say what to do. Braces in a label never refer to an input.
     pub fn instruction(&self) -> Option<String> {
         let instruction = match self {
-            Self::Checkpoint { label: Some(label) } => label.clone(),
-            Self::Checkpoint { label: None } => "Checkpoint".into(),
+            Self::Checkpoint(checkpoint) => match &checkpoint.label {
+                Some(label) => label.clone(),
+                None => "Checkpoint".into(),
+            },
             Self::Click(click) => format!("Click {}", click.target.describe()),
             Self::DoubleClick(on) => format!("Double-click {}", on.target.describe()),
             Self::RightClick(on) => format!("Right-click {}", on.target.describe()),
@@ -563,7 +609,11 @@ mod tests {
             r"Click “\{{baseUrl}}” (pop up button)"
         );
         let label = Some("{{x}}".into());
-        let checkpoint = Action::Checkpoint { label }.instruction();
+        let checkpoint = Checkpoint {
+            label,
+            ..Checkpoint::default()
+        };
+        let checkpoint = Action::Checkpoint(Box::new(checkpoint)).instruction();
         assert_eq!(checkpoint.as_deref(), Some(r"\{{x}}"));
     }
 
@@ -791,6 +841,68 @@ mod tests {
         event.redact_text(CapturedText::Label, None);
         assert_eq!(event.text(CapturedText::Label), None);
         assert_eq!(event.redacted.len(), 2);
+    }
+
+    #[test]
+    fn a_checkpoint_has_one_image_which_counts_as_from_after() {
+        let old: Action = serde_json::from_str(r#"{"kind":"checkpoint","label":null}"#).unwrap();
+        assert_eq!(old, Action::Checkpoint(Box::default()));
+
+        let screenshot = |asset| {
+            let point = crate::ScreenPoint { x: 0.0, y: 0.0 };
+            Image::Captured(crate::Screenshot {
+                asset: AssetId(asset),
+                scope: crate::Scope::Window(7),
+                taken_from_ms: 1,
+                taken_until_ms: 2,
+                width: 4,
+                height: 2,
+                mapping: crate::Mapping {
+                    origin: point,
+                    scale: 1.0,
+                },
+                window: Some(point),
+            })
+        };
+        let event = |action| Event {
+            id: EventId(1),
+            at_ms: 5,
+            action,
+            evidence: Vec::new(),
+            redacted: Vec::new(),
+        };
+        let mut on = slider();
+        let window = on.window.clone();
+        (on.before, on.after) = (screenshot(1), screenshot(2));
+        let click = event(Action::Click(Box::new(on)));
+        let mut checkpoint = event(Action::Checkpoint(Box::new(Checkpoint {
+            label: Some("Price shown".into()),
+            window: Some(window),
+            image: screenshot(3),
+        })));
+        let none = Image::Unavailable(NoImage::Checkpoint);
+        assert_eq!(
+            before_and_after(&[&checkpoint]),
+            Some((none, screenshot(3)))
+        );
+        // Whichever comes first, the image from before is that of the click.
+        assert_eq!(
+            before_and_after(&[&checkpoint, &click]),
+            Some((screenshot(1), screenshot(2)))
+        );
+        assert_eq!(
+            before_and_after(&[&click, &checkpoint]),
+            Some((screenshot(1), screenshot(3)))
+        );
+
+        assert!(checkpoint.replace_asset(AssetId(3), AssetId(4)));
+        assert_eq!(checkpoint.assets().collect::<Vec<_>>(), [AssetId(4)]);
+        assert_eq!(checkpoint.text(CapturedText::App), Some("Fixture"));
+        checkpoint.redact_text(CapturedText::App, None);
+        assert_eq!(checkpoint.text(CapturedText::Label), Some("Price shown"));
+        checkpoint.redact_text(CapturedText::Label, None);
+        assert_eq!(checkpoint.text(CapturedText::Label), None);
+        assert_eq!(checkpoint.text(CapturedText::App), None);
     }
 
     #[test]

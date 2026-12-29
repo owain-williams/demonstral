@@ -116,6 +116,8 @@ pub struct Frames {
     awaiting: Option<Awaiting>,
     /// When interactions were missed. This can be reported before a click that came earlier.
     missed: Vec<u64>,
+    /// When the user made checkpoints. This too can be known before a click that came earlier.
+    checkpoints: Vec<u64>,
 }
 
 impl Frames {
@@ -160,10 +162,9 @@ impl Frames {
 
     fn begin(&mut self, at_ms: u64, is_scroll: bool) {
         let mut before: Vec<Arc<Frame>> = Vec::new();
-        for frame in self.samples.iter().rev() {
-            let is_in_time = frame.taken_until_ms < at_ms && at_ms - frame.taken_from_ms <= BEFORE;
+        for frame in self.recent(at_ms) {
             let is_known = before.iter().any(|on| on.shot.scope == frame.shot.scope);
-            if is_in_time && !is_known {
+            if !is_known {
                 before.push(frame.clone());
             }
         }
@@ -175,6 +176,26 @@ impl Frames {
             held: None,
             drag: None,
         });
+    }
+
+    /// The frames that show the moment before `at_ms`, latest first.
+    fn recent(&self, at_ms: u64) -> impl Iterator<Item = &Arc<Frame>> {
+        self.samples.iter().rev().filter(move |frame| {
+            frame.taken_until_ms < at_ms && at_ms - frame.taken_from_ms <= BEFORE
+        })
+    }
+
+    /// The user marked this moment. Returns the image of the window at that moment, and what was
+    /// waiting, which this ends like any other interaction.
+    pub fn checkpoint(&mut self, at_ms: u64, scope: Option<Scope>) -> (Chosen, Option<Finished>) {
+        let is_shown = |frame: &&Arc<Frame>| Some(frame.shot.scope) == scope;
+        let shown = self.recent(at_ms).find(is_shown).cloned();
+        let image = match shown {
+            Some(frame) => Chosen::Captured(frame),
+            None => Chosen::Unavailable(self.problem.unwrap_or(NoImage::NotInTime)),
+        };
+        self.checkpoints.push(at_ms);
+        (image, self.next_interaction(at_ms))
     }
 
     /// The press or scroll turned out not to be one that is recorded.
@@ -349,12 +370,21 @@ impl Frames {
         true
     }
 
-    /// Something new is waiting. Finishes it if something later was missed.
+    /// Something new is waiting. Finishes it if something later was missed, or if a checkpoint is
+    /// known to have followed it.
     fn now_awaiting(&mut self, at_ms: u64) -> Option<Finished> {
         self.look_for_settled();
         self.missed.retain(|missed| *missed > at_ms);
-        let missed = self.missed.iter().min().copied()?;
-        self.finish_missed(missed)
+        let released_ms = self.awaiting.as_ref()?.released_ms;
+        self.checkpoints.retain(|at| *at > released_ms);
+        let missed = self.missed.iter().min().copied();
+        let checkpoint = self.checkpoints.iter().min().copied();
+        match (missed, checkpoint) {
+            (missed, Some(at)) if missed.is_none_or(|missed| at < missed) => {
+                self.next_interaction(at)
+            }
+            (missed, _) => self.finish_missed(missed?),
+        }
     }
 
     /// Something else was done at `at_ms`, so later frames do not show the result of what is
@@ -791,6 +821,44 @@ mod tests {
         let finished = click(&mut frames, 1200, 1200);
         assert_eq!((finished.len(), finished[0].at_ms), (1, 1000));
         assert_eq!(end(&mut frames, 1300, NoImage::Paused).at_ms, 1200);
+    }
+
+    #[test]
+    fn a_checkpoint_shows_that_moment_and_ends_the_wait_of_the_click_before_it() {
+        let mut frames = Frames::default();
+        frames.failed(NoImage::Busy);
+        let none = Chosen::Unavailable(NoImage::Busy);
+        assert_eq!(frames.checkpoint(100, Some(WINDOW)), (none, None));
+        sample(&mut frames, &[(500, 1)]);
+        click(&mut frames, 1000, 1000);
+        sample(&mut frames, &[(1100, 2), (1400, 2)]);
+        // The last one is not finished yet at that moment, and none is of the other window.
+        assert_eq!(shown(&frames.checkpoint(1450, Some(WINDOW)).0), Ok(2));
+        for scope in [Some(OTHER), None] {
+            let (image, finished) = frames.checkpoint(1600, scope);
+            assert_eq!(shown(&image), Err(NoImage::NotInTime));
+            assert_eq!(finished, None, "the first ended it");
+        }
+        let (too_old, _) = frames.checkpoint(2401, Some(WINDOW));
+        assert_eq!(shown(&too_old), Err(NoImage::NotInTime));
+    }
+
+    #[test]
+    fn a_click_reported_after_a_later_checkpoint_does_not_wait_for_an_image() {
+        let mut frames = Frames::default();
+        frames.checkpoint(900, None);
+        press(&mut frames, 1000, Button::Main, false);
+        frames.checkpoint(1200, None);
+        sample(&mut frames, &[(1300, 1), (1600, 1)]);
+        let finished = frames.release(1000, 1050, 1050);
+        assert_eq!(finished.len(), 1);
+        let after = shown(&finished[0].after);
+        assert_eq!(after, Err(NoImage::NextInteraction));
+        // It does not affect a later one, nor one that ended after it.
+        assert!(click(&mut frames, 2100, 2100).is_empty());
+        press(&mut frames, 3000, Button::Main, false);
+        frames.checkpoint(3100, None);
+        assert!(frames.release(3000, 3200, 3200).is_empty());
     }
 
     #[test]

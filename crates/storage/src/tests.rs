@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, thread, time::Duration};
 
 use demonstral_engine::{
-    Action, Event, Frame, Image, Interaction, Label, LabelSource, Mapping, NoImage, PauseReason,
-    Scope, ScreenPoint, Shot, SuspendReason, Target, WindowContext,
+    Action, Checkpoint, Event, Frame, Image, Interaction, Label, LabelSource, Mapping, NoImage,
+    PauseReason, Scope, ScreenPoint, Shot, SuspendReason, Target, WindowContext,
 };
 use demonstral_model::{ApprovalGate, Area, AssetId, BranchNote, Decision, EventId, Mark, Spot};
 
@@ -15,9 +15,10 @@ pub fn ready_session(store: &SessionStore) -> SessionId {
 }
 
 fn checkpoint(label: &str) -> Action {
-    Action::Checkpoint {
+    Action::Checkpoint(Box::new(Checkpoint {
         label: Some(label.into()),
-    }
+        ..Checkpoint::default()
+    }))
 }
 
 /// Every file in a directory, with its content.

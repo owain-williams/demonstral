@@ -137,6 +137,15 @@ impl TextInput {
         &self.content
     }
 
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.content = SharedString::default();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.scroll = px(0.);
+        cx.notify();
+    }
+
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
         let to = if self.selected_range.is_empty() {
             self.previous_boundary(self.cursor_offset())

@@ -1281,9 +1281,9 @@ impl Review {
                 let events = self.events(step);
                 let mut used = events
                     .iter()
-                    .filter(|event| event.action.interaction().is_some());
+                    .filter(|event| event.action.images().is_some());
                 let event = match side {
-                    Side::Before => used.next(),
+                    Side::Before => used.find(|event| event.action.interaction().is_some()),
                     Side::After => used.next_back(),
                 }?;
                 evidence::marks(event, &screenshot)
@@ -1368,10 +1368,19 @@ impl Review {
         let Some(editor) = &self.editor else {
             return Vec::new();
         };
+        let events = self.events(step);
+        // It starts as the user's own label.
+        let is_checkpoint = !events.is_empty()
+            && events
+                .iter()
+                .all(|event| matches!(event.action, Action::Checkpoint(_)));
         let show = |field_: Field| {
             let input = editor.input(field_);
             let mut origin = field_.origin(field_.read(step.authored()).is_empty());
             let mut hint = field_.hint();
+            if field_ == Field::Instruction && is_checkpoint {
+                origin = Some("Human-authored");
+            }
             if field_ == Field::Instruction && step.is_text_entry() {
                 origin = Some("Human-authored");
                 hint = Some(

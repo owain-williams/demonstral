@@ -354,22 +354,21 @@ pub enum Action {
         typed_text: &'static str,
     },
     /// The user went on in another window that is being recorded.
-    WindowChange {
-        app: Text,
-        window: String,
-    },
+    WindowChange { app: Text, window: String },
     /// The user had another window recorded from here on. Not something to do.
-    ScopeChange {
-        app: Text,
-        window: String,
-    },
+    ScopeChange { app: Text, window: String },
+    /// The user marked this moment. The image from after shows it.
     Checkpoint {
+        app: Text,
+        /// `None` if it was not recorded.
+        window: Option<String>,
+        /// Written by the user, never captured.
         label: Text,
     },
 }
 
 impl Action {
-    pub fn app(&self) -> Option<&Text> {
+    pub fn app(&self) -> &Text {
         match self {
             Self::Click { app, .. }
             | Self::DoubleClick { app, .. }
@@ -379,13 +378,13 @@ impl Action {
             | Self::FocusChange { app, .. }
             | Self::TextEntry { app, .. }
             | Self::WindowChange { app, .. }
-            | Self::ScopeChange { app, .. } => Some(app),
-            Self::Checkpoint { .. } => None,
+            | Self::ScopeChange { app, .. }
+            | Self::Checkpoint { app, .. } => app,
         }
     }
 }
 
-/// A text that was captured, or what became of it.
+/// A text that was captured, or what became of it. Or the label that a person gave a checkpoint.
 #[derive(Serialize)]
 pub struct Text {
     pub text: Option<String>,
@@ -447,6 +446,7 @@ pub fn no_image(reason: NoImage) -> &'static str {
         NoImage::NextInteraction => "next-interaction",
         NoImage::Paused => "paused",
         NoImage::Stopped => "stopped",
+        NoImage::Checkpoint => "checkpoint",
     }
 }
 

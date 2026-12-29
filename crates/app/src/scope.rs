@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use demonstral_engine::WindowContext;
+use demonstral_engine::{Scope, WindowContext};
 use demonstral_platform::AppWindow;
 
 /// In the order in which the user chose them. Clones share the same list, which only grows.
@@ -31,7 +31,13 @@ impl Windows {
         Some(context(&windows[index], title, index))
     }
 
-    /// The same for one that is about to be added.
+    /// What a screenshot of the window with this context shows.
+    pub fn scope(&self, context: &WindowContext) -> Option<Scope> {
+        let index = usize::try_from(context.number).ok()?.checked_sub(1)?;
+        Some(Scope::Window(self.lock().get(index)?.id))
+    }
+
+    /// How to refer to one that is about to be added.
     pub fn context_of_new(&self, window: &AppWindow) -> WindowContext {
         context(window, window.title.clone(), self.lock().len())
     }

@@ -11,10 +11,10 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Bounds, Button, CapturedText, CutShort, Drag, Extent, FocusedControl, Image,
-    Incomplete, IncompleteCause, Interaction, Label, LabelSource, Mapping, NoImage, Point, Scope,
-    ScreenPoint, Screenshot, Scroll, SecureFieldCheck, SessionAction, SessionState, Shot, Target,
-    WindowContext, WindowUsed,
+    Action, Bounds, Button, CapturedText, Checkpoint, CutShort, Drag, Extent, FocusedControl,
+    Image, Incomplete, IncompleteCause, Interaction, Label, LabelSource, Mapping, NoImage, Point,
+    Scope, ScreenPoint, Screenshot, Scroll, SecureFieldCheck, SessionAction, SessionState, Shot,
+    Target, WindowContext, WindowUsed,
 };
 use demonstral_model::{
     ApprovalGate, Area, BranchNote, Decision, Details, Kind, Mark, Parameter, ParameterType, Spot,
@@ -241,7 +241,7 @@ fn five_steps() -> Fixture {
         };
         click(recording, 3000, unknown, none, none);
         click(recording, 4000, button(Some(TRICK)), none, none);
-        let checkpoint = Action::Checkpoint { label: None };
+        let checkpoint = Action::Checkpoint(Box::default());
         recording.append(5000, checkpoint, vec![]).unwrap();
         let incomplete = Incomplete {
             start_ms: 5100,
@@ -500,7 +500,7 @@ fn unknown_and_missing_things_are_named() {
         "fallback-position"
     );
     assert!(markdown.contains("not a selector") && markdown.contains("Secure-field check unavail"));
-    let label = serde_json::json!({"text": null, "source": "unavailable"});
+    let label = serde_json::json!({"text": null, "source": "unspecified"});
     assert_eq!(steps[4]["actions"][0]["label"], label);
     assert_eq!(steps[5]["kind"], "human-authored");
     assert_eq!(steps[5]["evidence"]["after"]["reason"], "not-recorded");
@@ -706,6 +706,61 @@ fn several_windows_are_told_apart_without_their_titles() {
     let guide = markdown(&bundle).replace('\\', "");
     assert!(guide.contains("Change to window-2, in app"), "{guide}");
     assert!(guide.contains("Another window was added to the recording: window-3"));
+}
+
+#[test]
+fn a_checkpoint_is_exported_with_its_image_and_a_human_authored_label() {
+    let fixture = Fixture::new(|recording| {
+        let shown = image(recording, 900, 10, false);
+        let checkpoint = |label: &str, image| {
+            Action::Checkpoint(Box::new(Checkpoint {
+                label: Some(label.into()),
+                window: Some(WindowContext {
+                    app: Some("Fixture".into()),
+                    title: Some(TITLE.into()),
+                    number: 2,
+                }),
+                image,
+            }))
+        };
+        let first = checkpoint("Price shown", Image::Captured(shown));
+        recording.append(1000, first, vec![shown.asset]).unwrap();
+        let second = checkpoint(SECRET, Image::Unavailable(NoImage::Failed));
+        recording.append(2000, second, vec![]).unwrap();
+    });
+    let mut session = fixture.store.open(fixture.id).unwrap();
+    let event = session.journal.events[1].id;
+    let removal = session.redact_text(event, CapturedText::Label, "").unwrap();
+    let store = &fixture.store;
+    store
+        .remove(fixture.id, &session.workflow, removal)
+        .unwrap();
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    assert!(!has(&bundle, TITLE) && !has(&bundle, SECRET));
+
+    let workflow = json(&bundle, "workflow.json");
+    let step = |index: usize| &workflow["steps"][index];
+    let action = &step(0)["actions"][0];
+    assert_eq!(action["window"], "window-2");
+    let label = serde_json::json!({"text": "Price shown", "source": "human-authored"});
+    assert_eq!(action["label"], label);
+    assert_eq!(step(0)["instruction"]["source"], "human-authored");
+    assert_eq!(step(0)["evidence"]["before"]["reason"], "checkpoint");
+    assert_eq!(step(0)["evidence"]["after"]["status"], "captured");
+    let removed = serde_json::json!({"text": null, "source": "removed"});
+    assert_eq!(step(1)["actions"][0]["label"], removed);
+    assert_eq!(step(1)["evidence"]["after"]["reason"], "failed");
+    let guide = markdown(&bundle);
+    assert!(
+        guide.contains("label “Price shown” (human-authored)"),
+        "{guide}"
+    );
+    assert!(
+        guide.contains("](screenshots/step-001-after.png)"),
+        "{guide}"
+    );
 }
 
 #[test]

@@ -283,8 +283,13 @@ fn annotations(name: &str, annotations: &[Annotation], lines: &mut Lines) {
 /// What was observed, with everything that was captured in quotation marks.
 fn describe(action: &Action) -> String {
     let (what, app, window, target): (String, _, _, _) = match action {
-        Action::Checkpoint { label } => {
-            return format!("Checkpoint, label {}.", quote(label));
+        Action::Checkpoint { app, window, label } => {
+            let window = window.as_deref().unwrap_or("window not recorded");
+            return format!(
+                "Checkpoint, a moment that a person marked, label {}, in app {}, {window}.",
+                quote(label),
+                quote(app)
+            );
         }
         Action::WindowChange { app, window } => {
             return format!("Change to {window}, in app {}.", quote(app));

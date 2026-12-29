@@ -8,10 +8,10 @@ use std::{
 };
 
 use demonstral_engine::{
-    Action, Chosen, Extent, Finished, FocusedControl, Frame, Frames, Gate, Held, Image, Incomplete,
-    IncompleteCause, Interaction, Interruption, Interval, InvalidTransition, NoImage, NotRecording,
-    PauseReason, Point, Scope, SessionAction, SessionState, Shot, SuspendReason, Target,
-    WindowContext, WindowUsed,
+    Action, Checkpoint, Chosen, Extent, Finished, FocusedControl, Frame, Frames, Gate, Held, Image,
+    Incomplete, IncompleteCause, Interaction, Interruption, Interval, InvalidTransition, NoImage,
+    NotRecording, PauseReason, Point, Scope, SessionAction, SessionState, Shot, SuspendReason,
+    Target, WindowContext, WindowUsed,
 };
 use demonstral_model::AssetId;
 use demonstral_policy::Surroundings;
@@ -96,7 +96,7 @@ pub struct Status {
 ///
 /// Screenshots are kept in memory until an interaction needs them. Pausing, suspending or stopping
 /// drops them in the same call. An interaction is saved once its image from afterwards is known,
-/// for which `settle` has to be called several times a second.
+/// for which `settle` has to be called several times a second. That also lets go of checkpoints.
 ///
 /// A click or drag is reported with `press`, `hold`, `drag_to` and `release`, and a scroll with
 /// `press_to_scroll`, `scroll` and `scroll_on`. If recording breaks off during a scroll or drag,
@@ -121,8 +121,9 @@ struct Live {
     queue: VecDeque<Entry>,
     /// The window that was used last, and when it was last found to be another one than before.
     used: Option<(WindowContext, u64)>,
-    /// Changes of focus and window that wait until the click or press before them is finished.
-    focus: VecDeque<(u64, Action)>,
+    /// Changes of focus and window, and checkpoints, that wait until the click or press before them
+    /// is finished. In the order in which they happened.
+    later: VecDeque<Later>,
     /// Set while looks at the focus fail.
     focus_failing: Option<FocusFailing>,
     steps: usize,
@@ -135,11 +136,24 @@ struct FocusFailing {
     is_marked: bool,
 }
 
+struct Later {
+    at_ms: u64,
+    entry: Entry,
+    /// False while a press from before it may still have to be passed on.
+    is_due: bool,
+}
+
 enum Entry {
     /// Made by the user or by a check, so there are few of these.
     Change(SessionAction, u64),
     Action(u64, Action),
     Pointer(Box<Finished>),
+    Checkpoint {
+        at_ms: u64,
+        label: Option<String>,
+        window: WindowContext,
+        image: Chosen,
+    },
     /// With the index of the stretch it is in.
     Incomplete(usize, Incomplete),
 }
@@ -158,7 +172,7 @@ impl LiveRecording {
                 frames: Frames::default(),
                 queue: VecDeque::new(),
                 used: None,
-                focus: VecDeque::new(),
+                later: VecDeque::new(),
                 focus_failing: None,
                 steps: 0,
                 problem: None,
@@ -208,6 +222,8 @@ impl LiveRecording {
         if at_ms <= began {
             return None;
         }
+        // They are passed on in order, so there is none left from before this one.
+        live.none_before(at_ms);
         begin(&mut live.frames, at_ms);
         Some(Press { during, at_ms })
     }
@@ -217,7 +233,7 @@ impl LiveRecording {
     pub fn forget_press(&self) -> bool {
         let mut live = self.live();
         live.frames.forget_press();
-        live.queue_focus()
+        live.queue_later()
     }
 
     /// The press or scroll was in this selected window, which was in use by `now`. Accepts a
@@ -279,6 +295,36 @@ impl LiveRecording {
         Ok(())
     }
 
+    /// The user marks this moment, with a label of their own if there is one. Accepts it, or drops
+    /// it like `offer` does. `scope_of` says what a screenshot of the window in use shows. The
+    /// image is chosen from those taken already. An interaction before it no longer waits for its own.
+    pub fn checkpoint(
+        &self,
+        label: Option<String>,
+        scope_of: impl FnOnce(&WindowContext) -> Option<Scope>,
+        now: Instant,
+    ) -> Result<(), Refused> {
+        let at_ms = self.ms(now);
+        let mut live = self.live();
+        if live.gate.interval().is_none() || live.risk_at(at_ms).is_some() {
+            return Err(Refused::NotRecording);
+        }
+        let Some((window, _)) = live.used.clone() else {
+            return Err(Refused::NotRecording);
+        };
+        let (image, finished) = live.frames.checkpoint(at_ms, scope_of(&window));
+        live.queue_finished(finished);
+        live.require_room(at_ms)?;
+        let entry = Entry::Checkpoint {
+            at_ms,
+            label,
+            window,
+            image,
+        };
+        live.wait(at_ms, entry, false);
+        Ok(())
+    }
+
     /// Says what was pressed. What the window shows from then on is no longer the result of the
     /// interaction before. Refused if recording broke off since the press. Returns whether there
     /// is something to save.
@@ -336,12 +382,14 @@ impl LiveRecording {
         }
     }
 
-    /// Completes the interaction that waits for its image from afterwards, if that is known by now.
+    /// Completes the interaction that waits for its image from afterwards, if that is known by now,
+    /// and accepts the checkpoints so far for saving.
     /// Call this only if every press so far has been passed on. Returns whether there is
     /// something to save.
     pub fn settle(&self, now: Instant) -> bool {
         let now_ms = self.ms(now);
         let mut live = self.live();
+        live.none_before(now_ms);
         let finished = live.frames.settle(now_ms);
         live.queue_finished(finished)
     }
@@ -546,8 +594,8 @@ impl LiveRecording {
         } else {
             Action::Focus(control)
         };
-        live.focus.push_back((at_ms, action));
-        live.queue_focus();
+        live.wait(at_ms, Entry::Action(at_ms, action), true);
+        live.queue_later();
         Ok(!live.queue.is_empty())
     }
 
@@ -560,7 +608,7 @@ impl LiveRecording {
             let Some(entry) = self.live().queue.pop_front() else {
                 return;
             };
-            let is_step = matches!(entry, Entry::Action(..) | Entry::Pointer(_));
+            let is_step = !matches!(entry, Entry::Change(..) | Entry::Incomplete(..));
             let saved = write(&mut writer, entry);
             let mut live = self.live();
             match saved {
@@ -578,7 +626,7 @@ impl LiveRecording {
                     let interrupted = live.gate.apply(interrupt, 0);
                     debug_assert!(interrupted.is_ok());
                     live.queue.clear();
-                    live.focus.clear();
+                    live.later.clear();
                     live.frames.end(0, NoImage::Stopped);
                     live.problem = Some(error.to_string());
                 }
@@ -607,6 +655,8 @@ impl Live {
             if let Some(pressed_ms) = self.frames.undecided() {
                 self.mark(pressed_ms, pressed_ms, IncompleteCause::NotInTime);
             }
+            // Whatever is reported from now on is not recorded.
+            self.none_before(at_ms);
             let reason = match action {
                 SessionAction::Stop => NoImage::Stopped,
                 _ => NoImage::Paused,
@@ -615,7 +665,7 @@ impl Live {
                 self.queue_finished(Some(finished));
             }
             // A press that was never decided leaves nothing behind it to wait for.
-            self.queue_focus();
+            self.queue_later();
             self.end_focus_failure(at_ms);
         } else if self.risk.is_none() {
             self.stretches.push((at_ms, None));
@@ -659,8 +709,8 @@ impl Live {
         let is_finished = self.queue_finished(finished);
         self.require_room(now_ms)?;
         self.use_window(window, now_ms);
-        self.focus.push_back((now_ms, change_to(window)));
-        Ok(self.queue_focus() || is_finished)
+        self.wait(now_ms, Entry::Action(now_ms, change_to(window)), true);
+        Ok(self.queue_later() || is_finished)
     }
 
     /// Whether a click, scroll or drag can still be accepted. If not, forgets it.
@@ -681,7 +731,7 @@ impl Live {
     }
 
     fn require_room(&mut self, at_ms: u64) -> Result<(), Refused> {
-        if self.queue.len() + self.focus.len() >= QUEUE {
+        if self.queue.len() + self.later.len() >= QUEUE {
             self.mark_incomplete(at_ms, at_ms, IncompleteCause::QueueFull);
             return Err(Refused::QueueFull);
         }
@@ -694,24 +744,41 @@ impl Live {
     fn queue_finished(&mut self, finished: Option<Finished>) -> bool {
         let is_finished = finished.is_some();
         if let Some(finished) = finished {
-            self.queue_focus_before(finished.at_ms);
+            self.queue_later_before(finished.at_ms);
             self.queue.push_back(Entry::Pointer(Box::new(finished)));
         }
-        self.queue_focus() || is_finished
+        self.queue_later() || is_finished
     }
 
-    /// Queues the focus changes that need not wait for a click any more. Returns whether there
-    /// was one.
-    fn queue_focus(&mut self) -> bool {
-        self.queue_focus_before(self.frames.unfinished().unwrap_or(u64::MAX))
+    fn wait(&mut self, at_ms: u64, entry: Entry, is_due: bool) {
+        let index = self.later.partition_point(|later| later.at_ms <= at_ms);
+        let later = Later {
+            at_ms,
+            entry,
+            is_due,
+        };
+        self.later.insert(index, later);
     }
 
-    fn queue_focus_before(&mut self, end_ms: u64) -> bool {
-        let waiting = self.focus.iter();
-        let count = waiting.take_while(|(at_ms, _)| *at_ms < end_ms).count();
-        let ready = self.focus.drain(..count);
-        self.queue
-            .extend(ready.map(|(at_ms, action)| Entry::Action(at_ms, action)));
+    /// Every press from before `at_ms` has been passed on.
+    fn none_before(&mut self, at_ms: u64) {
+        for later in &mut self.later {
+            later.is_due |= later.at_ms <= at_ms;
+        }
+    }
+
+    /// Queues what need not wait for a click any more. Returns whether there was something.
+    fn queue_later(&mut self) -> bool {
+        self.queue_later_before(self.frames.unfinished().unwrap_or(u64::MAX))
+    }
+
+    fn queue_later_before(&mut self, end_ms: u64) -> bool {
+        let waiting = self.later.iter();
+        let count = waiting
+            .take_while(|later| later.is_due && later.at_ms < end_ms)
+            .count();
+        let ready = self.later.drain(..count);
+        self.queue.extend(ready.map(|later| later.entry));
         count > 0
     }
 
@@ -811,6 +878,23 @@ fn write(writer: &mut Option<Recording>, entry: Entry) -> Result<(), Error> {
         Entry::Change(action, at_ms) => recording.transition(action, at_ms),
         Entry::Incomplete(_, incomplete) => recording.mark_incomplete(incomplete),
         Entry::Action(at_ms, action) => recording.append(at_ms, action, Vec::new()).map(drop),
+        Entry::Checkpoint {
+            at_ms,
+            label,
+            window,
+            image,
+        } => {
+            let image = save_image(recording, image)?;
+            let evidence = image.screenshot().map(|image| image.asset);
+            let checkpoint = Checkpoint {
+                label,
+                window: Some(window),
+                image,
+            };
+            let action = Action::Checkpoint(Box::new(checkpoint));
+            let saved = recording.append(at_ms, action, evidence.into_iter().collect());
+            saved.map(drop)
+        }
         Entry::Pointer(finished) => {
             let before = save_image(recording, finished.before)?;
             let after = save_image(recording, finished.after)?;
@@ -940,9 +1024,10 @@ mod tests {
             self.live.offer(Observation {
                 during,
                 at_ms,
-                action: Action::Checkpoint {
+                action: Action::Checkpoint(Box::new(Checkpoint {
                     label: Some(text.into()),
-                },
+                    ..Checkpoint::default()
+                })),
             })
         }
 
@@ -1659,7 +1744,7 @@ mod tests {
                         Action::Drag(_) => "drag",
                         Action::Focus(_) => "focus",
                         Action::TextEntry(_) => "text entry",
-                        Action::Checkpoint { .. } => "checkpoint",
+                        Action::Checkpoint(_) => "checkpoint",
                         Action::WindowChange(_) => "window",
                         Action::ScopeChange(_) => "scope",
                     };
@@ -1667,6 +1752,131 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    impl Fixture {
+        /// The window has been in use since `at`.
+        fn use_window(&self, at: u64) {
+            let during = self.live.interval().unwrap();
+            let (from, now) = (self.at(at), self.at(at));
+            self.live.enter(during, &on().0, from, now).unwrap();
+        }
+
+        fn checkpoint(&self, at: u64, label: Option<&str>) -> Result<(), Refused> {
+            let label = label.map(str::to_owned);
+            self.live.checkpoint(label, |_| Some(WINDOW), self.at(at))
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_is_saved_in_order_with_its_label_and_image() {
+        let test = Fixture::new();
+        let refused = Err(Refused::NotRecording);
+        assert_eq!(test.checkpoint(50, None), refused, "no window is in use");
+        test.use_window(100);
+        test.sample(700, 750, 4);
+        test.click(1000).unwrap();
+        test.sample(1100, 1150, 5);
+        test.checkpoint(1300, Some("Price shown")).unwrap();
+        // Reported late, but it was first.
+        assert_eq!(test.focus(1200, 1250, true), Ok(true));
+        // The image of this one is too old.
+        test.live.check(SAFE, test.at(2200));
+        test.checkpoint(2200, None).unwrap();
+        assert!(test.live.settle(test.at(2300)));
+        test.live.save();
+        assert_eq!(test.live.status(test.at(2300)).steps, 4);
+        let expected = [
+            (1000, "click"),
+            (1250, "text entry"),
+            (1300, "checkpoint"),
+            (2200, "checkpoint"),
+        ];
+        assert_eq!(test.kinds(2400), expected);
+        let session = test.open();
+        let events = &session.journal.events;
+        let Action::Click(click) = &events[0].action else {
+            unreachable!()
+        };
+        assert!(matches!(click.after, Image::DidNotSettle(_)));
+        let checkpoint = |index: usize| match &events[index].action {
+            Action::Checkpoint(checkpoint) => checkpoint.clone(),
+            other => panic!("{other:?}"),
+        };
+        let first = checkpoint(2);
+        assert_eq!(first.label.as_deref(), Some("Price shown"));
+        assert_eq!(first.window, Some(on().0));
+        let Image::Captured(image) = first.image else {
+            panic!("{first:?}");
+        };
+        assert_eq!((image.taken_from_ms, image.scope), (1100, WINDOW));
+        assert_eq!(events[2].evidence, [image.asset]);
+        let second = checkpoint(3);
+        assert_eq!(second.image, Image::Unavailable(NoImage::NotInTime));
+        assert_eq!(session.workflow.steps().len(), 4);
+    }
+
+    #[test]
+    fn a_checkpoint_lets_a_press_from_before_it_go_first() {
+        // The press is reported before the checkpoint, or only afterwards.
+        for is_late in [false, true] {
+            let test = Fixture::new();
+            test.use_window(100);
+            test.live.check(SAFE, test.at(900));
+            let early = (!is_late).then(|| test.press(1000, Button::Main, false));
+            test.checkpoint(1100, None).unwrap();
+            test.live.save();
+            assert_eq!(test.live.status(test.at(1100)).steps, 0);
+            let press = early.unwrap_or_else(|| test.press(1000, Button::Main, false));
+            test.release(press, 1050).unwrap();
+            test.live.check(SAFE, test.at(1200));
+            assert!(test.live.settle(test.at(1200)));
+            let expected = [(1000, "click"), (1100, "checkpoint")];
+            assert_eq!(test.kinds(1300), expected, "{is_late}");
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_needs_a_recording_and_outlasts_a_pause_after_it() {
+        let test = Fixture::new();
+        let refused = Err(Refused::NotRecording);
+        test.use_window(100);
+        test.sample(700, 750, 4);
+        test.checkpoint(800, None).unwrap();
+        test.live.pause(test.at(900)).unwrap();
+        assert_eq!(test.checkpoint(1000, Some(SECRET)), refused);
+        test.live.check(SAFE, test.at(1100));
+        test.live.resume(test.at(1100)).unwrap();
+        // The image from before the pause is gone.
+        test.checkpoint(1200, None).unwrap();
+        test.live.check(AWAY, test.at(1300));
+        assert_eq!(test.checkpoint(1300, Some(SECRET)), refused);
+        test.live.check(SAFE, test.at(1400));
+        // The checks have stopped, although nobody has noticed yet.
+        let late = 1401 + CHECK_LASTS;
+        assert_eq!(test.checkpoint(late, Some(SECRET)), refused);
+        assert_eq!(
+            test.kinds(3000),
+            [(800, "checkpoint"), (1200, "checkpoint")]
+        );
+        assert!(!contains(&test.dir(), SECRET));
+        let events = test.open().journal.events;
+        let images = events.iter().map(|event| event.action.images().unwrap().1);
+        let images: Vec<_> = images.collect();
+        assert!(matches!(images[0], Image::Captured(_)));
+        assert_eq!(images[1], Image::Unavailable(NoImage::NotInTime));
+    }
+
+    #[test]
+    fn a_checkpoint_without_room_to_save_it_is_marked() {
+        let test = Fixture::new();
+        test.use_window(1);
+        for at in 0..QUEUE as u64 {
+            test.checkpoint(100 + at, None).unwrap();
+        }
+        assert_eq!(test.checkpoint(500, None), Err(Refused::QueueFull));
+        assert_eq!(test.kinds(600).len(), QUEUE);
+        assert_eq!(test.open().journal.incomplete[0].start_ms, 500);
     }
 
     #[test]
