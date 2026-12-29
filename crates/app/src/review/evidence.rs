@@ -7,7 +7,7 @@ use demonstral_engine::{
     SecureFieldCheck, Target, role_name,
 };
 use demonstral_exporter::annotate;
-use demonstral_model::Annotations;
+use demonstral_model::{Annotations, AssetId};
 use demonstral_policy::{MaskedArea, mask};
 use demonstral_storage::{Error, Pixels};
 use gpui::RenderImage;
@@ -68,34 +68,72 @@ impl Fact {
     }
 }
 
+pub fn action_name(action: &Action) -> &'static str {
+    match action {
+        Action::Checkpoint { .. } => "Checkpoint",
+        Action::Click(_) => "Click",
+        Action::DoubleClick(_) => "Double-click",
+        Action::RightClick(_) => "Right-click",
+        Action::Scroll(_) => "Scroll",
+        Action::Drag(_) => "Drag",
+        Action::Focus(_) => "Focus change",
+        Action::TextEntry(_) => "Text entry",
+        Action::WindowChange(_) => "Window change",
+        Action::ScopeChange(_) => "Scope change",
+    }
+}
+
+/// What is missing or doubtful about the evidence of an event that should have some.
+pub fn incomplete(event: &Event, is_missing: impl Fn(AssetId) -> bool) -> Option<String> {
+    let mut problems = Vec::new();
+    if let Some(on) = event.action.interaction() {
+        for (name, image) in [("Before", on.before), ("After", on.after)] {
+            let problem = match image {
+                Image::Unavailable(reason) => format!("unavailable: {reason}"),
+                Image::Captured(shown) | Image::DidNotSettle(shown) if is_missing(shown.asset) => {
+                    "cannot be shown: its file is missing".into()
+                }
+                Image::DidNotSettle(_) => "did not settle".into(),
+                Image::Captured(_) => continue,
+            };
+            problems.push(format!("{name} image {problem}"));
+        }
+    }
+    if event.action.cut_short().is_some() {
+        problems.push("Its end was not recorded".into());
+    }
+    (!problems.is_empty()).then(|| format!("Incomplete evidence: {}", problems.join("; ")))
+}
+
 /// What was observed. Images are described separately.
 pub fn facts(event: &Event) -> Vec<Fact> {
     let time = Fact::trace_data("Recorded at", ui::format_moment(event.at_ms));
-    let (action, target) = match &event.action {
+    let action = action_name(&event.action);
+    let target = match &event.action {
         Action::Checkpoint { .. } => {
             let label = CapturedText::Label;
             return vec![
-                Fact::text("Action", "Checkpoint"),
+                Fact::text("Action", action),
                 time,
                 Fact::captured("Label", event, label, "No label", str::to_owned),
             ];
         }
-        Action::WindowChange(_) => return window_facts("Window change", event, time),
+        Action::WindowChange(_) => return window_facts(action, event, time),
         Action::ScopeChange(_) => {
-            let mut facts = window_facts("Scope change", event, time);
+            let mut facts = window_facts(action, event, time);
             facts.push(Fact::text(
                 "Added",
                 "By you, with “Add this window”. Nothing in this window was captured before.",
             ));
             return facts;
         }
-        Action::Click(on) => ("Click", &on.target),
-        Action::DoubleClick(on) => ("Double-click", &on.target),
-        Action::RightClick(on) => ("Right-click", &on.target),
-        Action::Scroll(scroll) => ("Scroll", &scroll.on.target),
-        Action::Drag(drag) => ("Drag", &drag.on.target),
-        Action::Focus(focus) => ("Focus change", &focus.target),
-        Action::TextEntry(field) => ("Text entry", &field.target),
+        Action::Click(on) => &on.target,
+        Action::DoubleClick(on) => &on.target,
+        Action::RightClick(on) => &on.target,
+        Action::Scroll(scroll) => &scroll.on.target,
+        Action::Drag(drag) => &drag.on.target,
+        Action::Focus(focus) => &focus.target,
+        Action::TextEntry(field) => &field.target,
     };
     let mut facts = vec![Fact::text("Action", action), time];
     facts.extend(course(&event.action));

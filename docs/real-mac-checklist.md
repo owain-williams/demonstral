@@ -256,6 +256,13 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and rev
 | RV-30 | Changing an annotation returns every step that uses the image to "Needs review". Command-Z and Shift-Command-Z, Edit > Undo and Redo and both buttons reverse it and make it again | not yet verified | | | | |
 | RV-31 | After redacting an annotated and cropped image, the annotations are in the same place, the marked areas are solid black, and the old file is gone | not yet verified | | | | |
 | RV-32 | VoiceOver reads each annotation with its kind, place and text | not yet verified | | | | |
+| RV-33 | The timeline shows every step, idle gap of 5 seconds or more and pause at the time it happened. After waiting 20 seconds between two clicks, an idle gap of about 0:20 is there | not yet verified | | | | |
+| RV-34 | Clicking marks and gaps and dragging along the timeline follow the pointer without lag, and show the step, image and time that belong there, also in a recording of several minutes | not yet verified | | | | |
+| RV-35 | Playing works at 0.5x, 1x, 2x and 4x and matches a stopwatch. "Skip idle gaps and pauses" shortens it. `journal.jsonl` has not changed | not yet verified | | | | |
+| RV-36 | With the recorded app open beside Demonstral, playing does nothing in it: no click, scroll, text or change of the active app | not yet verified | | | | |
+| RV-37 | The timeline, the speeds, skipping and hiding work with the keyboard only, with visible focus, and VoiceOver reads the time and what was happening | not yet verified | | | | |
+| RV-38 | Hiding and showing the timeline moves smoothly. With "Reduce motion" on in System Settings, also when it is turned on while the app is open, it changes at once | not yet verified | | | | |
+| RV-39 | After force-quitting during a recording, its timeline ends with "Interrupted". Marks and stretches can be told apart in light and dark, and without colour | not yet verified | | | | |
 
 ## Export
 

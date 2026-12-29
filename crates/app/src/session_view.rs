@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use demonstral_engine::{Incomplete, IncompleteCause, Interruption, SessionState};
+use demonstral_engine::{Incomplete, Interruption, SessionState};
 use demonstral_platform::AppWindow;
 use demonstral_storage::{Error, LiveRecording, MissingAsset, Session, SessionId};
 use gpui::{
@@ -446,16 +446,7 @@ fn describe_incomplete(part: &Incomplete) -> String {
     } else {
         format!("from {start} to {end}")
     };
-    let cause = match part.cause {
-        IncompleteCause::QueueFull => "too much happened at once",
-        IncompleteCause::ObserverStopped => "macOS stopped reporting mouse input",
-        IncompleteCause::NotInTime => {
-            "recording paused or stopped before something could be checked"
-        }
-        IncompleteCause::CheckFailed => {
-            "Demonstral could not check that something was safe to record"
-        }
-    };
+    let cause = ui::incomplete_cause(part.cause);
     format!("{when}, because {cause}")
 }
 

@@ -1,5 +1,5 @@
 //! The review workspace: steps on the left, their evidence in the centre, and what the user
-//! writes and decides about them on the right.
+//! writes and decides about them on the right. The timeline is below them.
 
 mod annotation;
 mod details;
@@ -10,6 +10,7 @@ mod preview;
 mod redaction;
 mod saver;
 mod structure;
+mod timeline;
 
 use std::{collections::HashMap, ops::Range, sync::Arc, thread, time::Duration};
 
@@ -41,12 +42,15 @@ use redaction::{Draft, TextEdit};
 use saver::Saver;
 #[cfg(test)]
 pub use structure::origin;
+#[cfg(test)]
+pub use timeline::TICK;
+use timeline::TimelineView;
 
 /// How long to wait for more typing before saving.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 
-/// Below this the three panes do not fit side by side, and are stacked instead.
-const WIDE: (Pixels, Pixels) = (px(900.), px(560.));
+/// Below this the three panes and the timeline do not fit, and are stacked instead.
+const WIDE: (Pixels, Pixels) = (px(900.), px(680.));
 /// Heads the details of each event of a step that has several.
 const EVENT: &str = "Event";
 const LIST_WIDTH: Pixels = px(232.);
@@ -89,6 +93,7 @@ pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
     ]
     .into_iter()
     .chain(redaction::key_bindings())
+    .chain(timeline::key_bindings())
 }
 
 /// A text the user can write about a step.
@@ -269,6 +274,7 @@ pub struct Review {
     text_edit: Option<TextEdit>,
     /// The export screen, which takes the place of the panes while it is open.
     export: Export,
+    timeline: TimelineView,
     list_focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
     evidence_focus: FocusHandle,
@@ -330,6 +336,7 @@ impl Review {
             annotating: None,
             text_edit: None,
             export: Export::new(cx),
+            timeline: TimelineView::new(&session, cx),
             list_focus: tab_stop(),
             list_scroll: UniformListScrollHandle::new(),
             evidence_focus: tab_stop(),
@@ -458,6 +465,8 @@ impl Review {
 
     /// The workflow was edited.
     fn changed(&mut self, cx: &mut Context<Self>) {
+        // What the user is working on should stay on screen.
+        self.timeline.pause();
         self.saver.put(self.session.workflow.clone());
         // A failure stays on screen until a save works.
         if self.saving == Saving::Saved {
@@ -492,17 +501,27 @@ impl Review {
         }
     }
 
+    /// The user chooses a step, which ends playing.
     fn select(&mut self, id: StepId, cx: &mut Context<Self>) {
+        self.timeline.pause();
+        if self.show_step(id, cx) {
+            self.go_to_selected();
+            cx.notify();
+        }
+    }
+
+    /// Returns whether the step is shown now.
+    fn show_step(&mut self, id: StepId, cx: &mut Context<Self>) -> bool {
         if self.editor.as_ref().is_some_and(|editor| editor.step == id) {
-            return;
+            return true;
         }
         // Going on would lose the marked areas, and could look as if they had been applied.
         if self.has_marked_areas() {
-            return;
+            return false;
         }
         let steps = self.session.workflow.steps();
         let Some(index) = steps.iter().position(|step| step.id == id) else {
-            return;
+            return false;
         };
         self.draft = None;
         self.annotating = None;
@@ -514,6 +533,7 @@ impl Review {
         }
         self.load_pictures(cx);
         cx.notify();
+        true
     }
 
     fn scroll_list_to(&self, index: usize) {
@@ -617,6 +637,7 @@ impl Review {
 
     fn confirm_deletion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         const DELETE: usize = 1;
+        self.timeline.pause();
         let Some((_, step)) = self.selected() else {
             return;
         };
@@ -716,6 +737,10 @@ impl Review {
         }
         if self.has_marked_areas() {
             obstacles.push("Apply or cancel the redaction.".into());
+        }
+        if self.timeline.is_playing() {
+            // Otherwise the next step could take its place just before the click.
+            obstacles.push("Pause the playback first.".into());
         }
         obstacles
     }
@@ -1533,7 +1558,7 @@ impl Review {
     }
 
     /// Nothing was recorded, but the goal can still be written down.
-    fn empty(&self, cx: &Context<Self>) -> AnyElement {
+    fn empty(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
         let colors = theme::colors(cx);
         div()
             .id("empty")
@@ -1565,6 +1590,7 @@ impl Review {
                     ))
                     .child(div().w_full().child(self.goal(cx).1)),
             )
+            .child(div().pt(px(24.)).child(self.timeline(width, cx)))
             .into_any_element()
     }
 }
@@ -1897,7 +1923,7 @@ impl Render for Review {
         self.follow_annotation(window, cx);
         self.draw_annotations(cx);
         let Some(step) = self.selected().map(|(_, step)| step.clone()) else {
-            return self.empty(cx);
+            return self.empty(window.viewport_size().width - px(48.), cx);
         };
         if self.export.is_open() {
             return self.export_screen(window, cx);
@@ -1955,6 +1981,7 @@ impl Render for Review {
                     self.list(cx).h(height).into_any_element(),
                 ),
             ]);
+            parts.push(self.timeline_part(viewport.width - px(80.), cx));
             parts.extend(self.evidence(&step, viewport.width - px(96.), cx));
             parts.extend(self.fields(&step, cx));
             parts.push(self.decision(&step, cx));
@@ -2061,6 +2088,7 @@ impl Render for Review {
                     .child(evidence)
                     .child(details),
             )
+            .child(self.timeline(viewport.width - px(48.), cx))
             .into_any_element()
     }
 }

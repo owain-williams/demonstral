@@ -92,6 +92,8 @@ pub trait System: Send + Sync {
     fn watch(&self, windows: &[AppWindow], handler: Handler) -> Watch;
     /// Shows a folder in Finder. Returns whether that was possible.
     fn reveal(&self, path: &Path) -> bool;
+    /// Whether the user asked macOS for less motion.
+    fn reduces_motion(&self) -> bool;
 }
 
 pub struct Mac;
@@ -151,6 +153,10 @@ impl System for Mac {
     fn reveal(&self, path: &Path) -> bool {
         demonstral_platform::reveal(path)
     }
+
+    fn reduces_motion(&self) -> bool {
+        demonstral_platform::reduces_motion()
+    }
 }
 
 #[cfg(test)]
@@ -206,6 +212,7 @@ pub mod fake {
         pub revealed: Vec<PathBuf>,
         /// Runs once, during the next screenshot.
         pub during_shot: Option<Box<dyn FnOnce() + Send>>,
+        pub reduces_motion: bool,
     }
 
     impl Default for State {
@@ -230,6 +237,7 @@ pub mod fake {
                 shots: 0,
                 revealed: Vec::new(),
                 during_shot: None,
+                reduces_motion: false,
             }
         }
     }
@@ -412,6 +420,10 @@ pub mod fake {
         fn reveal(&self, path: &Path) -> bool {
             self.state().revealed.push(path.into());
             true
+        }
+
+        fn reduces_motion(&self) -> bool {
+            self.state().reduces_motion
         }
     }
 

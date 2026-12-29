@@ -27,6 +27,7 @@ use super::{
 use crate::system::fake::FakeMac;
 
 mod annotations;
+mod timeline;
 
 /// The size of the recorded window, in points.
 const WINDOW: (f64, f64) = (400., 300.);
@@ -103,7 +104,7 @@ impl Fixture {
     ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
         let (workspace, cx) = start_on(mac, self.root.path(), cx);
         // Tall enough for every field to be on screen.
-        cx.simulate_resize(size(px(1280.), px(2000.)));
+        cx.simulate_resize(size(px(1280.), px(2200.)));
         click("open-0", cx);
         (workspace, cx)
     }
@@ -209,9 +210,9 @@ fn the_panes_are_steps_then_evidence_then_details(cx: &mut TestAppContext) {
     // Everything a decision is about is on screen with it. The stand-in font is wider than the real
     // one and wraps more next to the redaction buttons, so this takes more than the 800 points the
     // window opens with.
-    cx.simulate_resize(size(px(1280.), px(870.)));
+    cx.simulate_resize(size(px(1280.), px(1050.)));
     cx.run_until_parked();
-    let window = px(870.);
+    let window = px(1050.);
     for selector in [
         "image-before",
         "image-after",
