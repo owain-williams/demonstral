@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing one or more windows, and start, pause, resume and stop a recording. A recording keeps clicks, double-clicks, right-clicks, scrolls and drags, with screenshots of the window from before and after, and notes when you changed to another chosen window, where the keyboard focus went and where text may have been entered, but never what was typed. You can mark a moment yourself with a checkpoint, and pause from any app with a shortcut. Each of these becomes a step that you can review, edit, annotate, redact and permanently delete. A reviewed recording can be previewed and exported as a folder, a ZIP file or a single text-only Markdown file, which are readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing one or more windows, and start, pause, resume and stop a recording. A recording keeps clicks, double-clicks, right-clicks, scrolls and drags, with screenshots of the window from before and after, and notes when you changed to another chosen window, where the keyboard focus went and where text may have been entered, but never what was typed. You can mark a moment yourself with a checkpoint, and pause from any app with a shortcut. Each of these becomes a step that you can review on a timeline, play back, edit, annotate, redact and permanently delete. A reviewed recording can be previewed and exported as a folder, a ZIP file or a single text-only Markdown file, which are readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -71,10 +71,10 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 |---|---|
 | `crates/model` | Editable workflow (goal, workflow details, named inputs, steps, branch notes, approval gates, annotations of images, review decisions and the final confirmation so far), undo and redo, what remains before an export, and stable IDs |
 | `crates/policy` | Which apps and windows may be recorded, and when a recording must be suspended |
-| `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
+| `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, observed events, and their timeline |
 | `crates/storage` | Durable sessions, assets and recovery |
 | `crates/exporter` | Deterministic, portable workflow bundles as a folder or ZIP file, text-only Markdown, and drawing annotations into images. Their JSON Schemas are in `schemas/bundle` |
-| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen windows, the look at which control has the keyboard focus, the observer that captures clicks, the camera that takes screenshots, and the pause shortcut. The only place for capture code |
+| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen windows, the look at which control has the keyboard focus, the observer that captures clicks, the camera that takes screenshots, the pause shortcut, and the reduced-motion preference. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
 
@@ -208,7 +208,7 @@ Images are PNG files without metadata, and identical ones share a file. The jour
 
 ## Reviewing
 
-Opening a finished recording shows its steps on the left, the evidence of the selected step in the centre, and what you can edit on the right. In a window under 900 by 560 points they are stacked instead.
+Opening a finished recording shows its steps on the left, the evidence of the selected step in the centre, and what you can edit on the right. The timeline is below them. In a window under 900 by 680 points everything is stacked instead.
 
 - **Evidence:** the images from before and after, each with its time, or the reason why there is none; and the action, time, app, window and target. The target is outlined on the image from before, or on the one from after if that is the only one. Fallback evidence is marked as a point, not as a control. For a scroll there is also how far it went in each direction. The path of a drag is drawn on the same image, from a dot to a ring. If it was cut short, the ring is labelled as the last recorded point. None of these marks are in exported images; the path and extent are in the exported text.
 - **Text:** the goal, and for each step a title, instruction, rationale, expected outcome and observed outcome. Expected outcomes are labelled human-authored, and observed outcomes human-confirmed. Neither is ever filled in from the recording.
@@ -228,6 +228,20 @@ Edits are saved shortly after you stop typing, and when you leave the screen or 
 **Screenshots and labels can contain confidential information, including text you typed.** Demonstral cannot find all of it automatically, and does not try to. Check every image and text yourself, and redact what should not be there, or delete the step or the whole demonstration.
 
 In the step list, Up, Down, Home and End select a step, and Option with Up or Down moves it. With the evidence focused, Up, Down, Page Up and Page Down scroll it.
+
+### Timeline and playback
+
+The timeline shows the recording in its own time, whatever the order of the guide is now:
+
+- **Above the line:** each step, checkpoint, and change of window or scope. A triangle marks incomplete evidence: an image that is unavailable, did not settle or is missing from the disk, or a scroll or drag whose end was not recorded.
+- **Below the line:** idle gaps of 5 seconds or more, pauses and suspensions, and stretches in which something may have been missed. Time in which something may have been missed is never called idle. After you delete a step, its place counts as time without a recorded interaction.
+- **At the end:** when the recording stopped or was interrupted. For an interrupted one, that is the last time that was saved.
+
+Click a mark or stretch, or drag along the timeline, to go to that time. This selects the last step that had begun by then, or the first one if none had, and the line below the timeline says what was happening. Selecting a step in the list goes to its start. A step you added yourself has no time, so it is not on the timeline. With the timeline focused, Left and Right go from one item to the next, Shift with them goes by one second, Home and End go to either end, and Space plays or pauses.
+
+**Play** goes through the recorded steps in the order they happened, at 0.5x, 1x, 2x or 4x. It is for review only: it changes what this screen shows, and never clicks, types or does anything else in any app. "Skip idle gaps and pauses" plays one second of each and jumps over the rest, without changing any recorded time. Playing stops when you select or change something or start writing about a step, and a step cannot be marked reviewed while it is playing.
+
+"Hide timeline" makes room for the evidence. The panel moves unless "Reduce motion" is on in System Settings.
 
 ### Order and grouping
 

@@ -77,6 +77,30 @@ fn nothing_reads_the_clipboard_field_values_keys_or_the_whole_screen() {
     }
 }
 
+/// Playing a recording is for review only, so nothing in the app can use another one.
+#[test]
+fn nothing_sends_input_to_another_app() {
+    for name in [
+        "CGEventPost",
+        "CGEvent::post",
+        "post_to_pid",
+        "post_to_psn",
+        "new_mouse_event",
+        "new_keyboard_event",
+        "new_scroll_wheel_event",
+        "CGEventCreate",
+        "perform_action",
+        "PerformAction",
+        "set_attribute_value",
+        "SetAttributeValue",
+        "warp_mouse_cursor",
+        "NSAppleScript",
+        "osascript",
+    ] {
+        assert_eq!(users(name), [] as [PathBuf; 0], "{name}");
+    }
+}
+
 #[test]
 fn input_is_observed_in_one_place_and_only_once_recording_starts() {
     let mouse = Path::new("platform/src/mouse.rs");

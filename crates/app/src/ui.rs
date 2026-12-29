@@ -2,7 +2,7 @@
 
 use std::time::SystemTime;
 
-use demonstral_engine::{PauseReason, SessionState, SuspendReason};
+use demonstral_engine::{IncompleteCause, PauseReason, SessionState, SuspendReason};
 use demonstral_platform::AppWindow;
 use gpui::{
     App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, Role, SharedString, Stateful, Window,
@@ -190,6 +190,20 @@ pub fn suspend_reason(reason: SuspendReason) -> &'static str {
         }
         SuspendReason::PolicyUnavailable => {
             "Demonstral could not check that it is safe to record. Press Resume to try again."
+        }
+    }
+}
+
+/// Completes "Interactions may be missing, because …".
+pub fn incomplete_cause(cause: IncompleteCause) -> &'static str {
+    match cause {
+        IncompleteCause::QueueFull => "too much happened at once",
+        IncompleteCause::ObserverStopped => "macOS stopped reporting mouse input",
+        IncompleteCause::NotInTime => {
+            "recording paused or stopped before something could be checked"
+        }
+        IncompleteCause::CheckFailed => {
+            "Demonstral could not check that something was safe to record"
         }
     }
 }

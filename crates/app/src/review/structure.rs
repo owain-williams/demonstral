@@ -248,6 +248,7 @@ impl Review {
             self.edit_fields_of(id, cx);
             self.load_pictures(cx);
             self.show_annotations_again(cx);
+            self.stay_with_selected();
             let steps = self.session.workflow.steps();
             if let Some(index) = steps.iter().position(|step| step.id == id) {
                 self.scroll_list_to(index);

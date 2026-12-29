@@ -11,6 +11,7 @@ mod gesture;
 mod image;
 mod lifecycle;
 mod state;
+mod timeline;
 
 pub use demonstral_policy::SuspendReason;
 pub use event::{
@@ -26,3 +27,4 @@ pub use gesture::{
 pub use image::{Frame, Image, Mapping, NoImage, PixelArea, Scope, ScreenPoint, Screenshot, Shot};
 pub use lifecycle::{Change, Gap, Lifecycle, gaps};
 pub use state::{Interruption, InvalidTransition, PauseReason, SessionAction, SessionState};
+pub use timeline::{IDLE_MS, Item, ItemKind, Position, Timeline};

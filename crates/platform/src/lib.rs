@@ -8,6 +8,7 @@
 
 pub mod accessibility;
 mod guard;
+mod motion;
 mod mouse;
 mod outline;
 mod permissions;
@@ -17,6 +18,7 @@ mod shortcut;
 mod windows;
 
 pub use guard::{ActiveWindow, Checked, Focused, Found, Guard, Selection, secure_input};
+pub use motion::reduces_motion;
 pub use mouse::{Handler, Input, Missed, Observer};
 pub use outline::Outline;
 pub use permissions::{Permission, is_granted, request};

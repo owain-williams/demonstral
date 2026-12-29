@@ -7,7 +7,7 @@ use demonstral_engine::{
     SecureFieldCheck, Target, role_name,
 };
 use demonstral_exporter::annotate;
-use demonstral_model::Annotations;
+use demonstral_model::{Annotations, AssetId};
 use demonstral_policy::{MaskedArea, mask};
 use demonstral_storage::{Error, Pixels};
 use gpui::RenderImage;
@@ -68,12 +68,57 @@ impl Fact {
     }
 }
 
+pub fn action_name(action: &Action) -> &'static str {
+    match action {
+        Action::Checkpoint(_) => "Checkpoint",
+        Action::Click(_) => "Click",
+        Action::DoubleClick(_) => "Double-click",
+        Action::RightClick(_) => "Right-click",
+        Action::Scroll(_) => "Scroll",
+        Action::Drag(_) => "Drag",
+        Action::Focus(_) => "Focus change",
+        Action::TextEntry(_) => "Text entry",
+        Action::WindowChange(_) => "Window change",
+        Action::ScopeChange(_) => "Scope change",
+    }
+}
+
+/// What is missing or doubtful about the evidence of an event that should have some.
+pub fn incomplete(event: &Event, is_missing: impl Fn(AssetId) -> bool) -> Option<String> {
+    let mut problems = Vec::new();
+    if let Some((before, after)) = event.action.images() {
+        // A checkpoint is not missing one from before: it never has any.
+        let before = before.map(|image| ("Before image", image));
+        let name = if before.is_some() {
+            "After image"
+        } else {
+            "Image"
+        };
+        for (name, image) in before.into_iter().chain([(name, after)]) {
+            let problem = match image {
+                Image::Unavailable(reason) => format!("unavailable: {reason}"),
+                Image::Captured(shown) | Image::DidNotSettle(shown) if is_missing(shown.asset) => {
+                    "cannot be shown: its file is missing".into()
+                }
+                Image::DidNotSettle(_) => "did not settle".into(),
+                Image::Captured(_) => continue,
+            };
+            problems.push(format!("{name} {problem}"));
+        }
+    }
+    if event.action.cut_short().is_some() {
+        problems.push("Its end was not recorded".into());
+    }
+    (!problems.is_empty()).then(|| format!("Incomplete evidence: {}", problems.join("; ")))
+}
+
 /// What was observed. Images are described separately.
 pub fn facts(event: &Event) -> Vec<Fact> {
     let time = Fact::trace_data("Recorded at", ui::format_moment(event.at_ms));
-    let (action, target) = match &event.action {
+    let action = action_name(&event.action);
+    let target = match &event.action {
         Action::Checkpoint(checkpoint) => {
-            let mut facts = window_facts("Checkpoint", event, time);
+            let mut facts = window_facts(action, event, time);
             facts.push(checkpoint_label(event));
             if checkpoint.image.screenshot().is_some() {
                 facts.push(Fact::text(
@@ -83,22 +128,22 @@ pub fn facts(event: &Event) -> Vec<Fact> {
             }
             return facts;
         }
-        Action::WindowChange(_) => return window_facts("Window change", event, time),
+        Action::WindowChange(_) => return window_facts(action, event, time),
         Action::ScopeChange(_) => {
-            let mut facts = window_facts("Scope change", event, time);
+            let mut facts = window_facts(action, event, time);
             facts.push(Fact::text(
                 "Added",
                 "By you, with “Add this window”. Nothing in this window was captured before.",
             ));
             return facts;
         }
-        Action::Click(on) => ("Click", &on.target),
-        Action::DoubleClick(on) => ("Double-click", &on.target),
-        Action::RightClick(on) => ("Right-click", &on.target),
-        Action::Scroll(scroll) => ("Scroll", &scroll.on.target),
-        Action::Drag(drag) => ("Drag", &drag.on.target),
-        Action::Focus(focus) => ("Focus change", &focus.target),
-        Action::TextEntry(field) => ("Text entry", &field.target),
+        Action::Click(on) => &on.target,
+        Action::DoubleClick(on) => &on.target,
+        Action::RightClick(on) => &on.target,
+        Action::Scroll(scroll) => &scroll.on.target,
+        Action::Drag(drag) => &drag.on.target,
+        Action::Focus(focus) => &focus.target,
+        Action::TextEntry(field) => &field.target,
     };
     let mut facts = vec![Fact::text("Action", action), time];
     facts.extend(course(&event.action));
@@ -606,6 +651,9 @@ mod tests {
         assert_eq!(value(&event, "Label"), "“Price shown” (human-authored)");
         assert!(value(&event, "Image").contains("at this moment"));
         assert_eq!(no_images(&event), None);
+        // It never has an image from before, so that is not a gap in its evidence.
+        assert_eq!(incomplete(&event, |_| false), None);
+        assert!(incomplete(&event, |_| true).unwrap().contains("missing"));
         let label = CapturedText::Label;
         event.redact_text(label, Some("Total".into()));
         assert_eq!(value(&event, "Label"), "“Total” (human-authored)");

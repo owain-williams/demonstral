@@ -436,6 +436,7 @@ impl Review {
     pub(super) fn save_removal(&mut self, removal: Removal, cx: &mut Context<Self>) {
         self.saver
             .put_removal(self.session.workflow.clone(), removal);
+        self.events_removed();
         // An older preview would still show what was removed.
         self.workflow_changed(cx);
         // A failure stays on screen until a save works.

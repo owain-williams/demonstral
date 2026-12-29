@@ -1,6 +1,6 @@
 //! Brand tokens, read from `brand/design/tokens.json` so the app never restates a value.
 
-use std::sync::LazyLock;
+use std::{sync::LazyLock, time::Duration};
 
 use gpui::{App, Global, Rgba, WindowAppearance, rgb};
 use serde::{Deserialize, Deserializer, de::Error};
@@ -17,6 +17,7 @@ pub struct Tokens {
     pub font: Fonts,
     pub type_size: TypeSizes,
     pub radius: Radii,
+    motion: Motion,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +88,17 @@ pub struct TypeSizes {
 pub struct Radii {
     pub control: f32,
     pub panel: f32,
+}
+
+/// How long animations take, in milliseconds.
+#[derive(Deserialize)]
+struct Motion {
+    normal: u64,
+}
+
+/// How long a panel takes to open or close.
+pub fn panel_motion() -> Duration {
+    Duration::from_millis(TOKENS.motion.normal)
 }
 
 /// The appearance every screen draws with, kept up to date by `Workspace`.
