@@ -122,7 +122,7 @@ fn the_only_key_that_is_heard_of_is_a_registered_hot_key() {
     for name in ["RegisterEventHotKey", "InstallEventHandler"] {
         assert_eq!(users(name), [shortcut], "{name}");
     }
-    // One event for one combination, rather than raw keys.
+    // One event for each of two combinations, rather than raw keys.
     let source = &sources()
         .into_iter()
         .find(|(path, _)| path == shortcut)
@@ -137,7 +137,7 @@ fn the_only_key_that_is_heard_of_is_a_registered_hot_key() {
     assert_eq!(source.matches("    kind: 5,").count(), 1);
     assert_eq!(
         source
-            .matches(" RegisterEventHotKey(\n                    P,")
+            .matches(" RegisterEventHotKey(\n                    key.code(),")
             .count(),
         1
     );

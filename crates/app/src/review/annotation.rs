@@ -482,7 +482,7 @@ impl Review {
     }
 
     /// Selects the annotation that got the keyboard focus.
-    pub(super) fn follow_annotation(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn follow_annotation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(annotating) = &self.annotating else {
             return;
         };
@@ -493,6 +493,24 @@ impl Review {
         });
         if focused.is_some() && focused != annotating.selected {
             self.select_annotation(focused, cx);
+            self.show_annotation(focused, window);
+        }
+    }
+
+    /// Scrolls it into view.
+    fn show_annotation(&self, id: Option<AnnotationId>, window: &mut Window) {
+        let Some((annotating, id)) = self.annotating.as_ref().zip(id) else {
+            return;
+        };
+        let all = self.session.workflow.annotations(annotating.asset);
+        let rect = all.and_then(|all| find(all, id, annotating.size, annotating.scale));
+        if let Some(rect) = rect {
+            self.show_on_image(
+                annotating.bounds.get(),
+                annotating.image_size(),
+                rect,
+                window,
+            );
         }
     }
 
@@ -566,6 +584,9 @@ impl Review {
             annotating.selected = Some(AnnotationId::Mark(index));
         }
         self.show_annotations_again(cx);
+        if !is_label {
+            self.show_annotation(Some(AnnotationId::Mark(index)), window);
+        }
         // There is nothing to a label before its text is written.
         if let Some(focus) = self.annotation_focus(is_label, cx) {
             window.focus(&focus, cx);
@@ -635,6 +656,7 @@ impl Review {
         id: AnnotationId,
         sides: Sides,
         steps: (f32, f32),
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(annotating) = &self.annotating else {
@@ -657,6 +679,7 @@ impl Review {
         if let Some(new) = annotating.dragged(all, id, rect, sides, by) {
             self.adjust(id, cx, |all| *all = new);
         }
+        self.show_annotation(Some(id), window);
     }
 
     fn start_annotation_drag(
@@ -1070,8 +1093,8 @@ impl Review {
             Some(Mark::Arrow { .. }) => false,
         };
         let nudge = |sides, steps| {
-            move |this: &mut Self, cx: &mut Context<Self>| {
-                this.nudge_annotation(id, sides, steps, cx);
+            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                this.nudge_annotation(id, sides, steps, window, cx);
             }
         };
         let corner = Sides::corner(false, false);
@@ -1095,7 +1118,7 @@ impl Review {
                 (false, false) => element,
             })
             .focus_visible({
-                let ring = ui::focus_ring(cx);
+                let ring = ui::image_focus_ring(cx);
                 move |style| style.shadow(ring)
             })
             .cursor(CursorStyle::OpenHand)

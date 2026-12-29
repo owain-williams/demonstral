@@ -5,8 +5,8 @@ use std::sync::Arc;
 use demonstral_platform::AppWindow;
 use demonstral_storage::{LiveRecording, SessionId};
 use gpui::{
-    AnyView, App, Context, Entity, FocusHandle, Focusable, KeyBinding, Role, SharedString,
-    Subscription, Window, WindowHandle, actions, div, img, prelude::*, px,
+    AnyView, App, Context, Entity, FocusHandle, Focusable, KeyBinding, Point, Role, ScrollHandle,
+    SharedString, Subscription, Window, WindowHandle, actions, div, img, prelude::*, px,
 };
 
 use crate::{
@@ -15,6 +15,7 @@ use crate::{
     new_demonstration::{NewDemonstration, NewDemonstrationEvent},
     recorder::{Panel, Recorder, RecorderEvent, RecordingScreen},
     review::Review,
+    scrolling,
     session_view::{Next, SessionView, SessionViewEvent},
     system::Services,
     theme::{self, CurrentAppearance, TOKENS},
@@ -61,6 +62,8 @@ pub struct Workspace {
     services: Services,
     screen: Screen,
     focus_handle: FocusHandle,
+    /// Of every screen that does not fill the window.
+    scroll: ScrollHandle,
     panel: Option<WindowHandle<Panel>>,
     /// Something the user has to know about the recording that just ended.
     problem: Option<SharedString>,
@@ -76,6 +79,17 @@ impl Workspace {
             window.refresh();
         })
         .detach();
+        // GPUI does not ask macOS. The setting can be changed while another app is in use.
+        cx.set_reduce_motion(services.system.reduces_motion());
+        cx.observe_window_activation(window, |this, _, cx| {
+            cx.set_reduce_motion(this.services.system.reduces_motion());
+        })
+        .detach();
+        // Otherwise the focus would be nowhere, and could not be seen.
+        cx.on_focus_lost(window, |this, window, cx| {
+            scrolling::restore_focus(&this.focus_handle, window, cx);
+        })
+        .detach();
         // The recorder panel must not keep the app running without this window. Quitting
         // stops and saves a recording.
         let this = cx.weak_entity();
@@ -88,11 +102,13 @@ impl Workspace {
         });
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let (screen, events) = Self::library(&services, window, cx);
+        let scroll = ScrollHandle::new();
+        let (screen, events) = Self::library(&services, None, scroll.clone(), window, cx);
         Self {
             services,
             screen,
             focus_handle,
+            scroll,
             panel: None,
             problem: None,
             _screen_events: events,
@@ -109,10 +125,13 @@ impl Workspace {
 
     fn library(
         services: &Services,
+        returning: Option<SessionId>,
+        scroll: ScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Screen, Subscription) {
-        let library = cx.new(|cx| Library::new(services.store.clone(), cx));
+        let store = services.store.clone();
+        let library = cx.new(|cx| Library::new(store, returning, scroll, window, cx));
         let events = cx.subscribe_in(&library, window, |this, _, event, window, cx| match event {
             LibraryEvent::New => this.show_new(window, cx),
             LibraryEvent::Open(id) => this.show_session(*id, window, cx),
@@ -120,23 +139,36 @@ impl Workspace {
         (Screen::Library(library), events)
     }
 
+    /// `focus` is where the keyboard goes on, because the control that was used is gone.
     fn show(
         &mut self,
         (screen, events): (Screen, Subscription),
+        focus: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.screen = screen;
         self.problem = None;
         self._screen_events = events;
-        // The control that had focus is gone; start again from the top.
-        window.focus(&self.focus_handle, cx);
+        self.scroll.set_offset(Point::default());
+        window.focus(focus, cx);
         cx.notify();
     }
 
-    fn show_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let library = Self::library(&self.services, window, cx);
-        self.show(library, window, cx);
+    /// `returning` is the session that the user comes from.
+    fn show_library(
+        &mut self,
+        returning: Option<SessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scroll = self.scroll.clone();
+        let library = Self::library(&self.services, returning, scroll, window, cx);
+        let focus = match &library.0 {
+            Screen::Library(library) => library.read(cx).new_focus().clone(),
+            _ => self.focus_handle.clone(),
+        };
+        self.show(library, &focus, window, cx);
     }
 
     fn show_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -153,23 +185,24 @@ impl Workspace {
     }
 
     fn open_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let form = cx.new(|cx| NewDemonstration::new(self.services.store.clone(), cx));
+        let form = cx
+            .new(|cx| NewDemonstration::new(self.services.store.clone(), self.scroll.clone(), cx));
         let events = cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
             NewDemonstrationEvent::Created(id) => this.show_session(*id, window, cx),
-            NewDemonstrationEvent::Cancelled => this.show_library(window, cx),
+            NewDemonstrationEvent::Cancelled => this.show_library(None, window, cx),
         });
         let first_field = form.focus_handle(cx);
-        self.show((Screen::New(form), events), window, cx);
-        window.focus(&first_field, cx);
+        self.show((Screen::New(form), events), &first_field, window, cx);
     }
 
     fn show_session(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
-        let session = cx.new(|cx| SessionView::new(self.services.clone(), id, cx));
+        let session = cx
+            .new(|cx| SessionView::new(self.services.clone(), id, self.scroll.clone(), window, cx));
         let events = cx.subscribe_in(
             &session,
             window,
             move |this, _, event, window, cx| match event {
-                SessionViewEvent::Closed(Next::Library) => this.show_library(window, cx),
+                SessionViewEvent::Closed(Next::Library) => this.show_library(Some(id), window, cx),
                 SessionViewEvent::Closed(Next::New) => this.open_new(window, cx),
                 SessionViewEvent::Started {
                     name,
@@ -181,7 +214,8 @@ impl Workspace {
                 }
             },
         );
-        self.show((Screen::Session(session), events), window, cx);
+        let back = session.read(cx).back_focus().clone();
+        self.show((Screen::Session(session), events), &back, window, cx);
     }
 
     fn show_recording(
@@ -196,7 +230,9 @@ impl Workspace {
         let services = self.services.clone();
         let recorder = cx.new(|cx| Recorder::new(id, name, windows, live, services, cx));
         let events = cx.subscribe_in(&recorder, window, |this, recorder, event, window, cx| {
-            let RecorderEvent::Ended = event;
+            let RecorderEvent::Ended = event else {
+                return;
+            };
             let id = recorder.read(cx).id;
             let unsaved = recorder.read(cx).problem();
             let has_problem = unsaved.is_some();
@@ -239,8 +275,9 @@ impl Workspace {
             .ok();
         })
         .detach();
-        let screen = cx.new(|cx| RecordingScreen::new(recorder, cx));
-        self.show((Screen::Recording(screen), events), window, cx);
+        let screen = cx.new(|cx| RecordingScreen::new(recorder, self.scroll.clone(), cx));
+        let pause = screen.read(cx).toggle_focus().clone();
+        self.show((Screen::Recording(screen), events), &pause, window, cx);
     }
 
     /// Works wherever the focus is.
@@ -266,7 +303,7 @@ impl Workspace {
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
         match &self.screen {
             Screen::Library(_) | Screen::Recording(_) => {}
-            Screen::New(_) => self.show_library(window, cx),
+            Screen::New(_) => self.show_library(None, window, cx),
             Screen::Session(session) => {
                 let session = session.clone();
                 session.update(cx, |session, cx| session.close(Next::Library, window, cx));
@@ -326,14 +363,19 @@ impl Render for Workspace {
         } else {
             content
                 .overflow_y_scroll()
+                .track_scroll(&self.scroll)
                 .p(px(32.))
                 .children(problem)
                 .child(screen)
         };
 
-        div()
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &New, window, cx| this.show_new(window, cx)))
+        let root = div().track_focus(&self.focus_handle);
+        let root = if fills {
+            root
+        } else {
+            scrolling::with_keys(root, &self.scroll)
+        };
+        root.on_action(cx.listener(|this, _: &New, window, cx| this.show_new(window, cx)))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
@@ -359,3 +401,6 @@ mod recording_tests;
 
 #[cfg(all(test, target_os = "macos"))]
 mod review_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod keyboard_tests;

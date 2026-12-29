@@ -21,7 +21,7 @@ use demonstral_exporter::visible_area;
 use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Kind, Step, StepId};
 use demonstral_storage::{Error, Session, SessionStore};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
     HighlightStyle, KeyBinding, ObjectFit, PathBuilder, Pixels, PromptButton, PromptLevel,
     RenderImage, Rgba, Role, ScrollHandle, ScrollStrategy, SharedString, Stateful, StyledText,
     Subscription, Task, Toggled, UniformListScrollHandle, Window, actions, canvas, div, img, point,
@@ -30,6 +30,7 @@ use gpui::{
 
 use crate::{
     library::recording_availability,
+    scrolling::{self, follow},
     system::{Services, System},
     text_input::{Edited, TextInput},
     theme::{self, TOKENS},
@@ -72,15 +73,11 @@ actions!(
         LastStep,
         MoveStepUp,
         MoveStepDown,
-        ScrollUp,
-        ScrollDown,
-        PageUp,
-        PageDown,
     ]
 );
 
 pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
-    let (steps, evidence) = (Some("StepList"), Some("Evidence || Preview"));
+    let steps = Some("StepList");
     [
         KeyBinding::new("up", PreviousStep, steps),
         KeyBinding::new("down", NextStep, steps),
@@ -88,10 +85,6 @@ pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
         KeyBinding::new("end", LastStep, steps),
         KeyBinding::new("alt-up", MoveStepUp, steps),
         KeyBinding::new("alt-down", MoveStepDown, steps),
-        KeyBinding::new("up", ScrollUp, evidence),
-        KeyBinding::new("down", ScrollDown, evidence),
-        KeyBinding::new("pageup", PageUp, evidence),
-        KeyBinding::new("pagedown", PageDown, evidence),
     ]
     .into_iter()
     .chain(redaction::key_bindings())
@@ -290,6 +283,8 @@ pub struct Review {
     /// Around the controls that change the order and the grouping.
     structure_focus: FocusHandle,
     details_scroll: ScrollHandle,
+    /// Whether the panes were side by side when they were drawn last.
+    is_wide: bool,
     /// What was last scrolled into view because it got the focus.
     followed: Option<FocusHandle>,
     _subscriptions: Vec<Subscription>,
@@ -351,6 +346,7 @@ impl Review {
             redo_focus: tab_stop(),
             structure_focus: cx.focus_handle(),
             details_scroll: ScrollHandle::new(),
+            is_wide: true,
             followed: None,
             session,
             _subscriptions: subscriptions,
@@ -400,6 +396,11 @@ impl Review {
 
     fn show_goal_again(&mut self, cx: &mut Context<Self>) {
         (self.goal, self._goal_edits) = Self::goal_input(&self.session, cx);
+    }
+
+    /// Where the keyboard starts, if there are any steps.
+    pub fn list_focus(&self) -> &FocusHandle {
+        &self.list_focus
     }
 
     pub fn session(&self) -> &Session {
@@ -833,22 +834,43 @@ impl Review {
         window.focus(focus, cx);
     }
 
-    fn scroll_evidence(&self, by: Pixels, cx: &mut Context<Self>) {
-        scroll_by(&self.evidence_scroll, by, cx);
+    /// What the images and recorded details scroll with. In a small window, everything is in one
+    /// column.
+    fn evidence_view(&self) -> &ScrollHandle {
+        if self.is_wide {
+            &self.evidence_scroll
+        } else {
+            &self.details_scroll
+        }
     }
 
-    fn page(&self) -> Pixels {
-        self.evidence_scroll.bounds().size.height * 0.8
+    /// What everything scrolls with, if it is in one column.
+    fn column(&self) -> Option<&ScrollHandle> {
+        (!self.is_wide).then_some(&self.details_scroll)
     }
-}
 
-/// Moves the content down, or up if this is negative, but not beyond its ends.
-fn scroll_by(scroll: &ScrollHandle, by: Pixels, cx: &mut Context<Review>) {
-    let lowest = -scroll.max_offset().y;
-    let mut offset = scroll.offset();
-    offset.y = (offset.y + by).clamp(lowest.min(px(0.)), px(0.));
-    scroll.set_offset(offset);
-    cx.notify();
+    /// Scrolls an area of an image into view. `image` is where that was drawn last.
+    fn show_on_image(
+        &self,
+        image: Bounds<Pixels>,
+        size: (f32, f32),
+        rect: redaction::Rect,
+        window: &mut Window,
+    ) {
+        if image.is_empty() {
+            return;
+        }
+        let rect = rect.upright();
+        let at = |x: f32, y: f32| {
+            image.origin
+                + point(
+                    image.size.width * (x / size.0),
+                    image.size.height * (y / size.1),
+                )
+        };
+        let area = Bounds::from_corners(at(rect.left, rect.top), at(rect.right, rect.bottom));
+        scrolling::show(self.evidence_view(), area, window);
+    }
 }
 
 /// Whether the three panes fit side by side.
@@ -896,15 +918,25 @@ impl Review {
                     .debug_selector(|| "undecided".into())
                     .child(text!(id = "undecided", summary)),
             )
-            .children(self.undo_buttons(cx))
+            .children(
+                self.undo_buttons(cx)
+                    .map(|buttons| follow("undo-part", self.column(), buttons)),
+            )
             .children(self.next_undecided().map(|next| {
-                ui::secondary_button(
+                let button = ui::secondary_button(
                     "next-undecided",
                     "Next undecided",
                     cx,
-                    cx.listener(move |this, _, _, cx| this.select(next, cx)),
-                )
-                .debug_selector(|| "next-undecided".into())
+                    cx.listener(move |this, _, window, cx| {
+                        this.select(next, cx);
+                        // At the last one, this button goes.
+                        if this.next_undecided().is_none() {
+                            window.focus(&this.list_focus, cx);
+                        }
+                    }),
+                );
+                let button = button.debug_selector(|| "next-undecided".into());
+                follow("next-part", self.column(), button)
             }))
     }
 
@@ -1060,7 +1092,6 @@ impl Review {
                                 .debug_selector(|| "selected-label".into())
                                 .text_size(px(TOKENS.type_size.caption))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(colors.link)
                                 .child(text!(id = "selected", "Selected")),
                         )
                     }),
@@ -1100,7 +1131,9 @@ impl Review {
         }
 
         let is_side_by_side = !self.shows_large_images && width >= SIDE_BY_SIDE;
-        let title = title.child(
+        let title = title.child(follow(
+            "size-part",
+            Some(self.evidence_view()),
             redaction::small(ui::secondary_button(
                 "image-size",
                 if self.shows_large_images {
@@ -1115,7 +1148,7 @@ impl Review {
                 }),
             ))
             .debug_selector(|| "image-size".into()),
-        );
+        ));
         let images = div()
             .flex()
             .when(!is_side_by_side, |images| images.flex_col())
@@ -1155,8 +1188,11 @@ impl Review {
             .flex_wrap()
             .gap_x(px(16.))
             .children(facts.enumerate().map(|(index, (event, fact))| {
+                let view = Some(self.evidence_view());
                 let redact = self.redact_text_button(event, &fact, cx);
+                let redact = redact.map(|button| follow("redact-part", view, button));
                 let form = self.text_form(event, &fact, cx);
+                let form = form.map(|form| follow("form-part", view, form).into_any_element());
                 div()
                     .id(("fact", index))
                     .role(Role::ListItem)
@@ -1221,7 +1257,9 @@ impl Review {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(
+            .child(follow(
+                (name, 3_usize),
+                Some(self.evidence_view()),
                 div()
                     .flex()
                     .items_center()
@@ -1234,9 +1272,15 @@ impl Review {
                     )
                     .children(can_change.map(|image| self.annotate_button(side, *image, cx)))
                     .children(can_change.map(|image| self.redact_button(side, *image, cx))),
-            )
-            .children(draft.map(|draft| self.redaction_controls(draft, cx)))
-            .children(annotating.map(|annotating| self.annotation_controls(annotating, cx)))
+            ))
+            .children(draft.map(|draft| {
+                let controls = self.redaction_controls(draft, cx);
+                follow("redaction-part", Some(self.evidence_view()), controls)
+            }))
+            .children(annotating.map(|annotating| {
+                let controls = self.annotation_controls(annotating, cx);
+                follow("annotation-part", Some(self.evidence_view()), controls)
+            }))
             .when(annotating.is_some(), |frame| {
                 frame.on_action(cx.listener(|this, _: &workspace::Back, window, cx| {
                     this.stop_annotating(window, cx);
@@ -1497,13 +1541,16 @@ impl Review {
         let review = match decision {
             Decision::NeedsReview if can_review => Some(
                 ui::primary_button("decide", "Mark reviewed", cx, decide(Decision::Reviewed))
-                    .track_focus(&self.decision_focus)
+                    .track_focus(&ui::reached(&self.decision_focus))
                     .debug_selector(|| "mark-reviewed".into()),
             ),
-            Decision::NeedsReview => Some(ui::unavailable_button("decide", "Mark reviewed", cx)),
+            Decision::NeedsReview => Some(
+                ui::unavailable_button("decide", "Mark reviewed", cx)
+                    .track_focus(&ui::passed_by(&self.decision_focus)),
+            ),
             Decision::Reviewed => Some(
                 ui::secondary_button("decide", "Undo review", cx, decide(Decision::NeedsReview))
-                    .track_focus(&self.decision_focus)
+                    .track_focus(&ui::reached(&self.decision_focus))
                     .debug_selector(|| "undo-review".into()),
             ),
             Decision::Excluded => None,
@@ -1537,14 +1584,16 @@ impl Review {
                         },
                     )),
             )
-            .child(
+            .child(follow(
+                "decision-part",
+                self.column(),
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(12.))
                     .children(review)
                     .child(exclude),
-            );
+            ));
         (
             Some(self.decision_focus.clone()),
             element.into_any_element(),
@@ -1570,10 +1619,14 @@ impl Review {
     /// Nothing was recorded, but the goal can still be written down.
     fn empty(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
         let colors = theme::colors(cx);
-        div()
+        let scroll = &self.details_scroll;
+        let screen = div()
             .id("empty")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(scroll)
+            // Leaves room for focus rings.
+            .p(px(8.))
             .debug_selector(|| "empty".into())
             .child(
                 div()
@@ -1592,16 +1645,25 @@ impl Review {
                             recording_availability()
                         )
                     )))
-                    .child(ui::primary_button(
-                        "new",
-                        "New demonstration",
-                        cx,
-                        |_, window, cx| window.dispatch_action(Box::new(workspace::New), cx),
+                    .child(follow(
+                        "new-part",
+                        Some(scroll),
+                        ui::primary_button("new", "New demonstration", cx, |_, window, cx| {
+                            window.dispatch_action(Box::new(workspace::New), cx);
+                        }),
                     ))
-                    .child(div().w_full().child(self.goal(cx).1)),
+                    .child(div().w_full().child(follow(
+                        "goal-part",
+                        Some(scroll),
+                        self.goal(cx).1,
+                    ))),
             )
-            .child(div().pt(px(24.)).child(self.timeline(width, cx)))
-            .into_any_element()
+            .child(div().pt(px(24.)).child(follow(
+                "timeline-part",
+                Some(scroll),
+                self.timeline(width, cx),
+            )));
+        scrolling::with_keys(screen, scroll).into_any_element()
     }
 }
 
@@ -1931,9 +1993,10 @@ fn scroller(id: &'static str, scroll: &ScrollHandle, parts: Vec<Part>) -> Statef
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_annotation(window, cx);
+        self.follow_area(window);
         self.draw_annotations(cx);
         let Some(step) = self.selected().map(|(_, step)| step.clone()) else {
-            return self.empty(window.viewport_size().width - px(48.), cx);
+            return self.empty(window.viewport_size().width - px(64.), cx);
         };
         if self.export.is_open() {
             return self.export_screen(window, cx);
@@ -1941,6 +2004,7 @@ impl Render for Review {
         let colors = theme::colors(cx);
         let viewport = window.viewport_size();
         let is_wide = is_wide(window);
+        self.is_wide = is_wide;
         let (lead, message) = if self.draft.is_some() {
             (
                 "! Redaction not applied.",
@@ -1997,7 +2061,7 @@ impl Render for Review {
             parts.push(self.decision(&step, cx));
             let scroll = self.details_scroll.clone();
             self.follow_focus(&parts, &scroll, window, cx);
-            return scroller("review", &scroll, parts)
+            return scrolling::with_keys(scroller("review", &scroll, parts), &scroll)
                 .size_full()
                 .into_any_element();
         }
@@ -2032,34 +2096,23 @@ impl Render for Review {
         // What the panes on either side, their gaps and the window's margins leave.
         let width = viewport.width - LIST_WIDTH - DETAILS_WIDTH - px(2. * 12. + 2. * 24. + 32.);
         let evidence = self.evidence(&step, width, cx);
-        let has_focus = self.evidence_focus.is_focused(window);
-        let line = px(48.);
+        let ring = ui::inner_focus_ring(cx);
         let evidence = pane()
             .flex_1()
             .min_w_0()
             .debug_selector(|| "pane-evidence".into())
-            .when(has_focus, |pane| pane.border_color(colors.link))
-            .child(
+            .child(scrolling::with_keys(
                 scroller("evidence-pane", &self.evidence_scroll, evidence)
                     .flex_1()
                     .min_h_0()
+                    // The ring follows the corners of the pane, inside its border.
+                    .rounded(px(TOKENS.radius.panel - 1.))
                     .role(Role::Group)
                     .aria_label("Evidence")
-                    .key_context("Evidence")
                     .track_focus(&self.evidence_focus)
-                    .on_action(cx.listener(move |this, _: &ScrollUp, _, cx| {
-                        this.scroll_evidence(line, cx);
-                    }))
-                    .on_action(cx.listener(move |this, _: &ScrollDown, _, cx| {
-                        this.scroll_evidence(-line, cx);
-                    }))
-                    .on_action(cx.listener(|this, _: &PageUp, _, cx| {
-                        this.scroll_evidence(this.page(), cx);
-                    }))
-                    .on_action(cx.listener(|this, _: &PageDown, _, cx| {
-                        this.scroll_evidence(-this.page(), cx);
-                    })),
-            );
+                    .focus(move |style| style.shadow(ring)),
+                &self.evidence_scroll,
+            ));
 
         let mut parts = vec![self.goal(cx)];
         parts.extend(self.details_parts(cx));
@@ -2071,7 +2124,11 @@ impl Render for Review {
             .flex_none()
             .w(DETAILS_WIDTH)
             .debug_selector(|| "pane-details".into())
-            .child(scroller("details-pane", &scroll, parts).flex_1().min_h_0())
+            .child(
+                scrolling::with_keys(scroller("details-pane", &scroll, parts), &scroll)
+                    .flex_1()
+                    .min_h_0(),
+            )
             // Always in view, next to everything it is about.
             .child(
                 div()
@@ -2105,10 +2162,6 @@ impl Render for Review {
 
 #[cfg(test)]
 impl Review {
-    pub fn list_focus(&self) -> &FocusHandle {
-        &self.list_focus
-    }
-
     pub fn saver(&self) -> &Arc<Saver> {
         &self.saver
     }

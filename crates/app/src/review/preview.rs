@@ -13,15 +13,13 @@ use std::{
 use demonstral_exporter::{Format, Preview, PreviewImage};
 use demonstral_model::Requirement;
 use gpui::{
-    AnyElement, App, Context, Div, ObjectFit, Pixels, Role, SharedString, Stateful, Task, Window,
-    div, img, prelude::*, px, text,
+    AnyElement, App, Context, Div, FocusHandle, ObjectFit, Role, SharedString, Stateful, Task,
+    Window, div, img, prelude::*, px, text,
 };
 
-use super::{
-    PageDown, PageUp, Part, Picture, Review, SAVE_DELAY, ScrollDown, ScrollUp, drop_picture,
-    evidence, mono, scroll_by,
-};
+use super::{Part, Picture, Review, SAVE_DELAY, drop_picture, evidence, mono};
 use crate::{
+    scrolling::follow,
     theme::{self, TOKENS},
     ui,
 };
@@ -259,7 +257,7 @@ impl Review {
             .child(
                 div()
                     .text_color(theme::colors(cx).muted)
-                    .child(text!(id = "about", about)),
+                    .child(text!(id = "about-preview", about)),
             );
         let is_draft = !self.can_preview();
         let is_hidden = matches!(self.export.preview, Previewing::Later);
@@ -316,7 +314,7 @@ impl Review {
                     cx,
                 );
                 let again = ui::secondary_button("check-again", "Check again", cx, check)
-                    .track_focus(&self.export.next_focus)
+                    .track_focus(&ui::reached(&self.export.next_focus))
                     .self_start()
                     .debug_selector(|| "check-again".into());
                 let element = intro
@@ -332,16 +330,19 @@ impl Review {
 
         let guide = shown.preview.guide(self.export.format);
         let (part, last) = (shown.part, guide.len() - 1);
-        let button = |id: &'static str, label: &'static str, focus, to: Option<usize>| match to {
+        let button = |id: &'static str,
+                      label: &'static str,
+                      focus: &FocusHandle,
+                      to: Option<usize>| match to {
             Some(to) => {
                 let show = cx.listener(move |this: &mut Self, _, window, cx| {
                     this.show_part(to, window, cx);
                 });
                 ui::secondary_button(id, label, cx, show)
-                    .track_focus(focus)
+                    .track_focus(&ui::reached(focus))
                     .debug_selector(move || id.into())
             }
-            None => ui::unavailable_button(id, label, cx),
+            None => ui::unavailable_button(id, label, cx).track_focus(&ui::passed_by(focus)),
         };
         let export = &self.export;
         let next = (part < last).then_some(part + 1);
@@ -374,33 +375,26 @@ impl Review {
         parts.extend(toggle.map(|toggle| (toggle_focus, toggle)));
         parts.extend([
             (Some(focus.clone()), navigation.into_any_element()),
-            // Following its focus would jump to its top on every click in it.
-            (None, self.guide_page(shown, cx).into_any_element()),
+            // Follows the keyboard only: otherwise it would jump to its top on every click in it.
+            (
+                None,
+                follow(
+                    "guide-part",
+                    Some(&self.export.scroll),
+                    self.guide_page(shown, cx),
+                )
+                .into_any_element(),
+            ),
         ]);
         parts
     }
 
-    /// The part of the guide on screen, with what scrolls the screen while it has the focus.
+    /// The part of the guide on screen, which has the focus while the keyboard scrolls through it.
     fn guide_page(&self, shown: &Shown, cx: &Context<Self>) -> Stateful<Div> {
-        const LINE: Pixels = px(48.);
-        let link = theme::colors(cx).link;
-        let page = |this: &Self| this.export.scroll.bounds().size.height * 0.8;
+        let ring = ui::focus_ring(cx);
         page_content(shown, self.export.format, cx)
-            .key_context("Preview")
             .track_focus(&self.export.guide_focus)
-            .focus(move |style| style.border_color(link))
-            .on_action(cx.listener(|this, _: &ScrollUp, _, cx| {
-                scroll_by(&this.export.scroll, LINE, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ScrollDown, _, cx| {
-                scroll_by(&this.export.scroll, -LINE, cx);
-            }))
-            .on_action(cx.listener(move |this, _: &PageUp, _, cx| {
-                scroll_by(&this.export.scroll, page(this), cx);
-            }))
-            .on_action(cx.listener(move |this, _: &PageDown, _, cx| {
-                scroll_by(&this.export.scroll, -page(this), cx);
-            }))
+            .focus(move |style| style.shadow(ring))
     }
 }
 

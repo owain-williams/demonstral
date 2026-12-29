@@ -422,7 +422,6 @@ fn pressing_pause_never_resumes(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_keyboard_focus_stays_when_pause_becomes_resume(cx: &mut TestAppContext) {
     let mut test = Test::started(cx);
-    press("tab", &mut test.main);
     press("enter", &mut test.main);
     let paused = SessionState::Paused(PauseReason::Manual);
     assert_eq!(test.status().state, paused);

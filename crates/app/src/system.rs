@@ -4,8 +4,8 @@ use std::{any::Any, path::Path, sync::Arc, time::Instant};
 
 use demonstral_engine::Shot;
 use demonstral_platform::{
-    AppWindow, Checked, Focused, Frame, Guard, Handler, Missed, NoShot, Observer, Outline,
-    PauseShortcut, Permission, Selection,
+    AppWindow, Checked, Focused, Frame, Guard, Handler, HotKey, Missed, NoShot, Observer, Outline,
+    Permission, Selection, Shortcut,
 };
 use demonstral_storage::{BlockedAppsStore, SessionStore};
 
@@ -90,9 +90,12 @@ pub trait System: Send + Sync {
     /// Starts to observe the mouse in these windows, and prepares to guard their recording and to
     /// take screenshots of them. Only for a recording that the user has started.
     fn watch(&self, windows: &[AppWindow], handler: Handler) -> Watch;
-    /// Calls `pressed` whenever Control-Option-Command-P is pressed in any app, until the result is
-    /// dropped. `None` if that is not possible. Main thread only.
-    fn pause_shortcut(&self, pressed: Box<dyn Fn()>) -> Option<Box<dyn Any>>;
+    /// Calls `pressed` whenever this shortcut is pressed in any app, until the result is dropped.
+    /// `None` if that is not possible. Main thread only.
+    fn shortcut(&self, key: HotKey, pressed: Box<dyn Fn()>) -> Option<Box<dyn Any>>;
+    /// Gives the keyboard back to the app that had it before the recorder panel, which stays on
+    /// screen. Main thread only, and not while GPUI is busy.
+    fn leave_panel(&self);
     /// Shows a folder in Finder. Returns whether that was possible.
     fn reveal(&self, path: &Path) -> bool;
     /// Whether the user asked macOS for less motion.
@@ -153,8 +156,12 @@ impl System for Mac {
         }
     }
 
-    fn pause_shortcut(&self, pressed: Box<dyn Fn()>) -> Option<Box<dyn Any>> {
-        Some(Box::new(PauseShortcut::register(pressed)?))
+    fn shortcut(&self, key: HotKey, pressed: Box<dyn Fn()>) -> Option<Box<dyn Any>> {
+        Some(Box::new(Shortcut::register(key, pressed)?))
+    }
+
+    fn leave_panel(&self) {
+        demonstral_platform::leave_panel();
     }
 
     fn reveal(&self, path: &Path) -> bool {
@@ -171,6 +178,7 @@ pub mod fake {
     use std::{
         cell::RefCell,
         path::PathBuf,
+        rc::Rc,
         sync::{Mutex, MutexGuard},
         time::Instant,
     };
@@ -181,14 +189,24 @@ pub mod fake {
 
     use super::*;
 
+    type Shortcut = (HotKey, Rc<dyn Fn()>);
+
     thread_local! {
-        /// What the shortcut calls, while there is one.
-        static SHORTCUT: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+        /// What the shortcuts call, while there are any.
+        static SHORTCUTS: RefCell<Vec<Shortcut>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Presses Control-Option-Command-P. Returns whether anyone noticed.
     pub fn press_shortcut() -> bool {
-        SHORTCUT.with_borrow(|pressed| pressed.as_ref().map(|pressed| pressed()).is_some())
+        press_hot_key(HotKey::Pause)
+    }
+
+    pub fn press_hot_key(key: HotKey) -> bool {
+        let pressed = SHORTCUTS.with_borrow(|all| {
+            let mut found = all.iter().filter(|(registered, _)| *registered == key);
+            found.next().map(|(_, pressed)| pressed.clone())
+        });
+        pressed.map(|pressed| pressed()).is_some()
     }
 
     /// Reports whatever a test puts in it, and remembers what it was asked to do.
@@ -228,6 +246,10 @@ pub mod fake {
         pub shots: usize,
         /// Another app has the shortcut.
         pub is_shortcut_taken: bool,
+        /// The same for the one that goes to the recorder panel.
+        pub is_panel_shortcut_taken: bool,
+        /// How often the keyboard was given back.
+        pub panel_left: usize,
         /// Folders shown in Finder.
         pub revealed: Vec<PathBuf>,
         /// Runs once, during the next screenshot.
@@ -256,6 +278,8 @@ pub mod fake {
                 no_shot: None,
                 shots: 0,
                 is_shortcut_taken: false,
+                is_panel_shortcut_taken: false,
+                panel_left: 0,
                 revealed: Vec::new(),
                 during_shot: None,
                 reduces_motion: false,
@@ -438,18 +462,26 @@ pub mod fake {
             }
         }
 
-        fn pause_shortcut(&self, pressed: Box<dyn Fn()>) -> Option<Box<dyn Any>> {
-            struct Registered;
+        fn shortcut(&self, key: HotKey, pressed: Box<dyn Fn()>) -> Option<Box<dyn Any>> {
+            struct Registered(HotKey);
             impl Drop for Registered {
                 fn drop(&mut self) {
-                    SHORTCUT.set(None);
+                    SHORTCUTS.with_borrow_mut(|all| all.retain(|(key, _)| *key != self.0));
                 }
             }
-            if self.state().is_shortcut_taken {
+            let is_taken = match key {
+                HotKey::Pause => self.state().is_shortcut_taken,
+                HotKey::Panel => self.state().is_panel_shortcut_taken,
+            };
+            if is_taken {
                 return None;
             }
-            SHORTCUT.set(Some(pressed));
-            Some(Box::new(Registered))
+            SHORTCUTS.with_borrow_mut(|all| all.push((key, pressed.into())));
+            Some(Box::new(Registered(key)))
+        }
+
+        fn leave_panel(&self) {
+            self.state().panel_left += 1;
         }
 
         fn reveal(&self, path: &Path) -> bool {

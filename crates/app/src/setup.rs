@@ -10,12 +10,13 @@ use demonstral_platform::{AppWindow, Frame, Permission};
 use demonstral_policy::{BUILT_IN, BlockedApp, BlockedApps};
 use demonstral_storage::{Error, LiveRecording, Result, SessionId};
 use gpui::{
-    AnyElement, Context, Div, EventEmitter, FontWeight, Role, SharedString, Task, Toggled, Window,
-    div, prelude::*, px, text,
+    AnyElement, Context, Div, EventEmitter, FontWeight, Role, ScrollHandle, SharedString, Task,
+    Toggled, Window, div, prelude::*, px, text,
 };
 
 use crate::{
     library::recording_availability,
+    scrolling::{follow, region},
     system::{Services, System},
     theme::{self, TOKENS},
     ui,
@@ -82,6 +83,8 @@ pub struct Setup {
     start_problem: Option<SharedString>,
     is_changing_blocked: bool,
     block_problem: Option<SharedString>,
+    /// What the screen around this scrolls with.
+    scroll: ScrollHandle,
     _refresh: Task<()>,
 }
 
@@ -90,7 +93,13 @@ impl EventEmitter<Started> for Setup {}
 impl Setup {
     /// `is_ready` is how the session was saved. The windows chosen then are not known, so
     /// one has to be chosen again.
-    pub fn new(services: Services, id: SessionId, is_ready: bool, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        services: Services,
+        id: SessionId,
+        is_ready: bool,
+        scroll: ScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let store = services.blocked_apps.clone();
         let load = cx.background_spawn(async move { store.load() });
         cx.spawn(async move |this, cx| {
@@ -134,6 +143,7 @@ impl Setup {
             start_problem: None,
             is_changing_blocked: false,
             block_problem: None,
+            scroll,
             _refresh: refresh,
         }
     }
@@ -420,7 +430,7 @@ impl Setup {
             .map(|(index, permission)| {
                 let name = name(permission);
                 let missing = snapshot.is_missing(permission);
-                row(cx)
+                let row = row(cx)
                     .id(("permission", index))
                     .role(Role::ListItem)
                     .child(
@@ -442,7 +452,11 @@ impl Setup {
                                     )
                                     .child(text!(
                                         id = "status",
-                                        if missing { "Not allowed" } else { "Allowed" }
+                                        if missing {
+                                            "! Not allowed"
+                                        } else {
+                                            "✓ Allowed"
+                                        }
                                     )),
                             )
                             .child(
@@ -467,7 +481,8 @@ impl Setup {
                         )
                         .aria_label(format!("Open Settings for {name}"))
                         .debug_selector(move || format!("settings-{index}")),
-                    )
+                    );
+                follow(("permission-part", index), Some(&self.scroll), row)
             });
         section("permissions", "Permissions").child(
             div()
@@ -574,7 +589,9 @@ impl Setup {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(
+            .child(follow(
+                "name-part",
+                Some(&self.scroll),
                 div()
                     .flex()
                     .items_center()
@@ -588,7 +605,7 @@ impl Setup {
                             .child(text!(id = "name", name.clone())),
                     )
                     .children(block),
-            )
+            ))
             .children(windows.iter().map(|window| self.window(window, cx)))
             .into_any_element()
     }
@@ -600,7 +617,7 @@ impl Setup {
         let index = self.selected.iter().position(|window| window.id == id);
         let is_selected = index.is_some();
         let title = ui::window_title(window);
-        div()
+        let row = div()
             .id(("window", id as usize))
             .role(Role::CheckBox)
             .aria_label(format!("{title}, {}", window.app.name))
@@ -637,11 +654,11 @@ impl Setup {
                         .text_color(colors.link)
                         .child(text!(
                             id = "selected",
-                            format!("Selected, window {}", index + 1)
+                            format!("✓ Selected, window {}", index + 1)
                         )),
                 )
-            })
-            .into_any_element()
+            });
+        follow(("window-part", id as usize), Some(&self.scroll), row).into_any_element()
     }
 
     fn start(&self, cx: &Context<Self>) -> Div {
@@ -682,7 +699,7 @@ impl Setup {
                             .map(|(index, item)| text!(id = ("item", index), format!("• {item}"))),
                     ),
             )
-            .child(div().flex().child(if self.can_start() {
+            .child(div().flex().child(follow("start-part", Some(&self.scroll), if self.can_start() {
                 ui::primary_button(
                     "start-button",
                     "Start recording",
@@ -692,7 +709,7 @@ impl Setup {
                 .debug_selector(|| "start".into())
             } else {
                 ui::unavailable_button("start-button", "Start recording", cx)
-            }))
+            })))
     }
 
     fn excluded_apps(&self, blocked: &BlockedApps, cx: &Context<Self>) -> Div {
@@ -700,7 +717,7 @@ impl Setup {
         let built_in: Vec<_> = BUILT_IN.iter().map(|app| app.name).collect();
         let users = blocked.apps().iter().enumerate().map(|(index, app)| {
             let bundle_id = app.bundle_id.clone();
-            row(cx)
+            let row = row(cx)
                 .id(("blocked", index))
                 .role(Role::ListItem)
                 .child(
@@ -719,7 +736,8 @@ impl Setup {
                     )
                     .aria_label(format!("Unblock {}", app.name))
                     .debug_selector(move || format!("unblock-{index}")),
-                )
+                );
+            follow(("blocked-part", index), Some(&self.scroll), row)
         });
         section("excluded-apps", "Excluded apps")
             .child(div().max_w(px(640.)).child(text!(
@@ -811,12 +829,16 @@ impl Render for Setup {
         let (Some(snapshot), Some(blocked)) = (&self.snapshot, &self.blocked) else {
             return screen;
         };
-        let screen = screen.child(self.permissions(snapshot, cx));
+        // Each is a region, so that the focus stays near when a window or a blocked app goes.
+        let screen = screen.child(region("permissions-region", self.permissions(snapshot, cx)));
         match blocked {
             Ok(blocked) => screen
-                .child(self.windows(snapshot, blocked, cx))
-                .child(self.start(cx))
-                .child(self.excluded_apps(blocked, cx)),
+                .child(region(
+                    "windows-region",
+                    self.windows(snapshot, blocked, cx),
+                ))
+                .child(region("start-region", self.start(cx)))
+                .child(region("excluded-region", self.excluded_apps(blocked, cx))),
             Err(error) => screen
                 .child(ui::notice(
                     "unreadable",

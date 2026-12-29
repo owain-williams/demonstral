@@ -22,7 +22,10 @@ use super::{
     redaction::small,
     scroller, tag,
 };
-use crate::{theme, ui, workspace};
+use crate::{
+    scrolling::{self, follow},
+    theme, ui, workspace,
+};
 
 /// Longest name that is suggested for the export, in letters.
 const LONGEST_NAME: usize = 60;
@@ -34,6 +37,7 @@ pub struct Export {
     status: Status,
     pub(super) preview: Previewing,
     focus: FocusHandle,
+    back_focus: FocusHandle,
     format_focus: FocusHandle,
     pub(super) previous_focus: FocusHandle,
     pub(super) next_focus: FocusHandle,
@@ -76,6 +80,7 @@ impl Export {
             status: Status::Idle,
             preview: Previewing::Later,
             focus: cx.focus_handle(),
+            back_focus: cx.focus_handle().tab_stop(true),
             format_focus: cx.focus_handle(),
             previous_focus: cx.focus_handle().tab_stop(true),
             next_focus: cx.focus_handle().tab_stop(true),
@@ -128,7 +133,7 @@ impl Review {
         self.text_edit = None;
         self.export.is_open = true;
         self.open_written_details();
-        window.focus(&self.export.focus, cx);
+        window.focus(&self.export.back_focus, cx);
         // A draft that is open is still up to date.
         if self.can_preview() {
             self.prepare_preview(Duration::ZERO, cx);
@@ -447,7 +452,7 @@ impl Review {
             }))
             .debug_selector(|| "export".into())
             .child(
-                scroller("export-parts", &scroll, parts)
+                scrolling::with_keys(scroller("export-parts", &scroll, parts), &scroll)
                     .size_full()
                     .max_w(px(760.)),
             )
@@ -468,11 +473,15 @@ impl Review {
                     .justify_between()
                     .gap(px(12.))
                     .child(ui::heading("export-title", 2, "Export for handoff"))
-                    .child(
+                    .child(follow(
+                        "back-part",
+                        Some(&self.export.scroll),
                         ui::secondary_button("back-to-steps", "Back to steps", cx, back)
                             .aria_keyshortcuts("Escape")
+                            .aria_description("Escape")
+                            .track_focus(&self.export.back_focus)
                             .debug_selector(|| "back-to-steps".into()),
-                    ),
+                    )),
             )
             .child(text!(
                 "This writes the reviewed steps to a folder, a ZIP file or a single Markdown file, \
@@ -562,9 +571,12 @@ impl Review {
                 this.close_export(window, cx);
                 this.select(id, cx);
             });
-            ui::secondary_button("go-to-undecided", format!("Go to {id}"), cx, go)
-                .self_start()
-                .debug_selector(|| "go-to-undecided".into())
+            let button = ui::secondary_button("go-to-undecided", format!("Go to {id}"), cx, go)
+                .debug_selector(|| "go-to-undecided".into());
+            // Around it, because the button itself is as wide as what is around it.
+            div()
+                .flex()
+                .child(follow("go-part", Some(&self.export.scroll), button))
         });
         div()
             .flex()
@@ -650,7 +662,7 @@ impl Review {
                     .gap(px(8.))
                     .children(buttons),
             )
-            .child(text!(id = "about", about));
+            .child(text!(id = "about-format", about));
         (
             Some(self.export.format_focus.clone()),
             element.into_any_element(),
@@ -807,17 +819,22 @@ impl Review {
             None => {
                 let choose = cx.listener(|this, _, window, cx| this.choose_destination(window, cx));
                 ui::primary_button("export-to", label, cx, choose)
-                    .track_focus(&self.export.button_focus)
+                    .track_focus(&ui::reached(&self.export.button_focus))
                     .debug_selector(|| "export-to".into())
             }
             Some(_) => ui::unavailable_button("export-to", label, cx)
+                .map(|button| match stage {
+                    // Cancel has the focus.
+                    Some(Stage::Writing) => button,
+                    _ => button.track_focus(&ui::passed_by(&self.export.button_focus)),
+                })
                 .debug_selector(|| "export-unavailable".into()),
         };
         // Takes over the focus from the other, which is not available meanwhile.
         let cancel = (stage == Some(Stage::Writing)).then(|| {
             let cancel = cx.listener(|this, _, _, cx| this.cancel_export(cx));
             ui::secondary_button("cancel-export", "Cancel export", cx, cancel)
-                .track_focus(&self.export.button_focus)
+                .track_focus(&ui::reached(&self.export.button_focus))
                 .debug_selector(|| "cancel-export".into())
         });
         let element = div()
