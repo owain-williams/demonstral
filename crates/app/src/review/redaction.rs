@@ -182,6 +182,9 @@ pub struct Draft {
     add_focus: FocusHandle,
     /// The one that was used or had the focus last.
     selected: usize,
+    /// Of the area that has the focus, once that was dealt with. Not that of `selected`, which
+    /// stays while a button has the focus.
+    followed: Option<FocusHandle>,
     drag: Option<Drag>,
     /// Where the image was last drawn.
     bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -257,6 +260,7 @@ impl Review {
             areas: Vec::new(),
             add_focus,
             selected: 0,
+            followed: None,
             drag: None,
             bounds: Rc::default(),
         });
@@ -281,11 +285,11 @@ impl Review {
         let focus = cx.focus_handle().tab_stop(true);
         window.focus(&focus, cx);
         draft.selected = draft.areas.len();
+        // Shown here, also after a click on the button. Twice would scroll too far.
+        draft.followed = Some(focus.clone());
         draft.areas.push(Area { rect, focus });
-        self.show_area(
-            self.draft.as_ref().map_or(0, |draft| draft.selected),
-            window,
-        );
+        let added = draft.selected;
+        self.show_area(added, window);
         cx.notify();
     }
 
@@ -306,16 +310,24 @@ impl Review {
         cx.notify();
     }
 
-    /// Selects the area that got the keyboard focus, and keeps it in view.
+    /// Selects the area that got the focus, and scrolls it into view if the keyboard did that.
     pub(super) fn follow_area(&mut self, window: &mut Window) {
         let Some(draft) = &mut self.draft else {
             return;
         };
         let mut areas = draft.areas.iter();
         let focused = areas.position(|area| area.focus.is_focused(window));
-        if let Some(index) = focused.filter(|index| *index != draft.selected) {
+        let focus = focused.map(|index| draft.areas[index].focus.clone());
+        if draft.followed == focus {
+            return;
+        }
+        draft.followed = focus;
+        if let Some(index) = focused {
             draft.selected = index;
-            self.show_area(index, window);
+            // Scrolling on a click would move the area away from under the pointer.
+            if window.last_input_was_keyboard() {
+                self.show_area(index, window);
+            }
         }
     }
 

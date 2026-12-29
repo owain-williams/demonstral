@@ -124,10 +124,7 @@ fn an_area_stays_in_view_while_the_keyboard_moves_it(cx: &mut TestAppContext) {
     tab_to("Redact the before image", cx);
     press("enter", cx);
     press("enter", cx);
-    let is_in_view = |cx: &mut VisualTestContext| {
-        let area = cx.debug_bounds("area-0").unwrap();
-        area.top() >= px(72.) && area.bottom() <= px(400.)
-    };
+    let is_in_view = |cx: &mut VisualTestContext| is_in_small_view("area-0", cx);
     assert!(is_in_view(cx));
     for key in ["down", "up"] {
         for _ in 0..80 {
@@ -135,6 +132,75 @@ fn an_area_stays_in_view_while_the_keyboard_moves_it(cx: &mut TestAppContext) {
         }
         assert!(is_in_view(cx), "{key}");
     }
+    // Down again, so that the controls and the area do not fit in the window together.
+    for _ in 0..80 {
+        press("down", cx);
+    }
+    // It stays selected while a button has the focus.
+    tab_to("Add area", cx);
+    assert!(!is_in_view(cx));
+    while !label(cx).starts_with("Area 1") {
+        press("tab", cx);
+    }
+    assert!(is_in_view(cx));
+
+    // What gets the focus after a removal is shown too.
+    tab_to("Add area", cx);
+    press("enter", cx);
+    assert!(selected_area(cx).starts_with("Area 2"));
+    for _ in 0..80 {
+        press("up", cx);
+    }
+    assert!(!is_in_view(cx));
+    press("delete", cx);
+    assert_eq!(selected_area(cx), "Area 1 of 1");
+    assert!(is_in_view(cx));
+}
+
+#[gpui::test]
+fn annotating_with_the_keyboard_stays_at_the_image(cx: &mut TestAppContext) {
+    let fixture = sharing_clicks();
+    let (_, cx) = fixture.open(cx);
+    for (width, height) in [(1280., 800.), (560., 400.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        tab_to("Annotate the before image", cx);
+        press("enter", cx);
+        assert_eq!(label(cx), "Done");
+        assert!(cx.debug_bounds("annotated").unwrap().top() >= px(72.));
+        // Closes the editor, and not the review.
+        press("escape", cx);
+        assert!(cx.debug_bounds("annotated").is_none());
+        assert!(cx.debug_bounds("annotate-before").is_some());
+    }
+
+    tab_to("Annotate the before image", cx);
+    press("enter", cx);
+    tab_to("Add highlight", cx);
+    press("enter", cx);
+    for _ in 0..80 {
+        press("down", cx);
+    }
+    assert!(is_in_small_view("annotation-0", cx));
+    tab_to("Done", cx);
+    assert!(!is_in_small_view("annotation-0", cx));
+    while !label(cx).starts_with("Highlight") {
+        press("tab", cx);
+    }
+    assert!(is_in_small_view("annotation-0", cx));
+
+    // Without any annotation left, the focus stays in the editor.
+    press("delete", cx);
+    assert_eq!(label(cx), "Done");
+    press("escape", cx);
+    assert!(cx.debug_bounds("annotated").is_none());
+    assert!(cx.debug_bounds("annotate-before").is_some());
+}
+
+/// Whether all of it can be seen below the header of a window that is 400 points high.
+fn is_in_small_view(selector: &'static str, cx: &mut VisualTestContext) -> bool {
+    let bounds = cx.debug_bounds(selector).unwrap();
+    bounds.top() >= px(72.) && bounds.bottom() <= px(400.)
 }
 
 #[gpui::test]

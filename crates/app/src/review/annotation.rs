@@ -40,6 +40,11 @@ pub struct Annotating {
     size: (u32, u32),
     scale: f64,
     selected: Option<AnnotationId>,
+    /// Of the annotation that has the focus, once that was dealt with. Not that of `selected`,
+    /// which stays while a button has the focus.
+    followed: Option<FocusHandle>,
+    /// Of the first control.
+    done_focus: FocusHandle,
     crop_focus: FocusHandle,
     /// Of each mark, in their order.
     focus: Vec<FocusHandle>,
@@ -394,6 +399,9 @@ impl Review {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The button that was used is gone. This is inside the editor, so Escape closes only that.
+        let done_focus = cx.focus_handle().tab_stop(true);
+        window.focus(&done_focus, cx);
         self.text_edit = None;
         self.draft = None;
         self.annotating = Some(Annotating {
@@ -402,6 +410,8 @@ impl Review {
             size: (screenshot.width, screenshot.height),
             scale: screenshot.mapping.scale,
             selected: None,
+            followed: None,
+            done_focus,
             crop_focus: cx.focus_handle().tab_stop(true),
             focus: Vec::new(),
             label: None,
@@ -409,8 +419,6 @@ impl Review {
             bounds: Rc::default(),
         });
         self.show_annotations_again(cx);
-        // The button that was used is gone.
-        self.focus_evidence(window, cx);
         cx.notify();
     }
 
@@ -481,9 +489,10 @@ impl Review {
         });
     }
 
-    /// Selects the annotation that got the keyboard focus.
+    /// Selects the annotation that got the focus, and scrolls it into view if the keyboard did
+    /// that.
     pub(super) fn follow_annotation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(annotating) = &self.annotating else {
+        let Some(annotating) = &mut self.annotating else {
             return;
         };
         let marks = (0..annotating.focus.len()).map(AnnotationId::Mark);
@@ -491,8 +500,19 @@ impl Review {
             let focus = annotating.focus_of(*id);
             focus.is_some_and(|focus| focus.is_focused(window))
         });
-        if focused.is_some() && focused != annotating.selected {
+        let focus = focused.and_then(|id| annotating.focus_of(id)).cloned();
+        if annotating.followed == focus {
+            return;
+        }
+        annotating.followed = focus;
+        if focused.is_none() {
+            return;
+        }
+        if focused != annotating.selected {
             self.select_annotation(focused, cx);
+        }
+        // Scrolling on a click would move it away from under the pointer.
+        if window.last_input_was_keyboard() {
             self.show_annotation(focused, window);
         }
     }
@@ -528,7 +548,7 @@ impl Review {
             return Some(label.input.focus_handle(cx));
         }
         let selected = annotating.selected.and_then(|id| annotating.focus_of(id));
-        Some(selected.unwrap_or(&self.evidence_focus).clone())
+        Some(selected.unwrap_or(&annotating.done_focus).clone())
     }
 
     fn change_annotations(
@@ -586,6 +606,10 @@ impl Review {
         self.show_annotations_again(cx);
         if !is_label {
             self.show_annotation(Some(AnnotationId::Mark(index)), window);
+            // Twice would scroll too far.
+            if let Some(annotating) = &mut self.annotating {
+                annotating.followed = annotating.focus.get(index).cloned();
+            }
         }
         // There is nothing to a label before its text is written.
         if let Some(focus) = self.annotation_focus(is_label, cx) {
@@ -859,6 +883,7 @@ impl Review {
                     .gap(px(8.))
                     .child(
                         small(ui::primary_button("annotated", "Done", cx, done))
+                            .track_focus(&annotating.done_focus)
                             .debug_selector(|| "annotated".into()),
                     )
                     .child(
