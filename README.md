@@ -22,7 +22,7 @@ This runs the format check, clippy with warnings denied, every test that needs n
 Two further tests render the screens and the recorder panel off screen in light and dark. They need a GPU, so they are run separately:
 
 ```sh
-DEMONSTRAL_RENDER_DIR=/tmp cargo test -p demonstral-app -- --ignored
+DEMONSTRAL_RENDER_DIR=/tmp cargo test -p demonstral-app -- --ignored renders_
 ```
 
 To compare storage and response times of a long recording with an earlier run, on a Mac with a GPU:
