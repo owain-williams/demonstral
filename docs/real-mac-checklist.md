@@ -2,14 +2,65 @@
 
 What a person has tried on a real Mac, using the locally signed app. Automated tests, CI and checks run by a coding agent do not count here.
 
+**Status:** nobody has started the run. Every item is still `not yet verified`, so the MVP is not complete.
+
 **Result** is `pass`, `fail` or `not yet verified`. Set it to `pass` or `fail` only after trying the item yourself, and fill in every column:
 
 - **macOS:** `sw_vers -productVersion`
 - **Machine:** model and chip, such as "MacBook Air, M2"
-- **Build:** the commit (`git rev-parse --short HEAD`) and signing identity, such as "1a2b3c4, ad-hoc"
+- **Build:** the commit the app was built from and signing identity, such as "1a2b3c4, ad-hoc"
 - **Date:** YYYY-MM-DD
 
 If a later change affects an item, set it back to `not yet verified`. Describe failures under Notes. Each feature adds its own items when it lands.
+
+## Do the run
+
+Every item is required: the run is complete only when all of them pass. Use synthetic content only.
+
+1. On a commit with nothing uncommitted, run `./scripts/check`, then `./scripts/bundle`. Sign with a certificate from your keychain if you can ([Signing](../README.md#signing)), or macOS may ask for the permissions again after each rebuild.
+2. Work through the stages below. Within a stage, one recording often covers several items.
+3. Record what you tried from a terminal. This fills in all columns from this Mac and the built app, after asking you to confirm:
+
+   ```sh
+   ./scripts/checklist pass SH-01 SH-02
+   ./scripts/checklist fail SH-03      # then describe it under Notes
+   ./scripts/checklist                 # what is left
+   ```
+
+4. After a fix, build again, run `./scripts/checklist reset` with the items the fix affects, and try them again. A failure that is not fixed stays `fail`.
+5. Fill in [Tested and untested](#tested-and-untested). `./scripts/checklist complete` succeeds once every item has passed.
+
+| Stage | Set up | Items |
+|---|---|---|
+| 1. Permissions off | `tccutil reset All io.github.owain-williams.demonstral`, and the terminal's permissions off for the probe | SH-01 to SH-07, LB, RS-01, CT-01 |
+| 2. Permissions on, one at a time | Allow each from the setup screen | RS-02 to RS-06, RS-08 to RS-11, CT-02 |
+| 3. Fixture and probe | All permissions on, for the terminal too. Turn the terminal's off afterwards | FX, CT-03 to CT-12 |
+| 4. Recording the fixture | Fixture windows only | RP-01 to RP-06, RP-10, AS-01 to AS-05, AS-08 to AS-11, CL, GS, TE, SS, MS, CK |
+| 5. Browser and other apps | A browser, an Electron app, Terminal, a password manager | AS-06, AS-12, AS-14, AS-15, MW, CL-10, TE-11, TE-12, MS-09, MS-11, MS-12 |
+| 6. Revocation and interruption | Turn each permission off during a recording, then quit, force-quit and block writing | AS-07, CL-11, CT-11, RP-07 to RP-09, RV-15, RV-19 |
+| 7. Displays | A Retina display and one at scale 1, with one placed left of **and** one above the main one in turn (System Settings > Displays > Arrange), so that it has a negative origin | RS-07, CL-09, GS-08, SS-09, SS-10, MS-07, MS-13, RV-03, RV-04, CT-13, CT-14 |
+| 8. Review and export | Recordings from the stages before | RV, EX |
+| 9. Network and logs | [Watch the app for connections](local-only.md#watch-the-app-for-connections) | LO |
+| 10. Keyboard and VoiceOver | VoiceOver on for the items that name it | KV, SH-08, LB-07, RS-12, RP-11, AS-13 |
+| 11. Long recording | At least 30 minutes | BL |
+| 12. macOS 14 | A Mac with macOS 14 | SH-09, CT-15 |
+
+## Tested and untested
+
+Only what a person used for the results below counts as tested. **Nothing has been tested by a person yet**, so all of these are untested. When you test one, replace "Untested" with the macOS version, machine and date.
+
+| Configuration | Status |
+|---|---|
+| macOS 14, the declared minimum. On 14.0 and 14.1, screenshots may be unavailable (finding 8 in the [capture trial](capture-trial.md#findings)) | Untested |
+| macOS 15 | Untested |
+| macOS 26 | Untested. A coding agent has run parts of the app on 26.2, which does not count |
+| Any other macOS version | Untested |
+| Mac mini, M1 | Untested. A coding agent has run parts of the app on one, which does not count |
+| Any other Apple Silicon Mac, including laptops | Untested |
+| Retina display | Untested |
+| Display at scale 1 | Untested |
+| Display left of or above the main one, with a negative origin | Untested |
+| Browsers, Electron apps and password managers: name each with its version | Untested |
 
 ## App shell
 
@@ -403,5 +454,7 @@ Start the fixture with `./scripts/fixture`, then follow [How to run the probe](c
 | CT-15 | CT-02, CT-03, CT-07 and CT-08 give the same results on macOS 14 | not yet verified | | | | |
 
 ## Notes
+
+For each failure, give its ID, what happened, and the commit that fixed it if there is one.
 
 None yet.

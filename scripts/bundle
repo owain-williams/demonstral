@@ -18,6 +18,11 @@ case "${1-}" in
 esac
 identity="${DEMONSTRAL_SIGNING_IDENTITY:--}"
 
+# Named in the app, so that a result in docs/real-mac-checklist.md can say what was tried.
+# Documents do not change the app.
+commit="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+[[ "$commit" == unknown || -z "$(git status --porcelain -- . ':!docs' ':!*.md')" ]] || commit+=' with changes'
+
 build=(cargo build --package demonstral-app --locked)
 [[ $profile == release ]] && build+=(--release)
 "${build[@]}"
@@ -43,6 +48,7 @@ version="${pkgid##*[@#]}"
 cp packaging/Info.plist "$app/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
+plutil -insert DemonstralCommit -string "$commit" "$app/Contents/Info.plist"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -57,4 +63,4 @@ iconutil --convert icns --output "$app/Contents/Resources/AppIcon.icns" "$iconse
 codesign --force --sign "$identity" "$app"
 codesign --verify --strict "$app"
 
-echo "Built $app ($version, signed with identity \"$identity\")"
+echo "Built $app ($version, $commit, signed with identity \"$identity\")"

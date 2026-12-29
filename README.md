@@ -17,7 +17,7 @@ Demonstral is a macOS desktop app in early development. You can create, open and
 ./scripts/check
 ```
 
-This runs the format check, clippy with warnings denied, every test that needs no macOS permission, a signed debug build of the app, a check that the built app cannot reach a network, and a build of the fixture app. CI runs the same script.
+This checks that the results in the real-Mac checklist are filled in completely, then runs the format check, clippy with warnings denied, every test that needs no macOS permission, a signed debug build of the app, a check that the built app cannot reach a network, and a build of the fixture app. CI runs the same script.
 
 Two further tests render the screens and the recorder panel off screen in light and dark. They need a GPU, so they are run separately:
 
@@ -381,6 +381,6 @@ Demonstral's text fields do not support copy or paste, because the app never rea
 
 GPUI is pinned to exactly 0.3.0, because it is pre-1.0 and changes between releases. Its `runtime_shaders` feature is on: shaders compile when the app launches, which removes the need for full Xcode at build time.
 
-What a person has and has not tried on a real Mac is recorded in [`docs/real-mac-checklist.md`](docs/real-mac-checklist.md).
+What a person has and has not tried on a real Mac is recorded in [`docs/real-mac-checklist.md`](docs/real-mac-checklist.md), which also explains how to do the run. `./scripts/checklist` shows what is left. **Nobody has started the run yet, and the MVP is not complete until every item passes.**
 
 The fonts in `brand/typography` are under the SIL Open Font License. Their notices are copied into the app at `Contents/Resources/Licences`.
