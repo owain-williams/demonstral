@@ -117,6 +117,33 @@ fn input_is_observed_in_one_place_and_only_once_recording_starts() {
 }
 
 #[test]
+fn the_only_key_that_is_heard_of_is_a_registered_hot_key() {
+    let shortcut = Path::new("platform/src/shortcut.rs");
+    for name in ["RegisterEventHotKey", "InstallEventHandler"] {
+        assert_eq!(users(name), [shortcut], "{name}");
+    }
+    // One event for one combination, rather than raw keys.
+    let source = &sources()
+        .into_iter()
+        .find(|(path, _)| path == shortcut)
+        .unwrap()
+        .1;
+    assert_eq!(
+        source
+            .matches("EventTypeSpec {\n    class: u32::from")
+            .count(),
+        1
+    );
+    assert_eq!(source.matches("    kind: 5,").count(), 1);
+    assert_eq!(
+        source
+            .matches(" RegisterEventHotKey(\n                    P,")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn pixels_are_read_in_one_place_and_only_once_recording_starts() {
     let screenshot = Path::new("platform/src/screenshot.rs");
     for name in ["screen_capture_kit", "captureImage"] {

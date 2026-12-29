@@ -248,7 +248,7 @@ mod tests {
     }
 
     fn checkpoint() -> Action {
-        Action::Checkpoint { label: None }
+        Action::Checkpoint(Box::default())
     }
 
     #[test]

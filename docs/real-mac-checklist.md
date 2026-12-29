@@ -66,7 +66,7 @@ Open a draft, choose a Fixture window, press Start recording and click in that w
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
-| RP-01 | Start opens the panel at the top right, and it says "Recording" once the chosen window is active, with the chosen app and window title, elapsed time, active time, steps, Pause and Stop. Nothing pulses or blinks | not yet verified | | | | |
+| RP-01 | Start opens the panel at the top right, and it says "Recording" once the chosen window is active, with the chosen app and window title, elapsed time, active time, steps, Pause, Stop and Checkpoint. Nothing pulses or blinks | not yet verified | | | | |
 | RP-02 | The panel stays above other apps while they are active, on other desktops and over a full-screen app, and can be moved by its title bar | not yet verified | | | | |
 | RP-03 | Pressing Pause, Resume or Stop in the panel while another app is active works on the first click and does not bring Demonstral's main window forward | not yet verified | | | | |
 | RP-04 | With the chosen window active, Pause in the panel changes the state to "Paused" at once. Active time stops, elapsed time goes on, and both go on after Resume | not yet verified | | | | |
@@ -217,6 +217,26 @@ Record Fixture Controls as under Clicks, and wait 3 seconds after each click unl
 | MS-14 | Recording stays responsive with a menu open for 20 seconds, and nothing is added to `assets` in that time | not yet verified | | | | |
 | MS-15 | Clicking Colour and then Green as quickly as possible, ten times, gives a step for each click or a "Recording incomplete" message; none is lost without one, and none names a control behind the menu | not yet verified | | | | |
 | MS-16 | With the sheet, a long menu and a large sheet in another app, recording does not suspend because the lookups take too long or find nothing at an edge, and the recorded app stays smooth | not yet verified | | | | |
+
+## Checkpoints and the pause shortcut
+
+Start the fixture with `./scripts/fixture`, choose Fixture Controls and start recording. Keep it active unless the item says otherwise.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| CK-01 | With Fixture Controls recording, wait 2 seconds and press Checkpoint in the panel. Steps goes up by one within about half a second. In review, the step “Checkpoint” has the app and window, an image of Fixture Controls under After, and says under Before that there is only one | not yet verified | | | | |
+| CK-02 | After writing `Synthetic label` in the panel's field, Checkpoint and Return each add a step with that label, marked human-authored, and empty the field. Without a label, the step is called “Checkpoint” | not yet verified | | | | |
+| CK-03 | Clicking the panel's field and typing in it keeps the state at “Recording”, also with the panel over Fixture Controls. Nothing of it appears in Fixture Controls, and typing there works again after clicking in it | not yet verified | | | | |
+| CK-04 | Neither pressing Checkpoint nor clicking its field adds a click, focus change or text entry, and the panel is in no image | not yet verified | | | | |
+| CK-05 | Checkpoint is unavailable while paused and while suspended, also after typing a label, which is still there after resuming | not yet verified | | | | |
+| CK-06 | With the pointer resting on something in the fixture that changes when hovered, Return in the panel's field adds a checkpoint whose image shows it. Note if the hover ends when the panel is clicked | not yet verified | | | | |
+| CK-07 | While Fixture Controls is active, Control-Option-Command-P changes the state to “Paused” at once and pressing it again to “Recording”. Repeat with a browser that is being recorded | not yet verified | | | | |
+| CK-08 | With another app active, so that the panel says “Suspended”, the shortcut changes it to “Paused”, and returning to Fixture Controls does not resume. Pressing it there does | not yet verified | | | | |
+| CK-09 | RP-05 gives the same result if the shortcut is used for pausing and resuming. The active app gets no letter and no sound from it | not yet verified | | | | |
+| CK-10 | With the focus in Passcode, the shortcut does not resume, and the panel says why. Repeat with Secure Keyboard Entry turned on in Terminal, and with a permission turned off. Note if macOS does not pass on the shortcut in one of these | not yet verified | | | | |
+| CK-11 | Holding the shortcut down pauses once and does not toggle | not yet verified | | | | |
+| CK-12 | After giving Control-Option-Command-P to another app that registers global shortcuts, Start shows “Shortcut unavailable” in the panel and the main window, and Pause, Resume, Checkpoint and Stop work. Note the app, and if there is no message | not yet verified | | | | |
+| CK-13 | After Stop, and in the library, Control-Option-Command-P does nothing in Demonstral and works in other apps again. All text of the panel can be read in light and dark, and VoiceOver reads the field, Checkpoint, and why it is unavailable | not yet verified | | | | |
 
 ## Review
 

@@ -94,4 +94,5 @@ fn bind_keys(cx: &mut App) {
     cx.bind_keys(text_input::key_bindings());
     cx.bind_keys(new_demonstration::key_bindings());
     cx.bind_keys(review::key_bindings());
+    cx.bind_keys(recorder::key_bindings());
 }

@@ -70,7 +70,7 @@ impl Fact {
 
 pub fn action_name(action: &Action) -> &'static str {
     match action {
-        Action::Checkpoint { .. } => "Checkpoint",
+        Action::Checkpoint(_) => "Checkpoint",
         Action::Click(_) => "Click",
         Action::DoubleClick(_) => "Double-click",
         Action::RightClick(_) => "Right-click",
@@ -86,8 +86,15 @@ pub fn action_name(action: &Action) -> &'static str {
 /// What is missing or doubtful about the evidence of an event that should have some.
 pub fn incomplete(event: &Event, is_missing: impl Fn(AssetId) -> bool) -> Option<String> {
     let mut problems = Vec::new();
-    if let Some(on) = event.action.interaction() {
-        for (name, image) in [("Before", on.before), ("After", on.after)] {
+    if let Some((before, after)) = event.action.images() {
+        // A checkpoint is not missing one from before: it never has any.
+        let before = before.map(|image| ("Before image", image));
+        let name = if before.is_some() {
+            "After image"
+        } else {
+            "Image"
+        };
+        for (name, image) in before.into_iter().chain([(name, after)]) {
             let problem = match image {
                 Image::Unavailable(reason) => format!("unavailable: {reason}"),
                 Image::Captured(shown) | Image::DidNotSettle(shown) if is_missing(shown.asset) => {
@@ -96,7 +103,7 @@ pub fn incomplete(event: &Event, is_missing: impl Fn(AssetId) -> bool) -> Option
                 Image::DidNotSettle(_) => "did not settle".into(),
                 Image::Captured(_) => continue,
             };
-            problems.push(format!("{name} image {problem}"));
+            problems.push(format!("{name} {problem}"));
         }
     }
     if event.action.cut_short().is_some() {
@@ -110,13 +117,16 @@ pub fn facts(event: &Event) -> Vec<Fact> {
     let time = Fact::trace_data("Recorded at", ui::format_moment(event.at_ms));
     let action = action_name(&event.action);
     let target = match &event.action {
-        Action::Checkpoint { .. } => {
-            let label = CapturedText::Label;
-            return vec![
-                Fact::text("Action", action),
-                time,
-                Fact::captured("Label", event, label, "No label", str::to_owned),
-            ];
+        Action::Checkpoint(checkpoint) => {
+            let mut facts = window_facts(action, event, time);
+            facts.push(checkpoint_label(event));
+            if checkpoint.image.screenshot().is_some() {
+                facts.push(Fact::text(
+                    "Image",
+                    "Of the window at this moment. A checkpoint has none from before.",
+                ));
+            }
+            return facts;
         }
         Action::WindowChange(_) => return window_facts(action, event, time),
         Action::ScopeChange(_) => {
@@ -198,6 +208,17 @@ pub fn facts(event: &Event) -> Vec<Fact> {
         ));
     }
     facts
+}
+
+/// Always the user's own words, also if they were replaced.
+fn checkpoint_label(event: &Event) -> Fact {
+    let which = CapturedText::Label;
+    let authored = |text: &str| format!("“{text}” (human-authored)");
+    let mut fact = Fact::captured("Label", event, which, "No label", authored);
+    if let Some(text) = event.text(which) {
+        fact.value = authored(text);
+    }
+    fact
 }
 
 /// The window that something happened in.
@@ -291,8 +312,8 @@ pub fn no_images(event: &Event) -> Option<&'static str> {
         | Action::DoubleClick(_)
         | Action::RightClick(_)
         | Action::Scroll(_)
-        | Action::Drag(_) => None,
-        Action::Checkpoint { .. } => Some("No image is recorded for a checkpoint."),
+        | Action::Drag(_)
+        | Action::Checkpoint(_) => None,
         Action::Focus(_) => Some("No image is recorded for a change of focus."),
         Action::WindowChange(_) => Some("No image is recorded for a change of window."),
         Action::ScopeChange(_) => Some("No image is recorded when a window is added."),
@@ -606,6 +627,38 @@ mod tests {
             );
             assert!(no_images(&event).is_some());
         }
+    }
+
+    #[test]
+    fn the_label_of_a_checkpoint_is_always_human_authored() {
+        let mut event = event(Target::Fallback {
+            at: Point { x: 1., y: 2. },
+            secure_field_check: SecureFieldCheck::Unavailable,
+        });
+        let checkpoint = demonstral_engine::Checkpoint {
+            label: Some("Price shown".into()),
+            window: event.action.window().cloned(),
+            image: Image::Captured(screenshot(4, 2)),
+        };
+        event.action = Action::Checkpoint(Box::new(checkpoint));
+        let value = |event: &Event, name| {
+            let facts = facts(event);
+            let fact = facts.into_iter().find(|fact| fact.name == name);
+            fact.unwrap().value
+        };
+        assert_eq!(value(&event, "Action"), "Checkpoint");
+        assert_eq!(value(&event, "App"), "Fixture");
+        assert_eq!(value(&event, "Label"), "“Price shown” (human-authored)");
+        assert!(value(&event, "Image").contains("at this moment"));
+        assert_eq!(no_images(&event), None);
+        // It never has an image from before, so that is not a gap in its evidence.
+        assert_eq!(incomplete(&event, |_| false), None);
+        assert!(incomplete(&event, |_| true).unwrap().contains("missing"));
+        let label = CapturedText::Label;
+        event.redact_text(label, Some("Total".into()));
+        assert_eq!(value(&event, "Label"), "“Total” (human-authored)");
+        event.redact_text(label, None);
+        assert_eq!(value(&event, "Label"), "Removed by you");
     }
 
     #[test]

@@ -392,7 +392,7 @@ impl Shape {
     fn of(item: &ItemKind, event: Option<&Event>) -> Self {
         match item {
             ItemKind::Event(_) => match event.map(|event| &event.action) {
-                Some(Action::Checkpoint { .. }) => Self::Checkpoint,
+                Some(Action::Checkpoint(_)) => Self::Checkpoint,
                 Some(Action::WindowChange(_) | Action::ScopeChange(_)) => Self::Window,
                 _ => Self::Step,
             },

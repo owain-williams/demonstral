@@ -5,7 +5,7 @@ use std::{any::Any, path::Path, sync::Arc, time::Instant};
 use demonstral_engine::Shot;
 use demonstral_platform::{
     AppWindow, Checked, Focused, Frame, Guard, Handler, Missed, NoShot, Observer, Outline,
-    Permission, Selection,
+    PauseShortcut, Permission, Selection,
 };
 use demonstral_storage::{BlockedAppsStore, SessionStore};
 
@@ -90,6 +90,9 @@ pub trait System: Send + Sync {
     /// Starts to observe the mouse in these windows, and prepares to guard their recording and to
     /// take screenshots of them. Only for a recording that the user has started.
     fn watch(&self, windows: &[AppWindow], handler: Handler) -> Watch;
+    /// Calls `pressed` whenever Control-Option-Command-P is pressed in any app, until the result is
+    /// dropped. `None` if that is not possible. Main thread only.
+    fn pause_shortcut(&self, pressed: Box<dyn Fn()>) -> Option<Box<dyn Any>>;
     /// Shows a folder in Finder. Returns whether that was possible.
     fn reveal(&self, path: &Path) -> bool;
     /// Whether the user asked macOS for less motion.
@@ -150,6 +153,10 @@ impl System for Mac {
         }
     }
 
+    fn pause_shortcut(&self, pressed: Box<dyn Fn()>) -> Option<Box<dyn Any>> {
+        Some(Box::new(PauseShortcut::register(pressed)?))
+    }
+
     fn reveal(&self, path: &Path) -> bool {
         demonstral_platform::reveal(path)
     }
@@ -162,6 +169,7 @@ impl System for Mac {
 #[cfg(test)]
 pub mod fake {
     use std::{
+        cell::RefCell,
         path::PathBuf,
         sync::{Mutex, MutexGuard},
         time::Instant,
@@ -172,6 +180,16 @@ pub mod fake {
     use demonstral_policy::{App, Surroundings};
 
     use super::*;
+
+    thread_local! {
+        /// What the shortcut calls, while there is one.
+        static SHORTCUT: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    /// Presses Control-Option-Command-P. Returns whether anyone noticed.
+    pub fn press_shortcut() -> bool {
+        SHORTCUT.with_borrow(|pressed| pressed.as_ref().map(|pressed| pressed()).is_some())
+    }
 
     /// Reports whatever a test puts in it, and remembers what it was asked to do.
     #[derive(Default)]
@@ -208,6 +226,8 @@ pub mod fake {
         pub no_shot: Option<NoShot>,
         /// Screenshots taken so far.
         pub shots: usize,
+        /// Another app has the shortcut.
+        pub is_shortcut_taken: bool,
         /// Folders shown in Finder.
         pub revealed: Vec<PathBuf>,
         /// Runs once, during the next screenshot.
@@ -235,6 +255,7 @@ pub mod fake {
                 is_moving: false,
                 no_shot: None,
                 shots: 0,
+                is_shortcut_taken: false,
                 revealed: Vec::new(),
                 during_shot: None,
                 reduces_motion: false,
@@ -415,6 +436,20 @@ pub mod fake {
                 observer: Box::new(Observed(observed, self.0.clone())),
                 extend: Box::new(move |window| extended.state().watched.push(window.id)),
             }
+        }
+
+        fn pause_shortcut(&self, pressed: Box<dyn Fn()>) -> Option<Box<dyn Any>> {
+            struct Registered;
+            impl Drop for Registered {
+                fn drop(&mut self) {
+                    SHORTCUT.set(None);
+                }
+            }
+            if self.state().is_shortcut_taken {
+                return None;
+            }
+            SHORTCUT.set(Some(pressed));
+            Some(Box::new(Registered))
         }
 
         fn reveal(&self, path: &Path) -> bool {

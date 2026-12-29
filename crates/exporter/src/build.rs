@@ -249,6 +249,9 @@ fn step(
     }
 
     let authored = step.authored();
+    let is_own = events.is_empty()
+        || step.is_text_entry()
+        || engine::is_own_instruction(&events, &authored.instruction);
     let gate = authored.approval_gate.as_ref();
     Ok(Step {
         id: step.id,
@@ -256,14 +259,11 @@ fn step(
         kind: if events.is_empty() { HUMAN } else { "recorded" },
         source_event_ids: step.source_events.clone(),
         title: statement(&authored.title, HUMAN),
-        // It starts as a description of the event, and may still be that.
+        // It starts as a description of the event, and may still be that. That of a checkpoint
+        // can be the user's own label.
         instruction: Statement {
             text: authored.instruction.clone(),
-            source: if events.is_empty() || step.is_text_entry() {
-                HUMAN
-            } else {
-                REVIEWED
-            },
+            source: if is_own { HUMAN } else { REVIEWED },
         },
         rationale: statement(&authored.rationale, HUMAN),
         approval_required: gate.is_some(),
@@ -339,15 +339,15 @@ fn parameters(parameters: &[model::Parameter]) -> Option<Vec<Parameter>> {
 /// A reason as it is called in the bundle, and in words.
 type NoImages = (&'static str, &'static str);
 
-/// Why a step without anything done with the pointer has no images.
+/// Why a step has no images although it was recorded.
 fn no_images(action: &engine::Action) -> NoImages {
     match action {
         engine::Action::Focus(_) => ("focus-change", "a change of focus has no images"),
         engine::Action::TextEntry(_) => ("text-entry", "it could show what was typed"),
         engine::Action::WindowChange(_) => ("window-change", "a change of window has no images"),
         engine::Action::ScopeChange(_) => ("scope-change", "adding a window has no images"),
-        // Anything done with the pointer has images, or its own reason why there are none.
-        _ => ("checkpoint", "a checkpoint has no images"),
+        // The others have images, or their own reason why there are none.
+        _ => ("not-recorded", "no image was recorded"),
     }
 }
 
@@ -502,9 +502,20 @@ fn action(event: &engine::Event) -> Action {
     let app = || text(event, CapturedText::App, "system");
     let reference = |window: &engine::WindowContext| format!("window-{}", window.number);
     let target = match &event.action {
-        engine::Action::Checkpoint { .. } => {
+        engine::Action::Checkpoint(checkpoint) => {
+            let label = event.text(CapturedText::Label).map(str::to_owned);
+            let source = match &label {
+                Some(_) => HUMAN,
+                None if event.redacted.contains(&CapturedText::Label) => "removed",
+                None => "unspecified",
+            };
             return Action::Checkpoint {
-                label: text(event, CapturedText::Label, "human-provided"),
+                app: app(),
+                window: checkpoint.window.as_ref().map(reference),
+                label: Text {
+                    text: label,
+                    source,
+                },
             };
         }
         engine::Action::WindowChange(to) => {
@@ -594,7 +605,7 @@ fn action(event: &engine::Event) -> Action {
             typed_text: "not-recorded",
         },
         engine::Action::Click(_)
-        | engine::Action::Checkpoint { .. }
+        | engine::Action::Checkpoint(_)
         | engine::Action::WindowChange(_)
         | engine::Action::ScopeChange(_) => Action::Click {
             app,
@@ -649,8 +660,7 @@ fn recording(session: &Session, workflow: &Workflow) -> Recording {
     actions.sort_by_key(|(event, _)| **event);
     let mut apps = Vec::new();
     for (_, action) in actions {
-        if let Some(app) = action.app()
-            && let Some(app) = &app.text
+        if let Some(app) = &action.app().text
             && !apps.contains(app)
         {
             apps.push(app.clone());

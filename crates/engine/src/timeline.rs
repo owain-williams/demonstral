@@ -66,7 +66,7 @@ pub struct Timeline {
 impl Timeline {
     pub fn new(lifecycle: &[Lifecycle], events: &[Event], incomplete: &[Incomplete]) -> Self {
         let last_image = |event: &Event| {
-            let after = event.action.interaction()?.after;
+            let (_, after) = event.action.images()?;
             Some(after.screenshot()?.taken_until_ms)
         };
         // If the recording was interrupted, this is as far as it is known to have gone.
@@ -267,7 +267,7 @@ mod tests {
         Event {
             id: EventId(id),
             at_ms,
-            action: Action::Checkpoint { label: None },
+            action: Action::Checkpoint(Box::default()),
             evidence: Vec::new(),
             redacted: Vec::new(),
         }

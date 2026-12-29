@@ -10,7 +10,7 @@ use super::*;
 use crate::review::{Review, TICK};
 
 fn checkpoint(recording: &mut Recording, at_ms: u64) {
-    let action = Action::Checkpoint { label: None };
+    let action = Action::Checkpoint(Box::default());
     recording.append(at_ms, action, Vec::new()).unwrap();
 }
 
