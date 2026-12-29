@@ -79,6 +79,12 @@ A made-up dog park booking, for the third pilot scenario.
 | Finish demo | Ends the flow; nothing is booked, paid or sent | Final success state |
 | Back, Start again | Return to an earlier page | Repeating or correcting a step |
 
+## Fixture Page
+
+[`page.html`](page.html) is for the checks in a browser. Open it with `open fixture/page.html`, or `open -a "Google Chrome" fixture/page.html` for a particular browser. It loads nothing and sends nothing.
+
+It has a button, a link, text fields with and without a label, a search field, an editable area, a password field, a pop-up menu, an alert and a file chooser. Right-click the page for the browser's own context menu. In the file chooser, press Cancel: it can show the names of your own files.
+
 ## Testing with other apps
 
 The fixture is one app. For recordings across apps, add a window from another app that shows nothing private, such as an empty TextEdit document. For excluded apps, use Keychain Access.
