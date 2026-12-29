@@ -12,7 +12,7 @@ Only runs that a person recorded with the app belong here. The [sample](../sampl
 | [2: windows](../scenario-2-windows.md) | not run | not run | not run, of 17 | not run, of 17 | not run | not run |
 | [3: appointment](../scenario-3-appointment.md) | not run | not run | not run, of 21 | not run, of 21 | not run | not run |
 
-**Result** is `pass` only if the export passed the privacy review and every mark of the bundle is 1. The three pilots pass together only if, in addition, the bundle has more marks than the screenshots in at least one scenario.
+**Result** is `pass` only if the export passed validation and the privacy review, and every mark of the bundle is 1. The three pilots pass together only if, in addition, the bundle has more marks than the screenshots in at least one scenario.
 
 ## Before the first run
 
@@ -32,11 +32,12 @@ scenario-1-run-1/
 ```
 
 - **Never commit a bundle that failed the privacy review.** Commit only the sheet, with the failure described and nothing of what was found.
+- **A bundle that passed the privacy review but fails validation** is kept unchanged as `bundle-invalid/` instead of `bundle/`. Put the validation error on the sheet and under [Defects](#defects). That run cannot pass, and the folder keeps its name after the fix: the repeat is a new run.
 - The sheet names the prompt file and its commit. If a prompt was changed, the run does not count.
 - If an answer contains your user name or another personal detail, replace only that with `[removed]` and say so on the sheet.
-- The screenshots-only set is not kept, because it is the same as `bundle/screenshots`.
+- The screenshots-only set is not kept, because it is the same as `screenshots` in the bundle.
 
-Then run `./scripts/check`. It validates every `bundle` folder here against the schemas, its hashes and its references. It cannot tell whether a recording is real or whether marks are right.
+Then run `./scripts/check`. It validates every `bundle` folder here against the schemas, its hashes and its references. It skips `bundle-invalid`, and fails if a run has a folder with any other name. It cannot tell whether a recording is real or whether marks are right.
 
 ## Runs
 
