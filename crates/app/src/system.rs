@@ -238,6 +238,8 @@ pub mod fake {
         pub looks: usize,
         /// What the window shows, as one colour.
         pub shows: u8,
+        /// Its width and height, in pixels.
+        pub size: (u32, u32),
         /// Changes what it shows after every screenshot.
         pub is_moving: bool,
         /// Why there is no screenshot.
@@ -274,6 +276,7 @@ pub mod fake {
                 reported: None,
                 looks: 0,
                 shows: 1,
+                size: (4, 2),
                 is_moving: false,
                 no_shot: None,
                 shots: 0,
@@ -338,16 +341,17 @@ pub mod fake {
             }
             let shows = state.shows;
             state.shows = shows.wrapping_add(state.is_moving.into());
+            let (width, height) = state.size;
             Ok(Shot {
                 scope: Scope::Window(state.active),
-                width: 4,
-                height: 2,
+                width,
+                height,
                 mapping: Mapping {
                     origin: ScreenPoint { x: 1., y: 50. },
                     scale: 2.,
                 },
                 window: ScreenPoint { x: 1., y: 50. },
-                pixels: [shows, 0, 0, 255].repeat(8),
+                pixels: [shows, 0, 0, 255].repeat((width * height) as usize),
             })
         }
 

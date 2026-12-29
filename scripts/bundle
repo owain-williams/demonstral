@@ -27,6 +27,7 @@ binary="$target_dir/$profile/demonstral"
 app="$target_dir/$profile/Demonstral.app"
 
 [[ "$(lipo -archs "$binary")" == arm64 ]] || fail "$binary is not an Apple Silicon binary"
+./scripts/local-only "$binary"
 minimum="$(plutil -extract LSMinimumSystemVersion raw packaging/Info.plist)"
 built_for="$(vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }')"
 [[ "$built_for" == "$minimum" ]] \

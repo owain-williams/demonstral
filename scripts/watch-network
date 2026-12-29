@@ -1,0 +1,69 @@
+#!/bin/bash
+# Watches a running Demonstral for network connections, from its start until it quits.
+#
+#   scripts/watch-network              then open Demonstral, use it and quit it
+#   scripts/watch-network --self-test  only shows that a connection would be noticed
+#
+# Any network socket is a failure, also one that only listens or stays on this Mac. Needs no
+# administrator access. docs/local-only.md has the whole procedure and what this cannot see.
+set -euo pipefail
+
+fail() { echo "watch-network: $*" >&2; exit 1; }
+
+# Network sockets of a process, one per line. lsof also reports a failure if there are none.
+sockets() {
+  lsof -nP -a -i -p "$1" -F Pn 2>/dev/null \
+    | awk '/^P/ { protocol = substr($0, 2) } /^n/ { print protocol, substr($0, 2) }' || true
+}
+
+# A program that does open a socket, to a port of this Mac where nothing answers.
+self_test() {
+  local pid seen=''
+  /usr/bin/nc -u 127.0.0.1 9 < <(sleep 5) >/dev/null 2>&1 &
+  pid=$!
+  for _ in {1..40}; do
+    seen="$(sockets "$pid")"
+    [[ -z "$seen" ]] || break
+    sleep 0.1
+  done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  [[ "$seen" == "UDP 127.0.0.1:"* ]] || fail "a test connection was not noticed, so nothing can be concluded"
+  echo "A test connection was noticed."
+}
+
+case "${1-}" in
+  '') ;;
+  --self-test) self_test; exit ;;
+  *) fail "unknown option $1" ;;
+esac
+
+[[ -z "$(pgrep -x demonstral || true)" ]] || fail "quit Demonstral first, so that its start is watched too"
+self_test
+echo "Now open Demonstral. Waiting for it to start…"
+until pid="$(pgrep -x demonstral)"; do sleep 0.05; done
+[[ "$pid" != *$'\n'* ]] || fail "more than one Demonstral is running"
+echo "Watching process $pid. Use Demonstral, then quit it."
+
+looks=0
+found=''
+started=$SECONDS
+while kill -0 "$pid" 2>/dev/null; do
+  seen="$(sockets "$pid")"
+  looks=$((looks + 1))
+  if [[ -n "$seen" ]]; then
+    new="$(grep -vxF -f <(printf '%s\n' "$found") <<<"$seen" || true)"
+    if [[ -n "$new" ]]; then
+      echo "FAIL: a network socket is open:"
+      echo "$new"
+      found+="$new"$'\n'
+    fi
+  fi
+  sleep 0.02
+done
+
+seconds=$((SECONDS - started))
+((looks > 0)) || fail "Demonstral quit before it could be watched"
+echo "Looked $looks times in $seconds seconds."
+[[ -z "$found" ]] || fail "Demonstral used the network. This is a failure, whatever the connection was for."
+echo "PASS: no network socket was seen."

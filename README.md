@@ -17,7 +17,7 @@ Demonstral is a macOS desktop app in early development. You can create, open and
 ./scripts/check
 ```
 
-This runs the format check, clippy with warnings denied, every test that needs no macOS permission, a signed debug build of the app, and a build of the fixture app. CI runs the same script.
+This runs the format check, clippy with warnings denied, every test that needs no macOS permission, a signed debug build of the app, a check that the built app cannot reach a network, and a build of the fixture app. CI runs the same script.
 
 Two further tests render the screens and the recorder panel off screen in light and dark. They need a GPU, so they are run separately:
 
@@ -349,6 +349,10 @@ Exporting the same version again with the same version of Demonstral gives the s
 ## Keyboard and VoiceOver
 
 Everything can be done with the keyboard: Tab goes to the next control and Return or Space presses it. [`docs/accessibility.md`](docs/accessibility.md) lists all keys, how focus and reduced motion work, the contrast of every colour pair, and what VoiceOver does not get. **Nobody has checked this on a real Mac yet**; see KV-01 to KV-19 in the [checklist](docs/real-mac-checklist.md).
+
+## Local only
+
+Demonstral makes no network connections, and has no telemetry, account or updater. Automated checks fail if its code, a dependency or the built app could connect, and if anything captured or written gets into a log. `./scripts/watch-network` watches the running app, and any connection is a failure. [`docs/local-only.md`](docs/local-only.md) has the procedure, what each check covers and how to review a new dependency. **Nobody has watched a whole recording and export on a real Mac yet**; see LO-01 to LO-05 in the [checklist](docs/real-mac-checklist.md).
 
 ## Where sessions are kept
 

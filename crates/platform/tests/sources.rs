@@ -155,3 +155,133 @@ fn pixels_are_read_in_one_place_and_only_once_recording_starts() {
     let expected = ["app/src/system.rs", "platform/src/screenshot.rs"].map(PathBuf::from);
     assert_eq!(makers, expected);
 }
+
+/// Tests are in the same folders, but not in the app.
+fn is_test(path: &Path) -> bool {
+    let path = path.to_str().unwrap();
+    path.ends_with("tests.rs") || path.contains("tests/")
+}
+
+/// The sources without their tests.
+fn users_in_app(name: &str) -> Vec<PathBuf> {
+    let sources = sources().into_iter().filter(|(path, _)| !is_test(path));
+    sources
+        .filter(|(_, text)| {
+            let app = text.split("\n#[cfg(test)]\nmod tests {").next();
+            app.unwrap().contains(name)
+        })
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// Dependencies are checked by `crates/boundaries`, and the built app by `scripts/local-only`.
+#[test]
+fn nothing_connects_reports_updates_or_uploads() {
+    // The list of what counts as networking names it without using it.
+    let review = Path::new("boundaries/src/network.rs");
+    for name in [
+        // Connections.
+        "std::net",
+        "core::net",
+        "net::",
+        "TcpStream",
+        "TcpListener",
+        "UdpSocket",
+        "UnixStream",
+        "UnixDatagram",
+        "getaddrinfo",
+        "NSURLSession",
+        "NSURLConnection",
+        "NSURLRequest",
+        "CFSocket",
+        "CFStream",
+        "WKWebView",
+        // GPUI has no HTTP client unless it is given one.
+        "http_client",
+        "HttpClient",
+        // Loading something by its URL, which can be anywhere.
+        "SharedUri",
+        "Resource::Uri",
+        "contentsOfURL",
+        "ContentsOfURL",
+        // Other programs, which could connect.
+        "process::Command",
+        "Command::new",
+        "NSTask",
+        "launchApplication",
+        "NSSharingService",
+        // Telemetry and updates.
+        "telemetry",
+        "analytics",
+        "sentry",
+        "SUUpdater",
+        "SPUUpdater",
+        "http://",
+        "https://",
+    ] {
+        let mut found = users_in_app(name);
+        found.retain(|path| path != review);
+        assert_eq!(found, [] as [PathBuf; 0], "{name}");
+    }
+}
+
+/// Opening a URL hands it to another app, such as a browser.
+#[test]
+fn the_only_urls_that_are_opened_are_those_of_system_settings() {
+    let setup = Path::new("app/src/setup.rs");
+    for name in ["open_url", "openURL"] {
+        let found = users_in_app(name);
+        assert!(found.iter().all(|path| path == setup), "{name}: {found:?}");
+    }
+    let sources = sources();
+    let text = |wanted: &Path| &sources.iter().find(|(path, _)| path == wanted).unwrap().1;
+    let calls: Vec<_> = text(setup).matches("open_url(").collect();
+    assert_eq!(calls.len(), 1);
+    assert!(text(setup).contains("open_url(permission.settings_url())"));
+    for permission in demonstral_platform::Permission::ALL {
+        let url = permission.settings_url();
+        assert!(url.starts_with("x-apple.systempreferences:"), "{url}");
+    }
+}
+
+/// So that nothing captured or written by the user can get into a log. What these few lines say
+/// is checked by a test of the app that searches its output.
+#[test]
+fn logs_are_written_in_two_places_only() {
+    for name in [
+        "eprintln!",
+        "eprint!",
+        "println!",
+        "print!",
+        "stderr",
+        "stdout",
+    ] {
+        let mut found = users_in_app(name);
+        found.sort();
+        let expected = match name {
+            // `eprintln!` contains `println!`.
+            "eprintln!" | "println!" => ["app/src/diagnostics.rs", "app/src/main.rs"].as_slice(),
+            _ => &[],
+        };
+        let expected: Vec<_> = expected.iter().map(PathBuf::from).collect();
+        assert_eq!(found, expected, "{name}");
+    }
+    let main = Path::new("app/src/main.rs");
+    let sources = sources();
+    let main = &sources.iter().find(|(path, _)| path == main).unwrap().1;
+    assert_eq!(main.matches("eprintln!").count(), 2);
+    for name in [
+        "dbg!",
+        "NSLog",
+        "os_log",
+        "syslog",
+        "tracing",
+        // GPUI and other libraries log through this, which goes nowhere without a logger.
+        "log::",
+        "set_logger",
+        "set_boxed_logger",
+        "log_err",
+    ] {
+        assert_eq!(users_in_app(name), [] as [PathBuf; 0], "{name}");
+    }
+}

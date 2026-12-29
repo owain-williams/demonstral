@@ -2,6 +2,7 @@
 
 mod assets;
 mod capture;
+mod diagnostics;
 mod focus;
 mod library;
 mod new_demonstration;
@@ -36,6 +37,7 @@ use crate::{
 actions!(demonstral, [Quit]);
 
 fn main() {
+    diagnostics::hide_panic_messages();
     let Some(home) = std::env::home_dir() else {
         eprintln!("Demonstral could not find your home folder, where it keeps recordings.");
         std::process::exit(1);

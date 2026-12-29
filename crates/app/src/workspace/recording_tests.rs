@@ -23,26 +23,34 @@ use crate::{
     system::fake::{FakeMac, press_shortcut, services, window},
 };
 
-struct Test {
+pub(super) struct Test {
     root: tempfile::TempDir,
     store: SessionStore,
     id: SessionId,
-    mac: Arc<FakeMac>,
+    pub(super) mac: Arc<FakeMac>,
     workspace: Entity<Workspace>,
-    main: VisualTestContext,
+    pub(super) main: VisualTestContext,
 }
 
 impl Test {
     /// A draft with a window chosen, so that Start is possible.
     fn ready(cx: &mut TestAppContext) -> Self {
+        Self::ready_for(
+            "Book a slot",
+            window(1, "com.apple.Notes", "Notes", "Shopping"),
+            cx,
+        )
+    }
+
+    pub(super) fn ready_for(name: &str, window: AppWindow, cx: &mut TestAppContext) -> Self {
         cx.executor().allow_parking();
         cx.update(crate::bind_keys);
         let root = tempfile::tempdir().unwrap();
         let store = SessionStore::new(root.path());
-        let id = store.create("Book a slot", "").unwrap();
+        let id = store.create(name, "").unwrap();
         let mac = Arc::new(FakeMac::default());
         mac.state().granted = Permission::ALL.to_vec();
-        mac.state().windows = vec![window(1, "com.apple.Notes", "Notes", "Shopping")];
+        mac.state().windows = vec![window];
         let services = services(root.path(), mac.clone());
         let handle = cx.add_window(|window, cx| Workspace::new(services, window, cx));
         let workspace = handle.root(cx).unwrap();
@@ -68,7 +76,7 @@ impl Test {
         test
     }
 
-    fn click(&mut self, selector: &'static str) {
+    pub(super) fn click(&mut self, selector: &'static str) {
         click(&mut self.main, selector);
     }
 
@@ -84,7 +92,7 @@ impl Test {
         Some(VisualTestContext::from_window(panel, &self.main))
     }
 
-    fn status(&self) -> Status {
+    pub(super) fn status(&self) -> Status {
         self.workspace.read_with(&self.main, |workspace, cx| {
             let Screen::Recording(screen) = &workspace.screen else {
                 panic!("not recording");
@@ -93,7 +101,7 @@ impl Test {
         })
     }
 
-    fn wait(&self, ms: u64) {
+    pub(super) fn wait(&self, ms: u64) {
         self.main
             .executor()
             .advance_clock(Duration::from_millis(ms));
@@ -101,7 +109,7 @@ impl Test {
     }
 
     /// Changes what the guard finds, and gives the panel time to show it.
-    fn surround(&self, surroundings: Surroundings) {
+    pub(super) fn surround(&self, surroundings: Surroundings) {
         self.mac.state().surroundings = surroundings;
         self.wait(500);
     }
@@ -139,11 +147,11 @@ impl Test {
         })
     }
 
-    fn session(&self) -> Session {
+    pub(super) fn session(&self) -> Session {
         self.store.open(self.id).unwrap()
     }
 
-    fn dir(&self) -> PathBuf {
+    pub(super) fn dir(&self) -> PathBuf {
         self.root.path().join(self.id.to_string())
     }
 }
@@ -585,7 +593,7 @@ impl Test {
     }
 
     /// Clicks in the chosen window. Returns whether anyone looked at what was clicked.
-    fn press(&self, found: Found) -> bool {
+    pub(super) fn press(&self, found: Found) -> bool {
         let was_seen = self.mac.click(self.now(), found);
         self.main.run_until_parked();
         was_seen

@@ -9,7 +9,9 @@ step() { printf '\n==> %s\n' "$*"; "$@"; }
 step cargo fmt --all --check
 step cargo clippy --workspace --all-targets --locked -- -D warnings
 step cargo test --workspace --locked
+# Also checks that the built app cannot reach a network.
 step ./scripts/bundle --debug
+step ./scripts/watch-network --self-test
 step ./scripts/fixture --build-only
 
 printf '\nAll checks passed.\n'

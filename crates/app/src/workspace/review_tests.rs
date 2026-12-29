@@ -39,15 +39,15 @@ const BUTTON: Bounds = Bounds {
     height: 30.,
 };
 
-struct Fixture {
-    root: tempfile::TempDir,
+pub(super) struct Fixture {
+    pub(super) root: tempfile::TempDir,
     store: SessionStore,
     id: SessionId,
 }
 
 impl Fixture {
     /// A finished recording made by `record`.
-    fn new(record: impl FnOnce(&mut Recording)) -> Self {
+    pub(super) fn new(record: impl FnOnce(&mut Recording)) -> Self {
         let root = tempfile::tempdir().unwrap();
         let store = SessionStore::new(root.path());
         let id = store.create("Book a slot", "").unwrap();
@@ -91,7 +91,7 @@ impl Fixture {
     }
 
     /// Starts the app and opens the recording.
-    fn open<'a>(
+    pub(super) fn open<'a>(
         &self,
         cx: &'a mut TestAppContext,
     ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
@@ -122,7 +122,7 @@ fn button() -> Target {
     }
 }
 
-fn record_click(
+pub(super) fn record_click(
     recording: &mut Recording,
     at_ms: u64,
     target: Target,
@@ -184,18 +184,18 @@ fn click_button(recording: &mut Recording, at_ms: u64, origin: ScreenPoint, scal
     record_click(recording, at_ms, button(), before, after);
 }
 
-fn wait_for_save(cx: &mut VisualTestContext) {
+pub(super) fn wait_for_save(cx: &mut VisualTestContext) {
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
 }
 
-fn write(field: &'static str, text: &str, cx: &mut VisualTestContext) {
+pub(super) fn write(field: &'static str, text: &str, cx: &mut VisualTestContext) {
     click(field, cx);
     press("cmd-a", cx);
     cx.simulate_input(text);
 }
 
-fn is_shown(selector: &'static str, cx: &mut VisualTestContext) -> bool {
+pub(super) fn is_shown(selector: &'static str, cx: &mut VisualTestContext) -> bool {
     cx.debug_bounds(selector).is_some()
 }
 
@@ -766,7 +766,7 @@ fn the_library_finishes_a_deletion_that_was_cut_short(cx: &mut TestAppContext) {
 }
 
 /// Drags from one place to another. Both are fractions of the size of `on`.
-fn drag(on: &'static str, from: (f32, f32), to: (f32, f32), cx: &mut VisualTestContext) {
+pub(super) fn drag(on: &'static str, from: (f32, f32), to: (f32, f32), cx: &mut VisualTestContext) {
     let bounds = cx.debug_bounds(on).unwrap();
     let place = |(x, y): (f32, f32)| {
         bounds.origin + gpui::point(bounds.size.width * x, bounds.size.height * y)
@@ -1400,8 +1400,13 @@ fn a_text_entry_is_rewritten_or_excluded_before_export(cx: &mut TestAppContext) 
 
 /// Reviews everything and opens the export screen, ready to export.
 fn ready_to_export(fixture: &Fixture, cx: &mut VisualTestContext) {
-    write("field-goal", "A slot is booked", cx);
-    for _ in 0..fixture.workflow().steps().len() {
+    review_for_export("A slot is booked", fixture.workflow().steps().len(), cx);
+}
+
+/// The same for a recording with this many steps.
+pub(super) fn review_for_export(goal: &str, steps: usize, cx: &mut VisualTestContext) {
+    write("field-goal", goal, cx);
+    for _ in 0..steps {
         // Not if it is excluded.
         if is_shown("mark-reviewed", cx) {
             click("mark-reviewed", cx);
@@ -1417,7 +1422,7 @@ fn ready_to_export(fixture: &Fixture, cx: &mut VisualTestContext) {
 }
 
 /// Exports to a path, as if it had been chosen in the save dialog.
-fn export_to(path: &Path, cx: &mut VisualTestContext) {
+pub(super) fn export_to(path: &Path, cx: &mut VisualTestContext) {
     click("export-to", cx);
     cx.simulate_new_path_selection(|_| Some(path.into()));
     cx.run_until_parked();

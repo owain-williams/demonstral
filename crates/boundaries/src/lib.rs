@@ -1,7 +1,10 @@
-//! Checks that the platform-independent crates stay that way.
+//! Checks that the platform-independent crates stay that way, and that nothing in the app can
+//! reach a network without having been reviewed.
 //!
-//! Works on `cargo metadata` output, so indirect dependencies are caught too.
+//! Works on what cargo resolves, so indirect dependencies are caught too.
 #![forbid(unsafe_code)]
+
+pub mod network;
 
 use std::collections::{BTreeSet, HashMap};
 
