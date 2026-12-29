@@ -13,7 +13,9 @@ mod structure;
 
 use std::{collections::HashMap, ops::Range, sync::Arc, thread, time::Duration};
 
-use demonstral_engine::{Action, Event, Image, Screenshot, SessionState, before_and_after};
+use demonstral_engine::{
+    Action, Event, Image, Screenshot, SessionState, before_and_after, is_own_instruction,
+};
 use demonstral_exporter::visible_area;
 use demonstral_model::{ApprovalGate, AssetId, Authored, Decision, Kind, Step, StepId};
 use demonstral_storage::{Error, Session, SessionStore};
@@ -1281,9 +1283,9 @@ impl Review {
                 let events = self.events(step);
                 let mut used = events
                     .iter()
-                    .filter(|event| event.action.interaction().is_some());
+                    .filter(|event| event.action.images().is_some());
                 let event = match side {
-                    Side::Before => used.next(),
+                    Side::Before => used.find(|event| event.action.interaction().is_some()),
                     Side::After => used.next_back(),
                 }?;
                 evidence::marks(event, &screenshot)
@@ -1368,10 +1370,15 @@ impl Review {
         let Some(editor) = &self.editor else {
             return Vec::new();
         };
+        let events = self.events(step);
+        let is_own = is_own_instruction(&events, &step.authored().instruction);
         let show = |field_: Field| {
             let input = editor.input(field_);
             let mut origin = field_.origin(field_.read(step.authored()).is_empty());
             let mut hint = field_.hint();
+            if field_ == Field::Instruction && is_own {
+                origin = Some("Human-authored");
+            }
             if field_ == Field::Instruction && step.is_text_entry() {
                 origin = Some("Human-authored");
                 hint = Some(

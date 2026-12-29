@@ -72,13 +72,16 @@ impl Fact {
 pub fn facts(event: &Event) -> Vec<Fact> {
     let time = Fact::trace_data("Recorded at", ui::format_moment(event.at_ms));
     let (action, target) = match &event.action {
-        Action::Checkpoint { .. } => {
-            let label = CapturedText::Label;
-            return vec![
-                Fact::text("Action", "Checkpoint"),
-                time,
-                Fact::captured("Label", event, label, "No label", str::to_owned),
-            ];
+        Action::Checkpoint(checkpoint) => {
+            let mut facts = window_facts("Checkpoint", event, time);
+            facts.push(checkpoint_label(event));
+            if checkpoint.image.screenshot().is_some() {
+                facts.push(Fact::text(
+                    "Image",
+                    "Of the window at this moment. A checkpoint has none from before.",
+                ));
+            }
+            return facts;
         }
         Action::WindowChange(_) => return window_facts("Window change", event, time),
         Action::ScopeChange(_) => {
@@ -160,6 +163,17 @@ pub fn facts(event: &Event) -> Vec<Fact> {
         ));
     }
     facts
+}
+
+/// Always the user's own words, also if they were replaced.
+fn checkpoint_label(event: &Event) -> Fact {
+    let which = CapturedText::Label;
+    let authored = |text: &str| format!("“{text}” (human-authored)");
+    let mut fact = Fact::captured("Label", event, which, "No label", authored);
+    if let Some(text) = event.text(which) {
+        fact.value = authored(text);
+    }
+    fact
 }
 
 /// The window that something happened in.
@@ -253,8 +267,8 @@ pub fn no_images(event: &Event) -> Option<&'static str> {
         | Action::DoubleClick(_)
         | Action::RightClick(_)
         | Action::Scroll(_)
-        | Action::Drag(_) => None,
-        Action::Checkpoint { .. } => Some("No image is recorded for a checkpoint."),
+        | Action::Drag(_)
+        | Action::Checkpoint(_) => None,
         Action::Focus(_) => Some("No image is recorded for a change of focus."),
         Action::WindowChange(_) => Some("No image is recorded for a change of window."),
         Action::ScopeChange(_) => Some("No image is recorded when a window is added."),
@@ -568,6 +582,35 @@ mod tests {
             );
             assert!(no_images(&event).is_some());
         }
+    }
+
+    #[test]
+    fn the_label_of_a_checkpoint_is_always_human_authored() {
+        let mut event = event(Target::Fallback {
+            at: Point { x: 1., y: 2. },
+            secure_field_check: SecureFieldCheck::Unavailable,
+        });
+        let checkpoint = demonstral_engine::Checkpoint {
+            label: Some("Price shown".into()),
+            window: event.action.window().cloned(),
+            image: Image::Captured(screenshot(4, 2)),
+        };
+        event.action = Action::Checkpoint(Box::new(checkpoint));
+        let value = |event: &Event, name| {
+            let facts = facts(event);
+            let fact = facts.into_iter().find(|fact| fact.name == name);
+            fact.unwrap().value
+        };
+        assert_eq!(value(&event, "Action"), "Checkpoint");
+        assert_eq!(value(&event, "App"), "Fixture");
+        assert_eq!(value(&event, "Label"), "“Price shown” (human-authored)");
+        assert!(value(&event, "Image").contains("at this moment"));
+        assert_eq!(no_images(&event), None);
+        let label = CapturedText::Label;
+        event.redact_text(label, Some("Total".into()));
+        assert_eq!(value(&event, "Label"), "“Total” (human-authored)");
+        event.redact_text(label, None);
+        assert_eq!(value(&event, "Label"), "Removed by you");
     }
 
     #[test]

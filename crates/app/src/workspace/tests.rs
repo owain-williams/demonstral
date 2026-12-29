@@ -395,7 +395,7 @@ fn renders_in_light_and_dark() {
     };
     let (interrupted, mut recording) = recorded("Book a dog park");
     let image = recording.save_image(b"png").unwrap();
-    let action = Action::Checkpoint { label: None };
+    let action = Action::Checkpoint(Box::default());
     recording.append(10, action, vec![image]).unwrap();
     let label = Label {
         text: "Approve **bold** <b>tag</b> with a label that is far too long to fit on one line \

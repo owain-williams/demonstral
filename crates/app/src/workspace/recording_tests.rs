@@ -20,7 +20,7 @@ use gpui_platform_apple::AppleTextSystem;
 use super::{tests::press, *};
 use crate::{
     assets::{BrandAssets, fonts},
-    system::fake::{FakeMac, services, window},
+    system::fake::{FakeMac, press_shortcut, services, window},
 };
 
 struct Test {
@@ -475,6 +475,7 @@ fn renders_the_panel_in_light_and_dark() {
         "suspended",
         "offer",
         "refused",
+        "no-shortcut",
         "failed",
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -490,7 +491,7 @@ fn renders_the_panel_in_light_and_dark() {
         let mut surroundings = Surroundings::SAFE;
         match state {
             // Those with the longest explanations.
-            "suspended" => surroundings.active = WindowOwnership::Unknown,
+            "suspended" | "no-shortcut" => surroundings.active = WindowOwnership::Unknown,
             "offer" => surroundings.active = WindowOwnership::Unselected,
             "refused" => surroundings.secure_input = true,
             _ => {}
@@ -509,6 +510,7 @@ fn renders_the_panel_in_light_and_dark() {
             cx.set_global(CurrentAppearance(WindowAppearance::Light));
             let mac = Arc::new(FakeMac::default());
             mac.state().surroundings = surroundings;
+            mac.state().is_shortcut_taken = state == "no-shortcut";
             mac.state().unselected = (state == "offer").then_some(2);
             let services = services(root.path(), mac);
             let windows = vec![scope.clone()];
@@ -1703,4 +1705,200 @@ fn a_closed_window_needs_resume_although_others_remain(cx: &mut TestAppContext) 
     test.wait(500);
     test.click("stop");
     assert_eq!(test.windows_used(), [("window", 2)]);
+}
+
+impl Test {
+    fn not_marked(&self) -> Option<SharedString> {
+        let recorder = self.recorder();
+        recorder.read_with(&self.main, |recorder, _| recorder.not_marked())
+    }
+
+    /// Returns whether the shortcut was heard.
+    fn shortcut(&self) -> bool {
+        let was_heard = press_shortcut();
+        self.main.run_until_parked();
+        was_heard
+    }
+}
+
+#[gpui::test]
+fn the_panel_marks_a_moment_with_the_window_in_use(cx: &mut TestAppContext) {
+    let mut test = Test::started_with_two(cx);
+    let mut panel = test.panel().unwrap();
+    test.wait(1000);
+    // The user goes from the window to the panel, whose own clicks are not recorded.
+    let at = test.now();
+    test.mac.click(at, Found::Elsewhere);
+    click(&mut panel, "checkpoint-field");
+    panel.simulate_input("Price {{shown}}");
+    test.wait(200);
+    press("enter", &mut panel);
+    test.wait(500);
+    assert_eq!(test.status().steps, 1);
+    let at = test.now();
+    test.mac.click(at, Found::Elsewhere);
+    // The label has been used, so the next one has none.
+    click(&mut panel, "checkpoint");
+    test.wait(500);
+    assert_eq!(test.status().steps, 2);
+    // There is no image of the other window yet.
+    test.mac.state().no_shot = Some(NoShot::SystemTooOld);
+    test.go_to(2);
+    click(&mut panel, "checkpoint");
+    test.wait(500);
+    test.click("stop");
+
+    let session = test.session();
+    let events = &session.journal.events;
+    assert!(events.is_sorted_by_key(|event| event.at_ms));
+    let actions = test.actions();
+    let [
+        Action::Checkpoint(first),
+        Action::Checkpoint(second),
+        Action::WindowChange(_),
+        Action::Checkpoint(third),
+    ] = &actions[..]
+    else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(first.label.as_deref(), Some("Price {{shown}}"));
+    assert_eq!(second.label, None);
+    for checkpoint in [first, second] {
+        let Image::Captured(image) = checkpoint.image else {
+            panic!("{checkpoint:?}");
+        };
+        assert_eq!(image.scope, Scope::Window(1));
+        assert_eq!(checkpoint.window.as_ref().unwrap().number, 1);
+    }
+    assert_eq!(third.window.as_ref().unwrap().number, 2);
+    let none = Image::Unavailable(NoImage::SystemTooOld);
+    assert_eq!(third.image, none);
+    assert!(session.journal.incomplete.is_empty());
+    let steps = session.workflow.steps();
+    assert_eq!(steps[0].authored().instruction, r"Price \{{shown}}");
+    assert_eq!(steps[1].authored().instruction, "Checkpoint");
+
+    // Its one image is shown in review.
+    test.click("step-0");
+    test.main.run_until_parked();
+    assert!(test.main.debug_bounds("image-after").is_some());
+    assert!(test.main.debug_bounds("no-image-before").is_some());
+}
+
+#[gpui::test]
+fn no_moment_can_be_marked_while_paused_or_suspended(cx: &mut TestAppContext) {
+    let mut test = Test::started(cx);
+    let mut panel = test.panel().unwrap();
+    test.wait(1000);
+    click(&mut panel, "checkpoint-field");
+    panel.simulate_input("Later");
+    let refuse = |test: &Test, panel: &mut VisualTestContext| {
+        assert!(panel.debug_bounds("checkpoint").is_none());
+        click(panel, "no-checkpoint");
+        click(panel, "checkpoint-field");
+        press("enter", panel);
+        assert!(test.not_marked().unwrap().contains("not added"));
+        test.wait(500);
+        assert_eq!(test.status().steps, 0);
+    };
+    click(&mut panel, "pause");
+    refuse(&test, &mut panel);
+    click(&mut panel, "resume");
+    assert_eq!(test.not_marked(), None);
+    test.surround(OUTSIDE);
+    refuse(&test, &mut panel);
+    test.surround(Surroundings::SAFE);
+
+    // It is suspended after the button was drawn.
+    test.suspend_unseen();
+    click(&mut panel, "checkpoint");
+    assert!(test.not_marked().is_some());
+    assert!(panel.debug_bounds("checkpoint").is_none());
+    click(&mut panel, "resume");
+    // The label is still there.
+    test.wait(1000);
+    click(&mut panel, "checkpoint");
+    test.wait(500);
+    test.click("stop");
+    let actions = test.actions();
+    let [Action::Checkpoint(checkpoint)] = &actions[..] else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(checkpoint.label.as_deref(), Some("Later"));
+}
+
+#[gpui::test]
+fn the_shortcut_pauses_and_resumes_like_the_buttons(cx: &mut TestAppContext) {
+    let mut test = Test::ready(cx);
+    assert!(!test.shortcut(), "only during a recording");
+    test.click("start");
+    test.wait(1200);
+    assert!(test.press(approve()));
+    test.wait(100);
+    assert!(test.shortcut());
+    let paused = SessionState::Paused(PauseReason::Manual);
+    assert_eq!(test.status().state, paused);
+    // Nothing is captured in the pause.
+    let shots = test.shots();
+    test.wait(2000);
+    assert_eq!(test.shots(), shots);
+    assert!(!test.press(approve()));
+    assert!(test.shortcut());
+    assert_eq!(test.status().state, SessionState::Recording);
+
+    // Resuming is refused for as long as the reason applies.
+    let secure = SuspendReason::SecureField;
+    test.surround(Surroundings {
+        focus: Focus::Secure,
+        ..Surroundings::SAFE
+    });
+    let suspended = SessionState::Paused(PauseReason::Suspended(secure));
+    assert!(test.shortcut());
+    assert_eq!(test.status().state, suspended);
+    let refusal = format!("Can't resume yet. {}", ui::suspend_reason(secure));
+    assert_eq!(test.explanation(), refusal);
+    test.surround(Surroundings::SAFE);
+    assert_eq!(test.status().state, suspended);
+    assert!(test.shortcut());
+    assert_eq!(test.status().state, SessionState::Recording);
+
+    // A press meant as Pause never resumes.
+    test.suspend_unseen();
+    assert!(test.shortcut());
+    assert_eq!(test.status().state, suspended);
+    test.shortcut();
+    // In another window, it prevents the automatic resume.
+    test.surround(OUTSIDE);
+    assert!(test.shortcut());
+    test.surround(Surroundings::SAFE);
+    assert_eq!(test.status().state, paused);
+
+    test.click("stop");
+    assert!(!test.shortcut());
+    let gaps = test.session().journal.gaps();
+    let reasons: Vec<_> = gaps.iter().map(|gap| gap.reason).collect();
+    let (manual, secure) = (PauseReason::Manual, PauseReason::Suspended(secure));
+    let outside = PauseReason::Suspended(SuspendReason::OutsideScope);
+    assert_eq!(reasons, [manual, secure, secure, outside, manual]);
+    let clicks = test.clicks();
+    assert_eq!(clicks.len(), 1);
+    assert_eq!(clicks[0].1.after, Image::Unavailable(NoImage::Paused));
+}
+
+#[gpui::test]
+fn without_the_shortcut_the_panel_says_so_and_still_works(cx: &mut TestAppContext) {
+    let mut test = Test::ready(cx);
+    test.mac.state().is_shortcut_taken = true;
+    test.click("start");
+    let mut panel = test.panel().unwrap();
+    assert!(panel.debug_bounds("no-shortcut").is_some());
+    assert!(test.main.debug_bounds("no-shortcut").is_some());
+    assert!(!test.shortcut());
+    click(&mut panel, "pause");
+    let paused = SessionState::Paused(PauseReason::Manual);
+    assert_eq!(test.status().state, paused);
+    click(&mut panel, "resume");
+    assert_eq!(test.status().state, SessionState::Recording);
+    click(&mut panel, "stop");
+    assert_eq!(test.session().summary.state, SessionState::Review);
 }

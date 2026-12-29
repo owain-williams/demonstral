@@ -137,6 +137,13 @@ Runs marked † used a temporary copy of the fixture that pressed its own button
 - **One visit:** it lasts while macOS reports the same element. An app that makes a new element for the same field would give a second step. Whether any does is unknown.
 - **Clicks:** focus that moves during a press, or within 500 ms of its release, counts as caused by the click. The 500 ms are an assumption.
 
+## The pause shortcut during a recording
+
+`PauseShortcut` in `crates/platform/src/shortcut.rs` uses `RegisterEventHotKey` from Carbon's Event Manager, declared by hand because the bindings in use do not have it. macOS calls back only for the registered combination, so this observes no other key, uses no event tap and needs no permission.
+
+- **Exclusive:** it is registered with `kEventHotKeyExclusive`. Otherwise registering would succeed even if another app had taken the combination for itself, and pausing would silently do nothing.
+- **Real Mac:** a small program that is not in the repository registered it, was refused a second time in the same process and in another one, received a hot key event that it sent to itself, and could register again after releasing it. **Nobody has pressed the keys yet**; see CK-07 to CK-13 in the checklist.
+
 ## Screenshots during a recording
 
 `Camera` in `crates/platform/src/screenshot.rs` takes them, `crates/app/src/sampling.rs` decides when, and `crates/engine/src/frames.rs` decides which are evidence. The camera ran on a real Mac through the probe (18, 19). **A whole recording with screenshots has not**, because that needs Accessibility and Input Monitoring; see SS-01 to SS-10 in the checklist.

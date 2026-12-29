@@ -54,6 +54,8 @@ pub enum NoImage {
     Paused,
     /// Recording stopped first.
     Stopped,
+    /// There is no image from before a checkpoint, only one of that moment.
+    Checkpoint,
 }
 
 /// Completes "There is no image, because …".
@@ -68,6 +70,7 @@ impl fmt::Display for NoImage {
             Self::NextInteraction => "the window was used again first",
             Self::Paused => "recording paused or was suspended first",
             Self::Stopped => "recording stopped first",
+            Self::Checkpoint => "a checkpoint has only one image, of that moment",
         })
     }
 }
