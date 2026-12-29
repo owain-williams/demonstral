@@ -504,13 +504,18 @@ impl Review {
     /// The user chooses a step, which ends playing.
     fn select(&mut self, id: StepId, cx: &mut Context<Self>) {
         self.timeline.pause();
+        let is_other = self.editor.as_ref().is_none_or(|editor| editor.step != id);
         if self.show_step(id, cx) {
+            if is_other {
+                self.details_scroll.set_offset(point(px(0.), px(0.)));
+            }
             self.go_to_selected();
             cx.notify();
         }
     }
 
-    /// Returns whether the step is shown now.
+    /// Returns whether the step is shown now. Leaves the details where they are: in a small window
+    /// they scroll together with the timeline, which can be what is in use.
     fn show_step(&mut self, id: StepId, cx: &mut Context<Self>) -> bool {
         if self.editor.as_ref().is_some_and(|editor| editor.step == id) {
             return true;
@@ -528,9 +533,7 @@ impl Review {
         self.text_edit = None;
         self.edit_fields_of(id, cx);
         self.scroll_list_to(index);
-        for scroll in [&self.evidence_scroll, &self.details_scroll] {
-            scroll.set_offset(point(px(0.), px(0.)));
-        }
+        self.evidence_scroll.set_offset(point(px(0.), px(0.)));
         self.load_pictures(cx);
         cx.notify();
         true

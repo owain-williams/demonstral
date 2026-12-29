@@ -4,7 +4,7 @@ use demonstral_engine::{
     Incomplete, IncompleteCause, ItemKind, PauseReason, SuspendReason, WindowUsed,
 };
 use demonstral_model::StepId;
-use gpui::{Bounds as Place, Point as At};
+use gpui::{Bounds as Place, Point as At, ScrollDelta, ScrollEvent};
 
 use super::*;
 use crate::review::{Review, TICK};
@@ -485,4 +485,71 @@ fn hiding_the_timeline_moves_only_if_the_system_allows_motion(cx: &mut TestAppCo
     click("toggle-timeline", cx);
     assert!(!is_shown("timeline-body", cx));
     assert_eq!(panes(cx), closed);
+}
+
+#[gpui::test]
+fn a_click_within_missed_input_is_shown_from_when_it_happened(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(|recording| {
+        checkpoint(recording, 10_000);
+        checkpoint(recording, 40_000);
+        recording
+            .mark_incomplete(Incomplete {
+                start_ms: 38_000,
+                end_ms: 45_000,
+                cause: IncompleteCause::CheckFailed,
+            })
+            .unwrap();
+    });
+    let steps = ids(&fixture);
+    let (workspace, cx) = fixture.open(cx);
+    let review = review(&workspace, cx);
+    for (seconds, step) in [(39., 0), (43., 1)] {
+        click_at(seconds, false, cx);
+        assert_eq!(selected(&review, cx), Some(steps[step]), "{seconds}");
+        assert!(moment(&review, cx).contains("Interactions may be missing"));
+    }
+}
+
+#[gpui::test]
+fn a_small_window_stays_at_the_timeline_while_the_step_changes(cx: &mut TestAppContext) {
+    let fixture = Fixture::three_clicks();
+    let steps = ids(&fixture);
+    let (workspace, cx) = fixture.open(cx);
+    let review = review(&workspace, cx);
+    cx.simulate_resize(size(px(600.), px(500.)));
+    cx.run_until_parked();
+    let top = |cx: &mut VisualTestContext| cx.debug_bounds("timeline-track").unwrap().top();
+    let down = top(cx) - px(300.);
+    assert!(down > px(100.), "it is further down the page");
+    cx.simulate_event(ScrollEvent {
+        position: gpui::point(px(300.), px(300.)),
+        delta: ScrollDelta::Pixels(gpui::point(px(0.), -down)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+
+    let start = place(1. / 60., true, cx);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let near = |a: Pixels, b: Pixels| (a - b).abs() < px(1.);
+    let before = top(cx);
+    for (seconds, step) in [(2.5, 1), (10., 2), (1.5, 0)] {
+        let at = place(seconds / 60., true, cx);
+        cx.simulate_mouse_move(at, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(selected(&review, cx), Some(steps[step]));
+        let now = top(cx);
+        assert!(near(now, before), "{seconds}: {before:?} to {now:?}");
+    }
+    cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::default());
+
+    press("space", cx);
+    let shown = play_for(&review, Duration::from_secs(1), cx);
+    assert_eq!(shown, [Some(steps[0]), Some(steps[1])]);
+    let now = top(cx);
+    assert!(
+        near(now, before),
+        "{before:?} to {now:?}, {}",
+        moment(&review, cx)
+    );
 }

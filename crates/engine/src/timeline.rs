@@ -164,12 +164,20 @@ impl Timeline {
         Some(self.start_of(self.items.iter().position(is_it)?))
     }
 
+    /// Whether an item begins after a position. Of those that start just then, the ones that come
+    /// after the one it is about. An item can also begin within the stretch it is about.
+    fn is_later(&self, index: usize, than: Position) -> bool {
+        let start_ms = self.items[index].start_ms;
+        let follows = |item: usize| self.items[item].start_ms == start_ms && index > item;
+        start_ms > than.ms || (start_ms == than.ms && than.item.is_none_or(follows))
+    }
+
     /// The last event that had begun by then.
     pub fn event_at(&self, position: Position) -> Option<EventId> {
-        self.items[..=position.item?]
-            .iter()
-            .rev()
-            .find_map(|item| match item.kind {
+        let items = self.items.iter().enumerate().rev();
+        items
+            .filter(|(index, _)| !self.is_later(*index, position))
+            .find_map(|(_, item)| match item.kind {
                 ItemKind::Event(id) => Some(id),
                 _ => None,
             })
@@ -184,21 +192,19 @@ impl Timeline {
 
     /// The start of the next item, or the end.
     pub fn next(&self, from: Position) -> Position {
-        let next = from.item.map_or(0, |item| item + 1);
-        if next < self.items.len() {
-            self.start_of(next)
-        } else {
-            self.end()
-        }
+        let next = (0..self.items.len()).find(|index| self.is_later(*index, from));
+        next.map_or_else(|| self.end(), |next| self.start_of(next))
     }
 
-    /// The start of the item it is in or after, or of the one before that.
+    /// The start of the last item that began before the position.
     pub fn previous(&self, from: Position) -> Position {
-        match from.item {
-            Some(item) if self.items[item].start_ms < from.ms => self.start_of(item),
-            Some(item) if item > 0 => self.start_of(item - 1),
-            _ => Position::default(),
-        }
+        let is_earlier = |index: &usize| {
+            let start_ms = self.items[*index].start_ms;
+            let is_before_item = from.item.is_some_and(|item| *index < item);
+            start_ms < from.ms || (start_ms == from.ms && is_before_item)
+        };
+        let previous = (0..self.items.len()).rev().find(is_earlier);
+        previous.map_or_else(Position::default, |previous| self.start_of(previous))
     }
 
     pub fn end(&self) -> Position {
@@ -210,10 +216,8 @@ impl Timeline {
     /// budget. With `skips_quiet`, going from soon after the start of an idle stretch or a pause
     /// to its end takes nothing.
     pub fn play(&self, from: Position, budget: f64, skips_quiet: bool) -> (Position, f64) {
-        let next = self.items.iter().enumerate().position(|(index, item)| {
-            let is_later = from.item.is_none_or(|shown| index > shown);
-            item.is_event() && (item.start_ms > from.ms || (item.start_ms == from.ms && is_later))
-        });
+        let next = (0..self.items.len())
+            .find(|index| self.items[*index].is_event() && self.is_later(*index, from));
         let stop = next.map_or(self.end_ms, |next| self.items[next].start_ms);
         let (mut ms, mut left) = (from.ms, budget);
         let quiet = || {
@@ -245,8 +249,9 @@ impl Timeline {
     /// Whether playing from there would show nothing more.
     pub fn is_over(&self, position: Position) -> bool {
         // Several events can be at the very end.
-        let later = position.item.map_or(0, |item| item + 1);
-        position.ms >= self.end_ms && !self.items[later..].iter().any(Item::is_event)
+        let is_later =
+            |index: usize| self.items[index].is_event() && self.is_later(index, position);
+        position.ms >= self.end_ms && !(0..self.items.len()).any(is_later)
     }
 }
 
@@ -412,6 +417,30 @@ mod tests {
         assert_eq!(timeline.previous(position), Position::default());
         // From inside an item, first to its start.
         assert_eq!(timeline.previous(timeline.at(5000)), timeline.start_of(2));
+    }
+
+    #[test]
+    fn an_event_inside_a_stretch_counts_from_when_it_began() {
+        let missed = Incomplete {
+            start_ms: 3000,
+            end_ms: 9000,
+            cause: IncompleteCause::CheckFailed,
+        };
+        let events = [event(1, 1000), event(2, 5000)];
+        let timeline = Timeline::new(&[], &events, &[missed]);
+        let within = |ms| Position { ms, item: Some(1) };
+        let shown = |ms| timeline.event_at(within(ms)).map(|id| id.0);
+        assert_eq!([4999, 5000, 8000].map(shown), [Some(1), Some(2), Some(2)]);
+        // Going on from there never goes back, and the other way misses nothing.
+        assert_eq!(timeline.next(within(4000)), timeline.start_of(2));
+        assert_eq!(timeline.next(within(8000)), timeline.end());
+        assert_eq!(timeline.previous(within(8000)), timeline.start_of(2));
+        assert_eq!(
+            timeline.previous(timeline.start_of(2)),
+            timeline.start_of(1)
+        );
+        assert!(timeline.is_over(within(9000)) && !timeline.is_over(within(8000)));
+        assert_eq!(timeline.play(within(8000), 100., false).0.ms, 8100);
     }
 
     /// The order of events, and the time it takes to play everything.

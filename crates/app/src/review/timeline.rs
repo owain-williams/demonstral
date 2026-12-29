@@ -707,10 +707,11 @@ impl Review {
             .border_1()
             .border_color(colors.border)
             .rounded(px(TOKENS.radius.panel))
-            .child(self.playback_controls(is_open, cx))
-            .child(readout);
+            .child(self.playback_controls(is_open, cx));
+        // The readout is last, because it can need more lines for one step than for another, and
+        // the track must not move while it is used.
         if matches!(timeline.panel, Panel::Closed) {
-            return panel;
+            return panel.child(readout);
         }
         // All seven kinds need about 900 points.
         let legend_lines = (px(900.) / inner.max(px(1.))).ceil().max(1.);
@@ -727,14 +728,15 @@ impl Review {
             .child(self.legend(&there, cx));
         if timeline.toggled == 0 {
             // It was there from the start.
-            return panel.child(body);
+            return panel.child(body).child(readout);
         }
         let motion = Animation::new(theme::panel_motion()).with_easing(ease_out_quint());
-        panel.child(body.with_animation(
+        let body = body.with_animation(
             ("timeline-motion", timeline.toggled),
             motion,
             move |body, done| body.h(height * if is_open { done } else { 1. - done }),
-        ))
+        );
+        panel.child(body).child(readout)
     }
 
     fn playback_controls(&self, is_open: bool, cx: &Context<Self>) -> Div {
@@ -821,7 +823,14 @@ impl Review {
             .items_center()
             .gap_x(px(16.))
             .gap_y(px(4.))
-            .child(redaction::small(play).self_center())
+            .child(
+                // As wide for either label, so that starting to play moves nothing.
+                redaction::small(play)
+                    .self_center()
+                    .w(px(72.))
+                    .flex()
+                    .justify_center(),
+            )
             .child(speeds)
             .child(skip)
             .child(
@@ -959,7 +968,7 @@ impl Review {
                 }
                 ItemKind::Event(_) | ItemKind::Incomplete(_) => return None,
             };
-            // The legend and the line above say what the others are.
+            // The legend and the line below say what the others are.
             (width * share >= room).then(|| {
                 div()
                     .absolute()
