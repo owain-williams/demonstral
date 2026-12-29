@@ -381,6 +381,10 @@ Demonstral's text fields do not support copy or paste, because the app never rea
 
 GPUI is pinned to exactly 0.3.0, because it is pre-1.0 and changes between releases. Its `runtime_shaders` feature is on: shaders compile when the app launches, which removes the need for full Xcode at build time.
 
+## Pilots
+
+[`docs/pilots`](docs/pilots/README.md) has what a person needs to try out whether an AI agent understands a bundle, and understands it better than the screenshots alone: three scenarios with their keys, two fixed prompts, a scoring sheet and a sample bundle made from synthetic data. **No pilot has been run yet.**
+
 What a person has and has not tried on a real Mac is recorded in [`docs/real-mac-checklist.md`](docs/real-mac-checklist.md).
 
 The fonts in `brand/typography` are under the SIL Open Font License. Their notices are copied into the app at `Contents/Resources/Licences`.

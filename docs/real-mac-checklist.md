@@ -366,6 +366,17 @@ Follow [Watch the app for connections](local-only.md#watch-the-app-for-connectio
 | BL-01 | After recording Fixture Controls for at least 30 minutes with long breaks, the timeline follows the arrow keys and the pointer without a noticeable delay | not yet verified | | | | |
 | BL-02 | During that recording, clicking, dragging and scrolling in other apps feel the same as without Demonstral | not yet verified | | | | |
 
+## Pilot kit
+
+Follow [`pilots/README.md`](pilots/README.md). These items are about whether its instructions can be carried out as written. What an agent makes of the bundles goes on the scoring sheets.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| PK-01 | Scenario 1 can be recorded in a private browser window, reviewed and exported as written, and the export passes the privacy review | not yet verified | | | | |
+| PK-02 | The same for scenario 2. Calculator cannot be chosen once it is blocked, switching to it suspends, and nothing of it is in the bundle | not yet verified | | | | |
+| PK-03 | The same for scenario 3. The bundle has the approval gate before the placeholder step, and nothing of the sensitive page | not yet verified | | | | |
+| PK-04 | The screenshots-only set of each export has as many images as its manifest counts, and nothing else | not yet verified | | | | |
+
 ## Fixture app
 
 Build and launch with `./scripts/fixture`. The controls are described in [`fixture/README.md`](../fixture/README.md).

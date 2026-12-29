@@ -2288,3 +2288,6 @@ fn annotations_stay_in_place_on_an_image_that_is_redacted_later() {
 
 #[path = "format_tests.rs"]
 mod formats;
+
+#[path = "sample_tests.rs"]
+mod sample;
