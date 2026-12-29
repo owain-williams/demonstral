@@ -6,12 +6,14 @@ use demonstral_engine::{Incomplete, Interruption, SessionState};
 use demonstral_platform::AppWindow;
 use demonstral_storage::{Error, LiveRecording, MissingAsset, Session, SessionId};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, PromptButton,
-    PromptLevel, Stateful, Task, Window, div, prelude::*, px, text,
+    AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight,
+    PromptButton, PromptLevel, Role, ScrollHandle, Stateful, Task, Window, div, prelude::*, px,
+    text,
 };
 
 use crate::{
     review::{Review, Saving},
+    scrolling::{self, follow, region},
     setup::{Setup, Started},
     system::Services,
     theme::{self, TOKENS},
@@ -48,6 +50,12 @@ pub struct SessionView {
     content: Content,
     /// Whether what is incomplete about the recording is explained, or only named.
     explains_problems: bool,
+    details_focus: FocusHandle,
+    details_scroll: ScrollHandle,
+    export_focus: FocusHandle,
+    back_focus: FocusHandle,
+    /// What the screen around this scrolls with, unless this fills it.
+    scroll: ScrollHandle,
     /// Present while leaving waits for edits to be saved.
     leaving: Option<Task<()>>,
     _load: Task<()>,
@@ -56,20 +64,39 @@ pub struct SessionView {
 impl EventEmitter<SessionViewEvent> for SessionView {}
 
 impl SessionView {
-    pub fn new(services: Services, id: SessionId, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        services: Services,
+        id: SessionId,
+        scroll: ScrollHandle,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let store = services.store.clone();
         let load = cx.background_spawn(async move { store.open(id) });
         Self {
             content: Content::Loading,
             explains_problems: false,
+            details_focus: cx.focus_handle().tab_stop(true),
+            details_scroll: ScrollHandle::new(),
+            export_focus: cx.focus_handle().tab_stop(true),
+            back_focus: cx.focus_handle().tab_stop(true),
+            scroll,
             leaving: None,
-            _load: cx.spawn(async move |this, cx| {
+            _load: cx.spawn_in(window, async move |this, cx| {
                 let session = load.await;
-                this.update(cx, |this, cx| {
+                this.update_in(cx, |this, window, cx| {
                     this.content = match session {
-                        Ok(session) => Self::opened_session(services, session, cx),
+                        Ok(session) => this.opened_session(services, session, cx),
                         Err(error) => Content::Unreadable(error),
                     };
+                    // The steps are what a review starts with, unless the user has gone on already.
+                    if let Content::Review(review) = &this.content
+                        && !review.read(cx).session().workflow.steps().is_empty()
+                        && this.back_focus.is_focused(window)
+                    {
+                        let steps = review.read(cx).list_focus().clone();
+                        window.focus(&steps, cx);
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -77,7 +104,17 @@ impl SessionView {
         }
     }
 
-    fn opened_session(services: Services, session: Session, cx: &mut Context<Self>) -> Content {
+    /// Where the focus is until the session is there.
+    pub fn back_focus(&self) -> &FocusHandle {
+        &self.back_focus
+    }
+
+    fn opened_session(
+        &self,
+        services: Services,
+        session: Session,
+        cx: &mut Context<Self>,
+    ) -> Content {
         let state = session.summary.state;
         if !matches!(state, SessionState::Draft | SessionState::Ready) {
             let review = cx.new(|cx| Review::new(services, session, cx));
@@ -86,7 +123,8 @@ impl SessionView {
             return Content::Review(review);
         }
         let is_ready = state == SessionState::Ready;
-        let setup = cx.new(|cx| Setup::new(services, session.id, is_ready, cx));
+        let setup =
+            cx.new(|cx| Setup::new(services, session.id, is_ready, self.scroll.clone(), cx));
         // The state is shown above it.
         cx.observe(&setup, |_, _, cx| cx.notify()).detach();
         let name = session.summary.name.clone();
@@ -204,14 +242,19 @@ impl SessionView {
     }
 
     fn back(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        ui::secondary_button(
+        let button = ui::secondary_button(
             "back",
             "Back to library",
             cx,
             cx.listener(|this, _, window, cx| this.close(Next::Library, window, cx)),
         )
         .aria_keyshortcuts("Escape")
-        .debug_selector(|| "back".into())
+        // VoiceOver does not say the shortcut itself.
+        .aria_description("Escape")
+        .track_focus(&self.back_focus)
+        .debug_selector(|| "back".into());
+        let scroll = (!self.is_review()).then_some(&self.scroll);
+        follow("back-part", scroll, button)
     }
 
     /// The state, and when and how large the session was last saved.
@@ -313,7 +356,7 @@ impl SessionView {
                         ),
                     ),
             )
-            .children(Self::export_button(review, cx));
+            .children(self.export_button(review, cx));
         let not_saved = match saving {
             Saving::Failed(error) => Some(
                 div()
@@ -344,7 +387,7 @@ impl SessionView {
             .flex_col()
             .gap(px(12.))
             .child(header)
-            .children(not_saved)
+            .children(not_saved.map(|notice| region("not-saved-region", notice)))
             .children(self.problems(session, cx))
             .child(div().flex_1().min_h_0().child(review.clone()))
             .into_any_element()
@@ -352,7 +395,7 @@ impl SessionView {
 
     /// Opens the export screen, which says what remains to be done. There is none for a recording
     /// without steps.
-    fn export_button(review: &Entity<Review>, cx: &Context<Self>) -> Option<Stateful<Div>> {
+    fn export_button(&self, review: &Entity<Review>, cx: &Context<Self>) -> Option<Stateful<Div>> {
         const LABEL: &str = "Export…";
         let state = review.read(cx);
         if state.is_export_open() || state.session().workflow.steps().is_empty() {
@@ -360,14 +403,17 @@ impl SessionView {
         }
         if !state.can_open_export() {
             // The screen below says what to do about the marked areas first.
-            return Some(ui::unavailable_button("export", LABEL, cx));
+            let button = ui::unavailable_button("export", LABEL, cx);
+            return Some(button.track_focus(&ui::passed_by(&self.export_focus)));
         }
         let review = review.clone();
         let open = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
             review.update(cx, |review, cx| review.open_export(window, cx));
         };
         Some(
-            ui::secondary_button("export", LABEL, cx, open).debug_selector(|| "open-export".into()),
+            ui::secondary_button("export", LABEL, cx, open)
+                .track_focus(&ui::reached(&self.export_focus))
+                .debug_selector(|| "open-export".into()),
         )
     }
 
@@ -407,23 +453,32 @@ impl SessionView {
                 .aria_expanded(is_open)
                 .debug_selector(|| "explain".into()),
             );
-        let details = is_open.then(|| {
-            div()
-                .id("problem-details")
-                .max_h(px(240.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .children(
-                    problems
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (lead, message))| {
-                            ui::notice(("problem", index), lead, message, cx).flex_none()
-                        }),
-                )
-        });
+        let details =
+            is_open.then(|| {
+                let ring = ui::inner_focus_ring(cx);
+                let details =
+                    div()
+                        .id("problem-details")
+                        .role(Role::Group)
+                        .aria_label("What is incomplete")
+                        .debug_selector(|| "problem-details".into())
+                        .track_focus(&self.details_focus)
+                        .focus_visible(move |style| style.shadow(ring))
+                        .max_h(px(240.))
+                        .p(px(8.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.details_scroll)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .children(problems.into_iter().enumerate().map(
+                            |(index, (lead, message))| {
+                                ui::notice(("problem", index), lead, message, cx).flex_none()
+                            },
+                        ));
+                // It can be longer than there is room for.
+                scrolling::with_keys(details, &self.details_scroll)
+            });
         Some(
             div()
                 .flex_none()

@@ -9,6 +9,7 @@ mod recorder;
 mod review;
 mod sampling;
 mod scope;
+mod scrolling;
 mod session_view;
 mod setup;
 mod system;
@@ -90,6 +91,8 @@ fn main() {
 }
 
 fn bind_keys(cx: &mut App) {
+    // First, so that every other binding for the same key comes before these.
+    cx.bind_keys(scrolling::key_bindings());
     cx.bind_keys(workspace::key_bindings());
     cx.bind_keys(text_input::key_bindings());
     cx.bind_keys(new_demonstration::key_bindings());

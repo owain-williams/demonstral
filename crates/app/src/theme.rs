@@ -162,4 +162,109 @@ mod tests {
             "dark uses Ink"
         );
     }
+
+    /// As WCAG 2 defines it.
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let light = |color: Rgba| {
+            let [r, g, b] = [color.r, color.g, color.b].map(|part| {
+                if part <= 0.04045 {
+                    part / 12.92
+                } else {
+                    ((part + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Every pair that the app uses, in each appearance. All text counts as body text, although
+    /// some of it is large. `docs/accessibility.md` records the results, and this keeps them true.
+    #[test]
+    fn text_states_and_focus_can_be_told_from_what_is_behind_them() {
+        const TEXT: f32 = 4.5;
+        const SHAPE: f32 = 3.;
+        let results = include_str!("../../../docs/accessibility.md");
+        let status = status_colors();
+        for (appearance, colors) in [("Light", &TOKENS.color.light), ("Dark", &TOKENS.color.dark)] {
+            let (background, surface) = (colors.background, colors.surface);
+            let selected = colors.selected_background;
+            let link_mark = if appearance == "Dark" {
+                colors.primary
+            } else {
+                status.warning
+            };
+            let pairs = [
+                (
+                    "Text on the background",
+                    colors.foreground,
+                    background,
+                    TEXT,
+                ),
+                ("Text on a surface", colors.foreground, surface, TEXT),
+                ("Text on a selection", colors.foreground, selected, TEXT),
+                (
+                    "Quiet text on the background",
+                    colors.muted,
+                    background,
+                    TEXT,
+                ),
+                ("Quiet text on a surface", colors.muted, surface, TEXT),
+                ("Quiet text on a selection", colors.muted, selected, TEXT),
+                ("Selected window", colors.link, background, TEXT),
+                (
+                    "Main button, Recording",
+                    colors.primary_foreground,
+                    colors.primary,
+                    TEXT,
+                ),
+                ("Label on an image", background, colors.link, TEXT),
+                ("Reviewed, Done", on_status(), status.reviewed, TEXT),
+                ("Needs review, To do", on_status(), status.warning, TEXT),
+                (
+                    "Excluded, Paused, Suspended",
+                    on_status(),
+                    status.draft,
+                    TEXT,
+                ),
+                (
+                    "Focus ring on the background",
+                    colors.link,
+                    background,
+                    SHAPE,
+                ),
+                ("Focus ring on a surface", colors.link, surface, SHAPE),
+                ("Focus ring on a selection", colors.link, selected, SHAPE),
+                (
+                    "Edge of a control on the background",
+                    colors.muted,
+                    background,
+                    SHAPE,
+                ),
+                (
+                    "Edge of a control on a surface",
+                    colors.muted,
+                    surface,
+                    SHAPE,
+                ),
+                ("Warning mark on the timeline", link_mark, surface, SHAPE),
+                (
+                    "Warning mark on the timeline with the focus",
+                    link_mark,
+                    selected,
+                    SHAPE,
+                ),
+            ];
+            for (name, front, back, needed) in pairs {
+                let ratio = contrast(front, back);
+                assert!(ratio >= needed, "{appearance}, {name}: {ratio}");
+                let row = format!("| {appearance} | {name} | {ratio:.2} | {needed} |");
+                assert!(
+                    results.contains(&row),
+                    "not in docs/accessibility.md: {row}"
+                );
+            }
+        }
+    }
 }

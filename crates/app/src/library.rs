@@ -4,11 +4,12 @@ use demonstral_engine::{SessionAction, SessionState};
 use demonstral_platform::{CaptureSupport, capture_support};
 use demonstral_storage::{Result, SessionEntry, SessionId, SessionStore};
 use gpui::{
-    AnyElement, Context, EventEmitter, FontWeight, PromptButton, PromptLevel, Role, SharedString,
-    Task, Window, div, prelude::*, px, text,
+    AnyElement, Context, EventEmitter, FocusHandle, FontWeight, PromptButton, PromptLevel, Role,
+    ScrollHandle, SharedString, Task, Window, div, prelude::*, px, text,
 };
 
 use crate::{
+    scrolling::follow,
     theme::{self, TOKENS},
     ui,
 };
@@ -71,6 +72,12 @@ pub struct Library {
     /// `None` until the first load finishes.
     sessions: Option<Result<Vec<SessionEntry>>>,
     delete_problem: Option<SharedString>,
+    /// What the screen around this scrolls with.
+    scroll: ScrollHandle,
+    new_focus: FocusHandle,
+    /// The session the user comes back from, and the button that opens it again.
+    returning: Option<SessionId>,
+    open_focus: FocusHandle,
     /// Replacing this cancels an earlier load.
     _load: Task<()>,
 }
@@ -78,28 +85,54 @@ pub struct Library {
 impl EventEmitter<LibraryEvent> for Library {}
 
 impl Library {
-    pub fn new(store: SessionStore, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: SessionStore,
+        returning: Option<SessionId>,
+        scroll: ScrollHandle,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut library = Self {
             store,
             sessions: None,
             delete_problem: None,
+            scroll,
+            new_focus: cx.focus_handle().tab_stop(true),
+            returning,
+            open_focus: cx.focus_handle().tab_stop(true),
             _load: Task::ready(()),
         };
-        library.reload(cx);
+        library.reload(window, cx);
         library
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    /// Where the focus is until the sessions are there.
+    pub fn new_focus(&self) -> &FocusHandle {
+        &self.new_focus
+    }
+
+    fn reload(&mut self, window: &Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
         let load = cx.background_spawn(async move { load(&store) });
-        self._load = cx.spawn(async move |this, cx| {
+        self._load = cx.spawn_in(window, async move |this, cx| {
             let sessions = load.await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
+                let is_first = this.sessions.is_none();
                 this.sessions = Some(sessions);
+                // Unless the user has gone on already.
+                if is_first && this.can_return() && this.new_focus.is_focused(window) {
+                    window.focus(&this.open_focus, cx);
+                }
                 cx.notify();
             })
             .ok();
         });
+    }
+
+    fn can_return(&self) -> bool {
+        let sessions = self.sessions.iter().flatten().flatten();
+        let mut found = sessions.filter(|entry| Some(entry.id) == self.returning);
+        found.any(|entry| entry.summary.is_ok())
     }
 
     fn confirm_delete(
@@ -122,14 +155,14 @@ impl Library {
             cx,
         );
         let store = self.store.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(DELETE) {
                 return;
             }
             let deleted = cx.background_spawn(async move { store.delete(id) }).await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.delete_problem = deleted.err().map(|error| error.to_string().into());
-                this.reload(cx);
+                this.reload(window, cx);
                 cx.notify();
             })
             .ok();
@@ -164,7 +197,7 @@ impl Library {
             ui::format_size(entry.size)
         );
 
-        div()
+        let row = div()
             .id(("session", index))
             .role(Role::ListItem)
             .aria_label(name.clone())
@@ -216,6 +249,9 @@ impl Library {
                         cx.listener(move |_, _, _, cx| cx.emit(LibraryEvent::Open(id))),
                     )
                     .aria_label(format!("Open {name}"))
+                    .when(self.returning == Some(id), |button| {
+                        button.track_focus(&self.open_focus)
+                    })
                     .debug_selector(move || format!("open-{index}")),
                 )
             })
@@ -231,8 +267,8 @@ impl Library {
                 )
                 .aria_label(format!("Delete {title}"))
                 .debug_selector(move || format!("delete-{index}")),
-            )
-            .into_any_element()
+            );
+        follow(("session-part", index), Some(&self.scroll), row).into_any_element()
     }
 
     fn empty_state(&self, cx: &Context<Self>) -> AnyElement {
@@ -332,7 +368,9 @@ impl Render for Library {
                     .justify_between()
                     .gap(px(16.))
                     .child(ui::heading("title", 1, "Library"))
-                    .child(
+                    .child(follow(
+                        "new-part",
+                        Some(&self.scroll),
                         ui::primary_button(
                             "new",
                             "New demonstration",
@@ -340,8 +378,11 @@ impl Render for Library {
                             cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::New)),
                         )
                         .aria_keyshortcuts("Command+N")
+                        // VoiceOver does not say the shortcut itself.
+                        .aria_description("Command-N")
+                        .track_focus(&self.new_focus)
                         .debug_selector(|| "new".into()),
-                    ),
+                    )),
             )
             .children(
                 self.delete_problem

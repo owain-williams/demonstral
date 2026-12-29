@@ -11,10 +11,10 @@ use demonstral_engine::{
 use demonstral_model::{EventId, StepId};
 use demonstral_storage::Session;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, BorderStyle, Bounds, Context, Div, FocusHandle,
-    Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point,
-    Rgba, Role, Stateful, Task, Toggled, Window, actions, canvas, div, ease_out_quint, fill,
-    pattern_slash, point, prelude::*, px, quad, relative, size, text,
+    AccessibleAction, Animation, AnimationExt, AnyElement, App, BorderStyle, Bounds, Context, Div,
+    FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent, PathBuilder,
+    Pixels, Point, Rgba, Role, Stateful, Task, Toggled, Window, actions, canvas, div,
+    ease_out_quint, fill, pattern_slash, point, prelude::*, px, quad, relative, size, text,
 };
 
 use super::{Field, Review, checkbox, evidence, mono, redaction};
@@ -996,7 +996,7 @@ impl Review {
             |this, _, _| this.timeline.is_scrubbing = false,
             cx,
         );
-        let link = colors.link;
+        let ring = ui::inner_focus_ring(cx);
         div()
             .id("timeline-track")
             .role(Role::Slider)
@@ -1008,16 +1008,23 @@ impl Review {
             .aria_numeric_value(timeline.position.ms as f64 / 1000.)
             .aria_min_numeric_value(0.)
             .aria_max_numeric_value(timeline.recorded.end_ms() as f64 / 1000.)
+            // What VoiceOver does to a slider. As with the arrow keys, that is one recorded item.
+            .on_a11y_action(AccessibleAction::Increment, {
+                let this = cx.entity();
+                move |_, _, cx| this.update(cx, |this, cx| this.move_by(Timeline::next, cx))
+            })
+            .on_a11y_action(AccessibleAction::Decrement, {
+                let this = cx.entity();
+                move |_, _, cx| this.update(cx, |this, cx| this.move_by(Timeline::previous, cx))
+            })
             .debug_selector(|| "timeline-track".into())
             .key_context("Timeline")
             .track_focus(&timeline.track_focus)
             .h(TRACK)
-            .px(MARGIN - px(2.))
-            // Always there, so that focus moves nothing.
-            .border_x_2()
-            .border_color(gpui::transparent_black())
+            .px(MARGIN)
             .rounded(px(TOKENS.radius.control))
-            .focus(move |style| style.border_color(link).bg(colors.selected_background))
+            // Inside, because what is around it cuts off the rest.
+            .focus(move |style| style.shadow(ring).bg(colors.selected_background))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,

@@ -3,10 +3,10 @@
 use demonstral_storage::{Error, SessionId, SessionStore};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding,
-    SharedString, Window, actions, div, prelude::*, px, text,
+    ScrollHandle, SharedString, Window, actions, div, prelude::*, px, text,
 };
 
-use crate::{text_input::TextInput, theme, ui};
+use crate::{scrolling::follow, text_input::TextInput, theme, ui};
 
 actions!(new_demonstration, [Submit]);
 
@@ -32,18 +32,21 @@ pub struct NewDemonstration {
     goal: Entity<TextInput>,
     problem: Option<SharedString>,
     is_saving: bool,
+    /// What the screen around this scrolls with.
+    scroll: ScrollHandle,
 }
 
 impl EventEmitter<NewDemonstrationEvent> for NewDemonstration {}
 
 impl NewDemonstration {
-    pub fn new(store: SessionStore, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: SessionStore, scroll: ScrollHandle, cx: &mut Context<Self>) -> Self {
         Self {
             store,
             name: cx.new(|cx| TextInput::new("Name", cx)),
             goal: cx.new(|cx| TextInput::new("Goal (optional)", cx)),
             problem: None,
             is_saving: false,
+            scroll,
         }
     }
 
@@ -90,7 +93,7 @@ impl Render for NewDemonstration {
                      label: &'static str,
                      hint: &'static str,
                      input: &Entity<TextInput>| {
-            div()
+            let field = div()
                 .id(id)
                 .flex()
                 .flex_col()
@@ -105,7 +108,8 @@ impl Render for NewDemonstration {
                     div()
                         .text_color(colors.muted)
                         .child(text!(id = "hint", hint)),
-                )
+                );
+            follow((id, 1_usize), Some(&self.scroll), field)
         };
 
         div()
@@ -133,7 +137,9 @@ impl Render for NewDemonstration {
                     .clone()
                     .map(|problem| ui::notice("problem", "Not created", problem, cx)),
             )
-            .child(
+            .child(follow(
+                "buttons",
+                Some(&self.scroll),
                 div()
                     .flex()
                     .gap(px(12.))
@@ -152,6 +158,6 @@ impl Render for NewDemonstration {
                         cx,
                         cx.listener(|_, _, _, cx| cx.emit(NewDemonstrationEvent::Cancelled)),
                     )),
-            )
+            ))
     }
 }

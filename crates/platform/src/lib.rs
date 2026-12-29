@@ -3,7 +3,7 @@
 //! Clicks, scrolls and drags are observed only by an [`Observer`], and pixels are read only by a [`Camera`]. The
 //! app creates both when the user starts recording. Everything else here does neither: the
 //! setup screen reads permission status and the window list and draws an outline, and the
-//! guard reports whether one of the selected windows is safely in use. The [`PauseShortcut`] hears of
+//! guard reports whether one of the selected windows is safely in use. A [`Shortcut`] hears of
 //! a single key combination.
 
 pub mod accessibility;
@@ -11,6 +11,7 @@ mod guard;
 mod motion;
 mod mouse;
 mod outline;
+mod panel;
 mod permissions;
 mod reveal;
 mod screenshot;
@@ -21,10 +22,11 @@ pub use guard::{ActiveWindow, Checked, Focused, Found, Guard, Selection, secure_
 pub use motion::reduces_motion;
 pub use mouse::{Handler, Input, Missed, Observer};
 pub use outline::Outline;
+pub use panel::leave_panel;
 pub use permissions::{Permission, is_granted, request};
 pub use reveal::reveal;
 pub use screenshot::{Camera, NoShot};
-pub use shortcut::PauseShortcut;
+pub use shortcut::{HotKey, Shortcut};
 pub use windows::{AppWindow, Frame, Window, app_windows, on_screen_windows};
 
 /// Whether this build can capture what the user does.

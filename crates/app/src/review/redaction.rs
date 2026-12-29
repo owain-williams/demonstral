@@ -178,8 +178,13 @@ pub struct Draft {
     size: (f32, f32),
     scale: f32,
     areas: Vec<Area>,
-    /// The one that was used last.
+    /// Of the button that adds one.
+    add_focus: FocusHandle,
+    /// The one that was used or had the focus last.
     selected: usize,
+    /// Of the area that has the focus, once that was dealt with. Not that of `selected`, which
+    /// stays while a button has the focus.
+    followed: Option<FocusHandle>,
     drag: Option<Drag>,
     /// Where the image was last drawn.
     bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -235,7 +240,16 @@ impl Review {
         cx.notify();
     }
 
-    fn start_redaction(&mut self, side: Side, screenshot: Screenshot, cx: &mut Context<Self>) {
+    fn start_redaction(
+        &mut self,
+        side: Side,
+        screenshot: Screenshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The button that was used is gone. This is what the keyboard needs next.
+        let add_focus = cx.focus_handle().tab_stop(true);
+        window.focus(&add_focus, cx);
         self.text_edit = None;
         self.annotating = None;
         self.draft = Some(Draft {
@@ -244,7 +258,9 @@ impl Review {
             size: (screenshot.width as f32, screenshot.height as f32),
             scale: screenshot.mapping.scale as f32,
             areas: Vec::new(),
+            add_focus,
             selected: 0,
+            followed: None,
             drag: None,
             bounds: Rc::default(),
         });
@@ -269,7 +285,11 @@ impl Review {
         let focus = cx.focus_handle().tab_stop(true);
         window.focus(&focus, cx);
         draft.selected = draft.areas.len();
+        // Shown here, also after a click on the button. Twice would scroll too far.
+        draft.followed = Some(focus.clone());
         draft.areas.push(Area { rect, focus });
+        let added = draft.selected;
+        self.show_area(added, window);
         cx.notify();
     }
 
@@ -285,13 +305,49 @@ impl Review {
         draft.selected = index.min(draft.areas.len().saturating_sub(1));
         match draft.areas.get(draft.selected) {
             Some(area) => window.focus(&area.focus, cx),
-            None => self.focus_evidence(window, cx),
+            None => window.focus(&draft.add_focus, cx),
         }
         cx.notify();
     }
 
+    /// Selects the area that got the focus, and scrolls it into view if the keyboard did that.
+    pub(super) fn follow_area(&mut self, window: &mut Window) {
+        let Some(draft) = &mut self.draft else {
+            return;
+        };
+        let mut areas = draft.areas.iter();
+        let focused = areas.position(|area| area.focus.is_focused(window));
+        let focus = focused.map(|index| draft.areas[index].focus.clone());
+        if draft.followed == focus {
+            return;
+        }
+        draft.followed = focus;
+        if let Some(index) = focused {
+            draft.selected = index;
+            // Scrolling on a click would move the area away from under the pointer.
+            if window.last_input_was_keyboard() {
+                self.show_area(index, window);
+            }
+        }
+    }
+
+    fn show_area(&self, index: usize, window: &mut Window) {
+        if let Some(draft) = &self.draft
+            && let Some(area) = draft.areas.get(index)
+        {
+            self.show_on_image(draft.bounds.get(), draft.size, area.rect, window);
+        }
+    }
+
     /// Moves some sides of an area by steps.
-    fn nudge(&mut self, index: usize, sides: Sides, steps: (f32, f32), cx: &mut Context<Self>) {
+    fn nudge(
+        &mut self,
+        index: usize,
+        sides: Sides,
+        steps: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(draft) = &mut self.draft else {
             return;
         };
@@ -304,6 +360,7 @@ impl Review {
                 area.rect = rect;
             }
         }
+        self.show_area(index, window);
         cx.notify();
     }
 
@@ -565,7 +622,9 @@ impl Review {
             ("redact", side as usize),
             "Redact…",
             cx,
-            cx.listener(move |this, _, _, cx| this.start_redaction(side, screenshot, cx)),
+            cx.listener(move |this, _, window, cx| {
+                this.start_redaction(side, screenshot, window, cx);
+            }),
         ))
         .aria_label(format!("Redact the {} image", name.to_lowercase()))
         .debug_selector(move || format!("redact-{}", name.to_lowercase()))
@@ -618,6 +677,7 @@ impl Review {
                             cx,
                             cx.listener(|this, _, window, cx| this.add_area(window, cx)),
                         )
+                        .track_focus(&draft.add_focus)
                         .debug_selector(|| "add-area".into()),
                     )
                     .child(if count == 0 {
@@ -627,6 +687,7 @@ impl Review {
                             this.remove_area(selected, window, cx);
                         });
                         ui::secondary_button("remove-area", REMOVE, cx, remove)
+                            .aria_label(format!("{REMOVE}, area {}", selected + 1))
                             .debug_selector(|| "remove-area".into())
                     })
                     .child(
@@ -695,7 +756,9 @@ impl Review {
         let (width, height) = draft.size;
         let is_selected = index == draft.selected;
         let nudge = |sides, steps| {
-            move |this: &mut Self, cx: &mut Context<Self>| this.nudge(index, sides, steps, cx)
+            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                this.nudge(index, sides, steps, window, cx);
+            }
         };
         let corner = Sides::corner(false, false);
         let corner_handle = |is_left: bool, is_top: bool| {
@@ -745,7 +808,7 @@ impl Review {
                 }
             })
             .focus_visible({
-                let ring = ui::focus_ring(cx);
+                let ring = ui::image_focus_ring(cx);
                 move |style| style.shadow(ring)
             })
             .cursor(CursorStyle::OpenHand)
@@ -940,10 +1003,10 @@ pub(super) fn handle(is_left: bool, is_top: bool, cx: &Context<Review>) -> Div {
 
 pub(super) fn on_key<A: gpui::Action>(
     element: gpui::Stateful<Div>,
-    act: impl Fn(&mut Review, &mut Context<Review>) + 'static,
+    act: impl Fn(&mut Review, &mut Window, &mut Context<Review>) + 'static,
     cx: &Context<Review>,
 ) -> gpui::Stateful<Div> {
-    element.on_action(cx.listener(move |this, _: &A, _, cx| act(this, cx)))
+    element.on_action(cx.listener(move |this, _: &A, window, cx| act(this, window, cx)))
 }
 
 #[cfg(test)]
@@ -953,10 +1016,10 @@ impl Review {
             .selected()
             .and_then(|(_, step)| self.image(step, Side::Before));
         let image = *image.as_ref().and_then(|image| image.screenshot()).unwrap();
-        self.start_redaction(Side::Before, image, cx);
+        self.start_redaction(Side::Before, image, window, cx);
         self.add_area(window, cx);
         self.add_area(window, cx);
-        self.nudge(0, Sides::ALL, (-20., -10.), cx);
+        self.nudge(0, Sides::ALL, (-20., -10.), window, cx);
     }
 
     pub fn redact_first_label(&mut self, window: &mut Window, cx: &mut Context<Self>) {

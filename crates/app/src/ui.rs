@@ -5,8 +5,8 @@ use std::time::SystemTime;
 use demonstral_engine::{IncompleteCause, PauseReason, SessionState, SuspendReason};
 use demonstral_platform::AppWindow;
 use gpui::{
-    App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, Role, SharedString, Stateful, Window,
-    div, point, prelude::*, px, relative, text,
+    App, BoxShadow, ClickEvent, Div, ElementId, FocusHandle, FontWeight, Role, SharedString,
+    Stateful, Window, div, point, prelude::*, px, relative, text,
 };
 
 use crate::theme::{self, TOKENS};
@@ -36,7 +36,9 @@ pub fn secondary_button(
     button(id, label, cx, on_click).border_color(theme::colors(cx).muted)
 }
 
-/// Stands in for an action that is not possible now. Say why next to it.
+/// Stands in for an action that is not possible now. Say why next to it. With the same ID as the
+/// button it stands in for, it keeps the focus of that, but Tab passes it by. If that button tracks
+/// a focus handle, this has to track the same one, see `passed_by`.
 pub fn unavailable_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -44,9 +46,13 @@ pub fn unavailable_button(
 ) -> Stateful<Div> {
     let colors = theme::colors(cx);
     let label = label.into();
+    let ring = focus_ring(cx);
     div()
         .id(id)
         .role(Role::Button)
+        .focusable()
+        .tab_stop(false)
+        .focus_visible(move |style| style.shadow(ring))
         // GPUI cannot mark a control as disabled for VoiceOver.
         .aria_label(format!("{label}, unavailable"))
         .flex_none()
@@ -86,6 +92,17 @@ fn button(
         .child(label)
 }
 
+/// The same focus, for a control that Tab passes by for now. That stays with the focus, so the
+/// button that takes the control's place has to track `reached` again.
+pub fn passed_by(focus: &FocusHandle) -> FocusHandle {
+    focus.clone().tab_stop(false)
+}
+
+/// The same focus, for a control that Tab reaches.
+pub fn reached(focus: &FocusHandle) -> FocusHandle {
+    focus.clone().tab_stop(true)
+}
+
 /// An outline that takes no space, so focusing a control never moves anything.
 pub fn focus_ring(cx: &App) -> Vec<BoxShadow> {
     let colors = theme::colors(cx);
@@ -99,6 +116,29 @@ pub fn focus_ring(cx: &App) -> Vec<BoxShadow> {
             inset: false,
         })
         .into()
+}
+
+/// The same outline inside the edges of what has the focus, for where something around it cuts off
+/// the outside.
+pub fn inner_focus_ring(cx: &App) -> Vec<BoxShadow> {
+    let colors = theme::colors(cx);
+    // The link colour at the edge, and a line inside it that sets it off from what is there.
+    [(colors.background, 5.), (colors.link, 3.)]
+        .map(|(color, spread)| BoxShadow {
+            color: color.into(),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(spread),
+            inset: true,
+        })
+        .into()
+}
+
+/// For what is on an image, which cuts off whatever is outside its edges.
+pub fn image_focus_ring(cx: &App) -> Vec<BoxShadow> {
+    let mut ring = focus_ring(cx);
+    ring.extend(inner_focus_ring(cx));
+    ring
 }
 
 pub fn heading(

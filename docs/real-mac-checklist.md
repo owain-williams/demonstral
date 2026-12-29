@@ -319,6 +319,32 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and pre
 | EX-27 | Exported images have the annotations exactly as on the review screen and in the preview, sharp on a Retina display, and `workflow.md` describes them as human-authored | not yet verified | | | | |
 | EX-28 | An exported cropped image opens in Preview with the size of the crop, and nothing outside the crop is in it | not yet verified | | | | |
 
+## Keyboard and VoiceOver
+
+[`accessibility.md`](accessibility.md) lists the keys, and what VoiceOver is known not to get. Use Fixture Controls and synthetic content only.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| KV-01 | With "Keyboard navigation" both off and on in System Settings, and without touching the mouse or trackpad: create a demonstration, select a window, record, stop, review every step and export. Note where the mouse was needed | not yet verified | | | | |
+| KV-02 | While Fixture Controls is being recorded, Control-Option-Command-R moves the keyboard to the panel with a visible focus ring. The state stays "Recording" and Fixture Controls stays the active app | not yet verified | | | | |
+| KV-03 | Pressing it again, and Escape, each give the keyboard back: typing in Note works again without a click. The panel does not visibly flicker, and stays above other apps. Repeat with a browser that is being recorded, and over a full-screen app | not yet verified | | | | |
+| KV-04 | In the panel, Tab reaches Pause, Stop, the label field and Checkpoint. Each works with the keyboard while recording, and the checkpoint shows Fixture Controls. Nothing done in the panel becomes a step apart from that | not yet verified | | | | |
+| KV-05 | After Pause in the panel, going back to Fixture Controls and to the panel again, Resume works from the keyboard. "Add this window" does too, when it is offered | not yet verified | | | | |
+| KV-06 | After giving Control-Option-Command-R to another app that registers global shortcuts, Start shows "Shortcut unavailable" for it, and the pause shortcut still works | not yet verified | | | | |
+| KV-07 | After Stop, Control-Option-Command-R does nothing in Demonstral and works in other apps again | not yet verified | | | | |
+| KV-08 | The focus ring can be seen on every control, in light and dark, on a selected step, and on a light and a dark screenshot | not yet verified | | | | |
+| KV-09 | Tab follows the order on screen in the library, setup, review, export and each editor. At the smallest window size, what gets the focus is scrolled into view, and Page Up, Page Down, Home and End scroll | not yet verified | | | | |
+| KV-10 | After cancelling and after confirming each question (delete a demonstration or step, apply a redaction, replace an export), after the save dialog and after Escape in each editor, the focus can be seen and is near where it was | not yet verified | | | | |
+| KV-11 | Redaction areas, highlights, arrows, labels and a crop can be added, moved, resized and removed with the keyboard only, and stay in view with "Larger images" | not yet verified | | | | |
+| KV-12 | The timeline can be gone through, scrubbed and played with the keyboard only | not yet verified | | | | |
+| KV-13 | With "Reduce motion" on, and after turning it on while the app is open, nothing slides or fades. Without it, only the timeline panel moves | not yet verified | | | | |
+| KV-14 | With the display set to greyscale under Color filters, every recording, review, permission, warning and error state can be told apart. All text can be read in light and dark | not yet verified | | | | |
+| KV-15 | With VoiceOver on, a demonstration can be created, set up, recorded, reviewed and exported without looking at the screen. Note what is not read or cannot be pressed | not yet verified | | | | |
+| KV-16 | VoiceOver reads each control with a label that makes sense by itself, says "unavailable" where that applies, and reads the shortcut of Pause as help | not yet verified | | | | |
+| KV-17 | VoiceOver reads the timeline as a slider with its time, and its increment and decrement go to the next and previous item | not yet verified | | | | |
+| KV-18 | VoiceOver's own keys do not make the recording suspend or add steps. Note whether Control-Option-Command-P and -R still work, because VoiceOver uses Control-Option itself | not yet verified | | | | |
+| KV-19 | The gaps listed in `docs/accessibility.md` are as described, and there are no others. Note how text fields are read while typing | not yet verified | | | | |
+
 ## Fixture app
 
 Build and launch with `./scripts/fixture`. The controls are described in [`fixture/README.md`](../fixture/README.md).

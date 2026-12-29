@@ -26,6 +26,7 @@ use super::{
 };
 use crate::system::fake::FakeMac;
 
+mod accessibility;
 mod annotations;
 mod timeline;
 
@@ -871,7 +872,9 @@ fn areas_can_be_marked_with_the_keyboard(cx: &mut TestAppContext) {
     assert_near(area("area-0", cx), expected);
     press("delete", cx);
     assert!(!is_shown("area-0", cx) && is_shown("add-area", cx));
-    click("add-area", cx);
+    // Where the next one is added.
+    press("enter", cx);
+    assert!(is_shown("area-0", cx));
     // Cancels, instead of going back to the library.
     press("escape", cx);
     assert!(!is_shown("add-area", cx));
@@ -1497,8 +1500,8 @@ fn exporting_works_from_the_keyboard(cx: &mut TestAppContext) {
     ready_to_export(&fixture, cx);
     press("escape", cx);
     click("open-export", cx);
-    // Back to steps, the goal, the details, the inputs, and the three formats.
-    for _ in 0..6 {
+    // From back to steps: the goal, the details, the inputs, and the three formats.
+    for _ in 0..5 {
         press("tab", cx);
     }
     press("space", cx);

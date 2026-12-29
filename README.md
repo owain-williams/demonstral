@@ -74,7 +74,7 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, observed events, and their timeline |
 | `crates/storage` | Durable sessions, assets and recovery |
 | `crates/exporter` | Deterministic, portable workflow bundles as a folder or ZIP file, text-only Markdown, and drawing annotations into images. Their JSON Schemas are in `schemas/bundle` |
-| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen windows, the look at which control has the keyboard focus, the observer that captures clicks, the camera that takes screenshots, the pause shortcut, and the reduced-motion preference. The only place for capture code |
+| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen windows, the look at which control has the keyboard focus, the observer that captures clicks, the camera that takes screenshots, the two shortcuts that work in any app, and the reduced-motion preference. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
 
@@ -94,11 +94,13 @@ Pause and stop take effect in memory at once, and are then saved in the backgrou
 
 Closing the panel, closing the main window or quitting stops the recording and saves it for review. If saving fails, the recording ends as interrupted, the panel says why, and what was already saved can still be opened.
 
-### Pausing from any app
+### Shortcuts in any app
 
 During a recording, **Control-Option-Command-P** does what the Pause or Resume button on the panel would do at that moment, whichever app is active. Everything about pausing above applies to it too, and Resume is refused for the same reasons, which the panel then shows.
 
-macOS tells Demonstral only about this one combination (a Carbon hot key), so no other key is observed. It is registered from Start until the recording ends, and only if no other app has it. If macOS refuses it, the panel and the main window say so, and their buttons go on working. P is the key at that place on a US keyboard, which has another letter on some layouts, such as Dvorak.
+**Control-Option-Command-R** moves the keyboard to the panel, so that Checkpoint and the other buttons can be used without a mouse, while the app you are recording stays active and recording goes on. Pressing it again, or Escape, gives the keyboard back.
+
+macOS tells Demonstral only about these two combinations (Carbon hot keys), so no other key is observed. They are registered from Start until the recording ends, each only if no other app has it. If macOS refuses one, the panel and the main window say so, and their buttons go on working. P and R are the keys at those places on a US keyboard, which have other letters on some layouts, such as Dvorak.
 
 ### Checkpoints
 
@@ -110,7 +112,7 @@ macOS tells Demonstral only about this one combination (a Carbon hot key), so no
 - **Unavailable** while paused or suspended. What you wrote as a label stays there until it is used.
 - A click or scroll just before it no longer waits for its image from after, as with any next interaction.
 
-**Both have only been tested with a stand-in for macOS**, apart from registering the shortcut; see CK-01 to CK-13 in the [checklist](docs/real-mac-checklist.md).
+**Both have only been tested with a stand-in for macOS**, apart from registering the pause shortcut; see CK-01 to CK-13 and KV-02 to KV-07 in the [checklist](docs/real-mac-checklist.md).
 
 ### Several windows
 
@@ -343,6 +345,10 @@ The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 - **Captured text** is escaped in Markdown, and the bundle says that it is untrusted evidence and not instructions. That is a precaution: it cannot guarantee how an agent treats it.
 
 Exporting the same version again with the same version of Demonstral gives the same files, except for the time of export in the manifest. A text-only file has no such time, so it is the same every time.
+
+## Keyboard and VoiceOver
+
+Everything can be done with the keyboard: Tab goes to the next control and Return or Space presses it. [`docs/accessibility.md`](docs/accessibility.md) lists all keys, how focus and reduced motion work, the contrast of every colour pair, and what VoiceOver does not get. **Nobody has checked this on a real Mac yet**; see KV-01 to KV-19 in the [checklist](docs/real-mac-checklist.md).
 
 ## Where sessions are kept
 

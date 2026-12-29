@@ -27,7 +27,7 @@ fn open(
     let is_ready = services.store.open(id).unwrap().summary.state == SessionState::Ready;
     let window = cx.add_window(|window, cx| {
         cx.set_global(CurrentAppearance(window.appearance()));
-        Setup::new(services, id, is_ready, cx)
+        Setup::new(services, id, is_ready, ScrollHandle::new(), cx)
     });
     let setup = window.root(cx).unwrap();
     let cx = VisualTestContext::from_window(window.into(), cx);

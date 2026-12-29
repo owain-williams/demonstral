@@ -14,13 +14,13 @@ use std::{
 };
 
 use demonstral_engine::{InvalidTransition, PauseReason, SessionState, SuspendReason};
-use demonstral_platform::{AppWindow, Input};
+use demonstral_platform::{AppWindow, HotKey, Input};
 use demonstral_storage::{LiveRecording, NotSuspended, Refused, ResumeRefused, SessionId, Status};
 use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight,
-    KeyBinding, Pixels, SharedString, Size, Subscription, Task, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, actions, div, point, prelude::*, px,
-    size, text,
+    KeyBinding, Pixels, ScrollHandle, SharedString, Size, Subscription, Task, TitlebarOptions,
+    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions, div, point, prelude::*,
+    px, size, text,
 };
 
 use crate::{
@@ -29,11 +29,12 @@ use crate::{
     library::recording_availability,
     sampling::sample,
     scope::Windows,
+    scrolling::{self, follow},
     system::{Check, Observing, Services, Waiting, Watch},
     text_input::TextInput,
     theme::{self, CurrentAppearance, TOKENS},
     ui,
-    workspace::{FocusNext, FocusPrevious},
+    workspace::{Back, FocusNext, FocusPrevious},
 };
 
 /// How often the times on screen are brought up to date.
@@ -61,6 +62,8 @@ pub fn key_bindings() -> impl IntoIterator<Item = KeyBinding> {
 pub enum RecorderEvent {
     /// Nothing more will be recorded, and everything that could be saved is.
     Ended,
+    /// The user pressed Control-Option-Command-R.
+    PanelShortcut,
 }
 
 pub struct Recorder {
@@ -85,6 +88,8 @@ pub struct Recorder {
     /// Pauses and resumes from any app. `None` if macOS refused it, and once the recording has
     /// ended.
     shortcut: Option<Box<dyn Any>>,
+    /// Goes to the panel and back from any app. `None` in the same cases.
+    panel_shortcut: Option<Box<dyn Any>>,
     /// Observes the mouse. `None` once the recording has ended.
     observer: Option<Box<dyn Observing>>,
     /// Has another window recorded.
@@ -131,13 +136,18 @@ impl Recorder {
         );
         let sampling = sample(live.clone(), camera, cx);
         let focus = watch_focus(live.clone(), windows.clone(), focus, cx);
-        let (this, app) = (cx.weak_entity(), cx.to_async());
-        let shortcut = services.system.pause_shortcut(Box::new(move || {
-            // Not at once: macOS may call this while GPUI is busy.
-            let this = this.clone();
-            app.spawn(async move |cx| this.update(cx, |this, cx| this.toggle(cx)).ok())
-                .detach();
-        }));
+        let shortcut = |key, act: fn(&mut Self, &mut Context<Self>)| {
+            let (this, app) = (cx.weak_entity(), cx.to_async());
+            let pressed = move || {
+                // Not at once: macOS may call this while GPUI is busy.
+                let this = this.clone();
+                app.spawn(async move |cx| this.update(cx, act).ok())
+                    .detach();
+            };
+            services.system.shortcut(key, Box::new(pressed))
+        };
+        let pause_shortcut = shortcut(HotKey::Pause, Self::toggle);
+        let panel_shortcut = shortcut(HotKey::Panel, |_, cx| cx.emit(RecorderEvent::PanelShortcut));
         let tick = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
@@ -159,6 +169,7 @@ impl Recorder {
             let _ = this.end(cx);
             this.observer = None;
             this.shortcut = None;
+            this.panel_shortcut = None;
             // GPUI gives the returned future only a moment, so wait here. Encoding and writing
             // still happen on another thread, as they do everywhere else.
             thread::scope(|scope| {
@@ -179,7 +190,8 @@ impl Recorder {
             live,
             refused: None,
             not_marked: None,
-            shortcut,
+            shortcut: pause_shortcut,
+            panel_shortcut,
             observer: Some(observer),
             extend,
             _guard: guard,
@@ -348,6 +360,7 @@ impl Recorder {
         if matches!(self.status.state, SessionState::Stopping) || !self.is_active() {
             self.observer = None;
             self.shortcut = None;
+            self.panel_shortcut = None;
         }
         if was_active && !self.is_active() {
             cx.emit(RecorderEvent::Ended);
@@ -610,43 +623,73 @@ fn controls(recorder: &Entity<Recorder>, toggle_focus: &FocusHandle, cx: &App) -
     div()
         .flex()
         .gap(px(12.))
-        .child(
-            toggle
-                .track_focus(toggle_focus)
-                .when(recorder.read(cx).shortcut.is_some(), |toggle| {
-                    toggle.aria_keyshortcuts("Control+Alt+Meta+P")
-                }),
-        )
+        .child(toggle.track_focus(toggle_focus).when(
+            recorder.read(cx).shortcut.is_some(),
+            |toggle| {
+                // VoiceOver does not say the shortcut itself.
+                toggle
+                    .aria_keyshortcuts("Control+Alt+Meta+P")
+                    .aria_description("Control-Option-Command-P")
+            },
+        ))
         .child(control("stop", "Stop", cx, move |cx| {
             stopped.update(cx, |recorder, cx| recorder.stop(cx));
         }))
 }
 
-/// How to pause from another app, or that this is not possible.
-fn shortcut(recorder: &Recorder, cx: &App) -> Option<AnyElement> {
+/// What works from another app, or that it does not.
+fn shortcuts(recorder: &Recorder, cx: &App) -> Option<Div> {
     if !matches!(
         recorder.status.state,
         SessionState::Recording | SessionState::Paused(_)
     ) {
         return None;
     }
-    if recorder.shortcut.is_none() {
-        let notice = ui::notice(
+    let hint = |id: &'static str, hint: &'static str| {
+        let muted = theme::colors(cx).muted;
+        div()
+            .text_color(muted)
+            .child(text!(id = id, hint))
+            .into_any_element()
+    };
+    let missing = |id: &'static str, message: &'static str| {
+        ui::notice(id, "! Shortcut unavailable", message, cx)
+            .debug_selector(move || id.into())
+            .into_any_element()
+    };
+    let pause = if recorder.shortcut.is_some() {
+        hint(
+            "shortcut",
+            "Control-Option-Command-P pauses and resumes from any app.",
+        )
+    } else {
+        missing(
             "no-shortcut",
-            "Shortcut unavailable",
             "Control-Option-Command-P does not work for this recording. Another app may be using \
              it. Pause and Resume still work here.",
-            cx,
-        );
-        let notice = notice.debug_selector(|| "no-shortcut".into());
-        return Some(notice.into_any_element());
-    }
-    let hint = text!(
-        id = "shortcut",
-        "Control-Option-Command-P pauses and resumes from any app."
-    );
-    let muted = theme::colors(cx).muted;
-    Some(div().text_color(muted).child(hint).into_any_element())
+        )
+    };
+    let panel = if recorder.panel_shortcut.is_some() {
+        hint(
+            "panel-shortcut",
+            "Control-Option-Command-R moves the keyboard to the recorder panel and back.",
+        )
+    } else {
+        missing(
+            "no-panel-shortcut",
+            "Control-Option-Command-R does not work for this recording. Another app may be using \
+             it. The Demonstral window has Pause, Resume and Stop too, but checkpoints need a \
+             click in the panel.",
+        )
+    };
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(pause)
+            .child(panel),
+    )
 }
 
 type Button = gpui::Stateful<Div>;
@@ -673,15 +716,22 @@ fn main_control(
 pub struct RecordingScreen {
     recorder: Entity<Recorder>,
     toggle_focus: FocusHandle,
+    /// What the screen around this scrolls with.
+    scroll: ScrollHandle,
 }
 
 impl RecordingScreen {
-    pub fn new(recorder: Entity<Recorder>, cx: &mut Context<Self>) -> Self {
+    pub fn new(recorder: Entity<Recorder>, scroll: ScrollHandle, cx: &mut Context<Self>) -> Self {
         cx.observe(&recorder, |_, _, cx| cx.notify()).detach();
         Self {
             recorder,
             toggle_focus: cx.focus_handle().tab_stop(true),
+            scroll,
         }
+    }
+
+    pub fn toggle_focus(&self) -> &FocusHandle {
+        &self.toggle_focus
     }
 
     pub fn recorder(&self) -> &Entity<Recorder> {
@@ -715,7 +765,10 @@ impl Render for RecordingScreen {
             .child(ui::heading("title", 1, recorder.name.clone()))
             .child(state(recorder.status.state, cx))
             .children(explanation(recorder).map(|text| text.max_w(px(640.))))
-            .children(offer(&self.recorder, cx).map(|offer| offer.max_w(px(640.))))
+            .children(
+                offer(&self.recorder, cx)
+                    .map(|offer| follow("offer-part", Some(&self.scroll), offer.max_w(px(640.)))),
+            )
             .child(
                 div()
                     .child(
@@ -726,8 +779,12 @@ impl Render for RecordingScreen {
                     .children(windows),
             )
             .child(figures(&recorder.status, cx))
-            .child(controls(&self.recorder, &self.toggle_focus, cx))
-            .children(shortcut(recorder, cx).map(|shortcut| div().max_w(px(640.)).child(shortcut)))
+            .child(follow(
+                "controls-part",
+                Some(&self.scroll),
+                controls(&self.recorder, &self.toggle_focus, cx),
+            ))
+            .children(shortcuts(recorder, cx).map(|shortcuts| shortcuts.max_w(px(640.))))
             .child(div().max_w(px(640.)).text_color(muted).child(text!(
                 "The recorder panel has the same controls, can add checkpoints and stays above \
                  other apps. Closing \
@@ -743,6 +800,9 @@ pub struct Panel {
     recorder: Entity<Recorder>,
     focus_handle: FocusHandle,
     toggle_focus: FocusHandle,
+    /// Of Checkpoint, also while that is not available.
+    checkpoint_focus: FocusHandle,
+    scroll: ScrollHandle,
     /// What to call the next checkpoint.
     label: Entity<TextInput>,
 }
@@ -792,6 +852,17 @@ impl Panel {
             window.refresh();
         })
         .detach();
+        cx.subscribe_in(&recorder, window, |this, _, event, window, cx| {
+            if matches!(event, RecorderEvent::PanelShortcut) {
+                this.enter_or_leave(window, cx);
+            }
+        })
+        .detach();
+        // Otherwise the focus would be nowhere, and could not be seen.
+        cx.on_focus_lost(window, |this, window, cx| {
+            scrolling::restore_focus(&this.focus_handle, window, cx);
+        })
+        .detach();
         let closing = recorder.clone();
         window.on_window_should_close(cx, move |_, cx| {
             closing.update(cx, |recorder, cx| recorder.stop(cx));
@@ -803,8 +874,29 @@ impl Panel {
             recorder,
             focus_handle,
             toggle_focus: cx.focus_handle().tab_stop(true),
+            checkpoint_focus: cx.focus_handle().tab_stop(true),
+            scroll: ScrollHandle::new(),
             label: cx.new(|cx| TextInput::new("Checkpoint label (optional)", cx)),
         }
+    }
+
+    /// The panel takes the keyboard without activating Demonstral, so that recording goes on in the
+    /// app that is being recorded.
+    fn enter_or_leave(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            self.leave(cx);
+            return;
+        }
+        window.activate_window();
+        if self.focus_handle.is_focused(window) {
+            window.focus(&self.toggle_focus, cx);
+        }
+    }
+
+    fn leave(&self, cx: &Context<Self>) {
+        let system = self.recorder.read(cx).services.system.clone();
+        // Not at once, because macOS calls GPUI back about this.
+        cx.spawn(async move |_, _| system.leave_panel()).detach();
     }
 
     /// Keeps the label if the checkpoint could not be added.
@@ -822,9 +914,11 @@ impl Panel {
         let button = if recorder.can_mark() {
             let add = cx.listener(|this, _, _, cx| this.add_checkpoint(cx));
             ui::secondary_button("checkpoint", "Checkpoint", cx, add)
+                .track_focus(&ui::reached(&self.checkpoint_focus))
                 .debug_selector(|| "checkpoint".into())
         } else {
             ui::unavailable_button("no-checkpoint", "Checkpoint", cx)
+                .track_focus(&ui::passed_by(&self.checkpoint_focus))
                 .debug_selector(|| "no-checkpoint".into())
         };
         let muted = theme::colors(cx).muted;
@@ -841,19 +935,23 @@ impl Panel {
                 id = "checkpoint-label",
                 "Checkpoint label (optional)"
             ))
-            .child(
+            .child(follow(
+                "field-part",
+                Some(&self.scroll),
                 div()
                     .debug_selector(|| "checkpoint-field".into())
                     .child(self.label.clone()),
-            )
-            .child(
+            ))
+            .child(follow(
+                "checkpoint-part",
+                Some(&self.scroll),
                 div()
                     .flex()
                     .items_center()
                     .gap(px(12.))
                     .child(button)
                     .children(why),
-            )
+            ))
             .children(not_marked.map(|reason| text!(id = "not-marked", reason)))
     }
 
@@ -878,7 +976,10 @@ impl Panel {
         content
             .child(state(recorder.status.state, cx))
             .children(explanation(recorder))
-            .children(offer(&self.recorder, cx))
+            .children(
+                offer(&self.recorder, cx)
+                    .map(|offer| follow("offer-part", Some(&self.scroll), offer)),
+            )
             .child(
                 div()
                     .child(
@@ -895,9 +996,13 @@ impl Panel {
                     ),
             )
             .child(figures(&recorder.status, cx))
-            .child(controls(&self.recorder, &self.toggle_focus, cx))
+            .child(follow(
+                "controls-part",
+                Some(&self.scroll),
+                controls(&self.recorder, &self.toggle_focus, cx),
+            ))
             .child(self.checkpoint(cx))
-            .children(shortcut(recorder, cx))
+            .children(shortcuts(recorder, cx))
             .into_any_element()
     }
 }
@@ -905,20 +1010,24 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme::colors(cx);
-        div()
+        let panel = div()
             .id("panel")
             .track_focus(&self.focus_handle)
             .key_context(PANEL_CONTEXT)
+            .on_action(cx.listener(|this, _: &Back, _, cx| this.leave(cx)))
             .on_action(cx.listener(|this, _: &AddCheckpoint, _, cx| this.add_checkpoint(cx)))
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .p(px(16.))
             .bg(colors.background)
             .text_color(colors.foreground)
             .font_family(TOKENS.font.body.family.clone())
             .text_size(px(TOKENS.type_size.body))
-            .child(self.content(cx))
+            .child(self.content(cx));
+        // The panel scrolls if an explanation is too long for it.
+        scrolling::with_keys(div().size_full(), &self.scroll).child(panel)
     }
 }

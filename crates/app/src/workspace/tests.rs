@@ -39,6 +39,8 @@ pub fn start_on<'a>(
     cx.update(crate::bind_keys);
     let services = services(root, mac);
     let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(services, window, cx));
+    // GPUI tells about the focus only in an active window.
+    cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     (workspace, cx)
 }
@@ -138,16 +140,14 @@ fn the_library_works_from_the_keyboard(cx: &mut TestAppContext) {
 
     press("escape", cx);
     assert_eq!(screen(&workspace, cx), "library");
-    // New, Open, Delete.
-    press("tab", cx);
-    press("tab", cx);
+    // It is where the session that was open can be opened again.
     press("enter", cx);
     assert_eq!(screen(&workspace, cx), "session");
-    press("tab", cx);
+    // On the button that goes back.
     press("space", cx);
     assert_eq!(screen(&workspace, cx), "library");
-    // Backwards from the first control wraps round to the last.
-    press("tab", cx);
+    // New, Open, Delete. Backwards from the first control wraps round to the last.
+    press("shift-tab", cx);
     press("shift-tab", cx);
     press("enter", cx);
     assert!(cx.has_pending_prompt());
