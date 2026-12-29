@@ -58,7 +58,7 @@ Open a draft in the library. Start the fixture with `./scripts/fixture`. To repe
 | RS-09 | Passwords, Keychain Access and any other installed password manager are never offered while open, and are named as excluded. Note which ones were tried | not yet verified | | | | |
 | RS-10 | Block app removes that app's windows from the list, still does after quitting and reopening, and Unblock brings them back | not yet verified | | | | |
 | RS-11 | The macOS screen recording indicator never appears while this screen is open | not yet verified | | | | |
-| RS-12 | Everything works using only the keyboard, with visible focus, and VoiceOver reads permission status, windows, the selected window and why Start is unavailable | not yet verified | | | | |
+| RS-12 | Everything works using only the keyboard, with visible focus, and VoiceOver reads permission status, windows, which windows are selected and why Start is unavailable | not yet verified | | | | |
 
 ## Recorder panel and lifecycle
 
@@ -84,14 +84,14 @@ Start the fixture with `./scripts/fixture`, choose Fixture Controls and start re
 
 | ID | Item | Result | macOS | Machine | Build | Date |
 |---|---|---|---|---|---|---|
-| AS-01 | Clicking another app's window suspends, and so does another Fixture window. Clicking back in Fixture Controls resumes without pressing anything, and the panel shows both changes | not yet verified | | | | |
+| AS-01 | Clicking another app's window suspends, and so does another Fixture window that was not chosen. Clicking back in Fixture Controls resumes without pressing anything, and the panel shows both changes | not yet verified | | | | |
 | AS-02 | Recording stays on while Fixture Controls is used normally: moving and resizing it, clicking its buttons, typing in Note, and hovering | not yet verified | | | | |
 | AS-03 | A menu in the menu bar suspends while open and recording resumes when it is closed. The Colour menu, the Click pad context menu and the sheet do not suspend (MS-01) | not yet verified | | | | |
 | AS-04 | "Open dialog" and "Open unrelated window" suspend until Fixture Controls is active again. Note what happens while the new window still overlaps it | not yet verified | | | | |
 | AS-05 | Clicking Passcode, or reaching it with Tab, suspends and names a password field or secure keyboard entry. Resume is refused with the reason while it has focus. "Leave text field" does not resume; pressing Resume then does | not yet verified | | | | |
 | AS-06 | With Secure Keyboard Entry turned on in Terminal's menu, recording suspends when Terminal becomes active. Returning does not resume, and Resume works once secure entry is off | not yet verified | | | | |
 | AS-07 | Turning off Accessibility, Input Monitoring and Screen Recording, in separate runs, each suspends with a reason. Resume is refused until it is on again, and then needs a press. Note any that macOS reports late, or that quits Demonstral | not yet verified | | | | |
-| AS-08 | Closing Fixture Controls suspends and says that the window has closed. Resume is refused, and Stop saves the recording. Repeat by closing it straight after Start, before clicking in it, and by quitting the fixture | not yet verified | | | | |
+| AS-08 | Closing Fixture Controls suspends and says that the window has closed. With no other window chosen, Resume is refused, and Stop saves the recording. Repeat by closing it straight after Start, before clicking in it, and by quitting the fixture | not yet verified | | | | |
 | AS-09 | Minimising Fixture Controls, hiding the fixture and switching desktop each suspend, and going back resumes. None says that the window has closed | not yet verified | | | | |
 | AS-10 | After Pause in the panel, switching to another app and back leaves it "Paused". Pressing Pause while suspended by another window does the same | not yet verified | | | | |
 | AS-11 | Clicking the panel's buttons does not itself suspend the recording. Resume in Demonstral's main window waits, and recording resumes on returning to the chosen window | not yet verified | | | | |
@@ -99,6 +99,25 @@ Start the fixture with `./scripts/fixture`, choose Fixture Controls and start re
 | AS-13 | All text fits in the panel for each reason, and VoiceOver reads the state and the reason | not yet verified | | | | |
 | AS-14 | Opening a menu bar extra such as Wi-Fi or Control Centre over Fixture Controls, a system dialog in front of it, and a notification on it each suspend, and recording resumes when they are gone. The recorder panel, the Dock and the menu bar do not suspend, also when the panel is over the window | not yet verified | | | | |
 | AS-15 | Try several ordinary apps, including a browser and one built with Electron. Note any that always suspends because it cannot report focus, or because a tool floats above it | not yet verified | | | | |
+
+## Several windows and apps
+
+Start the fixture with `./scripts/fixture` and open a browser window with a public page. Choose the windows that the item names and start recording. Click once in the first of them so that recording begins.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| MW-01 | Fixture Controls, Fixture Canvas and a browser window can all be chosen. Each is listed by app and title, outlined at once and shows the number it was chosen as. Choosing one again removes its outline and renumbers the rest | not yet verified | | | | |
+| MW-02 | Closing one of the chosen windows before Start drops it with a notice, and the others stay chosen. Start never begins with fewer windows than were shown | not yet verified | | | | |
+| MW-03 | Recording two Fixture windows and the browser window, moving between them by click, Command-Tab, Command-` and the Dock keeps the state "Recording". Note any brief suspension. The panel shows the window in use within about half a second | not yet verified | | | | |
+| MW-04 | Each of those moves gives exactly one "window change" step, before the click that caused it if there was one. Going back and forth quickly gives no false or missing step without a mark | not yet verified | | | | |
+| MW-05 | For a click that brings another chosen window to the front, the image from before is unavailable. No image from before shows the window used earlier. A second click a few seconds later has one of the right window | not yet verified | | | | |
+| MW-06 | With two chosen windows overlapping, no image of one shows the other. Scrolling a chosen window in the background is marked as something missed and does not suspend | not yet verified | | | | |
+| MW-07 | Activating a window of an app that was not chosen suspends, with no "Add this window". Going to any chosen window resumes, also another than before. `journal.jsonl` has only the times and the kind of reason, and no app name or title | not yet verified | | | | |
+| MW-08 | "Open unrelated window" suspends and the panel offers "Add this window" while that window is active, and still does while Demonstral itself is active. It does the same for a new window opened after minimising the chosen window of that app, and after closing it and pressing Resume while another app's chosen window is left. All text and buttons fit in the panel | not yet verified | | | | |
+| MW-09 | Before pressing it, clicks in the new window add no step, and nothing of it is in `journal.jsonl` or `assets`. Pressing it adds one "scope change" step, and recording goes on once the window is active. Clicks in it are then steps with images of that window | not yet verified | | | | |
+| MW-10 | With the browser chosen and recording, opening a password manager in front suspends, and none of its windows is ever offered or added | not yet verified | | | | |
+| MW-11 | Closing the chosen window in use suspends and says that it has closed. Going to another chosen window does not resume; pressing Resume then does. Repeat ten times with two chosen windows of the same app side by side, where closing one activates the other: it never just goes on recording. Closing a chosen window that is not in use changes nothing | not yet verified | | | | |
+| MW-12 | In Review, window changes and scope changes are in the step list in order, with app, window title and number, and say why there is no image. After export, `events.jsonl` and `workflow.md` name the windows only as `window-1` and so on | not yet verified | | | | |
 
 ## Clicks
 

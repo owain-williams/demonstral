@@ -193,7 +193,10 @@ mod tests {
     use demonstral_policy::SuspendReason;
 
     use super::{
-        super::tests::{APP, Fake, OTHER, window},
+        super::{
+            group::Group,
+            tests::{APP, Fake, OTHER, window},
+        },
         *,
     };
 
@@ -203,14 +206,14 @@ mod tests {
     /// Beyond its lower left corner.
     const MENU: (f64, f64, f64, f64) = (60.0, 450.0, 120.0, 200.0);
 
-    fn active() -> Watch<Fake> {
+    fn active() -> Group<Fake> {
         let mut watch = Fake::watched();
         watch.source.front.set(APP);
         assert_eq!(watch.check().risk(), None);
         watch
     }
 
-    fn in_view(watch: &mut Watch<Fake>) -> Option<Vec<u32>> {
+    fn in_view(watch: &mut Group<Fake>) -> Option<Vec<u32>> {
         let windows = watch.in_view()?;
         Some(windows.iter().map(|window| window.id).collect())
     }

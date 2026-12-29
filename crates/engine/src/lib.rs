@@ -16,7 +16,7 @@ pub use demonstral_policy::SuspendReason;
 pub use event::{
     Action, Bounds, CapturedText, Drag, Event, EventSequence, FocusedControl, Incomplete,
     IncompleteCause, Interaction, Label, LabelSource, Point, Scroll, SecureFieldCheck, Target,
-    WindowContext, before_and_after, role_name,
+    WindowContext, WindowUsed, before_and_after, role_name,
 };
 pub use frames::{Chosen, Finished, Frames, Held, MOST_FRAMES};
 pub use gate::{Gate, Interval, NotRecording};

@@ -1,23 +1,23 @@
-//! Watches where the keyboard focus goes in the chosen window while recording, to know where text
+//! Watches where the keyboard focus goes in the chosen windows while recording, to know where text
 //! may be entered. What is typed is never observed.
 
 use std::{sync::Arc, time::Duration};
 
-use demonstral_engine::{FocusedControl, PauseReason, SessionState, SuspendReason, WindowContext};
+use demonstral_engine::{FocusedControl, PauseReason, SessionState, SuspendReason};
 use demonstral_platform::Focused;
 use demonstral_storage::{FocusChange, LiveRecording};
 use gpui::{App, AppContext, Task};
 
-use crate::system::FocusWatch;
+use crate::{scope::Windows, system::FocusWatch};
 
 /// The pause between two looks.
 const LOOK: Duration = Duration::from_millis(100);
 
 /// Runs in the background until the recording ends. Looks at nothing while it is paused or
-/// suspended. `app` is the name of the app being recorded.
+/// suspended.
 pub fn watch_focus(
     live: Arc<LiveRecording>,
-    app: String,
+    windows: Windows,
     mut watch: FocusWatch,
     cx: &App,
 ) -> Task<()> {
@@ -72,18 +72,25 @@ pub fn watch_focus(
                 Focused::Unchecked => {}
                 Focused::Moved {
                     at,
+                    window,
                     title,
                     target,
                     is_text_entry,
+                    is_arrival,
                 } => {
+                    let Some(window) = windows.context(window, title) else {
+                        debug_assert!(false, "only chosen windows are looked at");
+                        continue;
+                    };
                     if (watch.waiting)().is_some_and(|pressed| pressed <= at) {
                         watch.focus.forget();
                         continue;
                     }
-                    let before = last.filter(|(stretch, _)| *stretch == during);
+                    let before = last.filter(|(stretch, _)| *stretch == during && !is_arrival);
                     last = Some((during, now));
                     if before.is_none() && !is_text_entry {
-                        // It was there when this stretch of recording began. That is worth
+                        // It was there when this stretch of recording began, or when the user
+                        // came to this window. That is worth
                         // knowing only where text can be entered.
                         continue;
                     }
@@ -91,13 +98,7 @@ pub fn watch_focus(
                         during,
                         from: before.map_or(at, |(_, seen)| seen),
                         at,
-                        control: FocusedControl {
-                            window: WindowContext {
-                                app: Some(app.clone()),
-                                title,
-                            },
-                            target,
-                        },
+                        control: FocusedControl { window, target },
                         is_text_entry,
                     });
                     match offered {

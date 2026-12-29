@@ -403,7 +403,7 @@ fn unreadable_sessions_are_explained_and_left_unchanged() {
         id
     };
     let newer = r#""schemaVersion": 99"#;
-    let session = r#""schemaVersion": 6"#;
+    let session = r#""schemaVersion": 7"#;
     let workflow = r#""schemaVersion": 9"#;
     let cases = [
         (damage("session.json", "{", ""), "session.json", true),
@@ -849,6 +849,7 @@ fn click(label: &str, title: &str, before: Image, after: Image) -> Action {
         window: WindowContext {
             app: Some("Fixture".into()),
             title: Some(title.into()),
+            number: 1,
         },
         target: Target::Accessibility {
             role: "AXButton".into(),

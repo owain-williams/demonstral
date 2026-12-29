@@ -21,8 +21,8 @@ use crate::{
 /// Version of the session folder: `session.json`, the journal and the asset layout.
 /// Version 2 added lifecycle records to the journal, and version 3 clicks and records of
 /// incomplete stretches, version 4 screenshots of clicks, and version 5 redacted texts and
-/// images, and version 6 text entries and changes of focus.
-const SESSION_VERSION: u32 = 6;
+/// images, version 6 text entries and changes of focus, and version 7 changes of window and scope.
+const SESSION_VERSION: u32 = 7;
 /// Version 2 added review decisions, outcomes, rationales and approval gates to steps, and
 /// version 3 the events that are being deleted, version 4 the texts and images that are being
 /// redacted, version 5 the revision and the final privacy confirmation, version 6 the details of

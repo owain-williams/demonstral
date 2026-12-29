@@ -2,7 +2,7 @@
 
 Show an AI agent how you do a task, one meaningful interaction at a time.
 
-Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing a window, and start, pause, resume and stop a recording. A recording keeps clicks, double-clicks, right-clicks, scrolls and drags, with screenshots of the chosen window from before and after, and notes where the keyboard focus went and where text may have been entered, but never what was typed. Each of these becomes a step that you can review, edit, annotate, redact and permanently delete. A reviewed recording can be previewed and exported as a folder, a ZIP file or a single text-only Markdown file, which are readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
+Demonstral is a macOS desktop app in early development. You can create, open and delete named drafts in the library, set a draft up by checking permissions and choosing one or more windows, and start, pause, resume and stop a recording. A recording keeps clicks, double-clicks, right-clicks, scrolls and drags, with screenshots of the window from before and after, and notes when you changed to another chosen window, where the keyboard focus went and where text may have been entered, but never what was typed. Each of these becomes a step that you can review, edit, annotate, redact and permanently delete. A reviewed recording can be previewed and exported as a folder, a ZIP file or a single text-only Markdown file, which are readable without Demonstral. **Recording has only been tested with a stand-in for macOS, and export with synthetic recordings. Other interactions are not implemented yet.** See [`PRODUCT.md`](PRODUCT.md) for intent and status.
 
 ## Prerequisites
 
@@ -74,41 +74,49 @@ cargo run -p demonstral-platform --example probe -- "Fixture Controls"
 | `crates/engine` | Session state machine, what a recording accepts at any moment, which screenshots are evidence, and observed events |
 | `crates/storage` | Durable sessions, assets and recovery |
 | `crates/exporter` | Deterministic, portable workflow bundles as a folder or ZIP file, text-only Markdown, and drawing annotations into images. Their JSON Schemas are in `schemas/bundle` |
-| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen window, the look at which control has the keyboard focus, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
+| `crates/platform` | macOS adapter: permissions, the window list, the outline, the guard that watches the chosen windows, the look at which control has the keyboard focus, the observer that captures clicks, and the camera that takes screenshots. The only place for capture code |
 | `crates/app` | GPUI desktop app |
 | `crates/boundaries` | Test that the first five never depend on GPUI or macOS capture code |
 
 ## Setting up a recording
 
-Opening a draft shows the three macOS permissions recording needs, the open windows to choose from, and the excluded apps. The chosen window is outlined on screen. While the screen is open, Demonstral reads permission status and the window list once a second; it does not observe input or take screenshots. macOS asks for a permission only after you press Open Settings.
+Opening a draft shows the three macOS permissions recording needs, the open windows to choose from, and the excluded apps. You can choose several windows, from one app or more; choosing one again removes it. Each chosen window is outlined on screen and numbered in the order you chose it. If one closes, it is dropped and the screen says so. While the screen is open, Demonstral reads permission status and the window list once a second; it does not observe input or take screenshots. macOS asks for a permission only after you press Open Settings.
 
-The chosen window is not saved, because macOS window IDs do not outlast the window. A session is therefore "Ready to record" only while its setup screen is open, and otherwise a draft.
+The chosen windows are not saved, because macOS window IDs do not outlast the window. A session is therefore "Ready to record" only while its setup screen is open, and otherwise a draft.
 
 Password managers and macOS security prompts are always excluded. They are recognised by bundle ID and also by name; the list is in `crates/policy/src/exclusion.rs`. Except for the two Apple apps, the IDs have not been checked against installed copies. An app without a bundle ID cannot be chosen, because it cannot be checked.
 
 ## Recording
 
-Start recording opens a small panel that stays above other apps. It shows the state, the chosen window, elapsed time, active time (without pauses) and the number of steps, with Pause or Resume and Stop. The main window has the same controls. Times come from a clock that stands still while the Mac is asleep.
+Start recording opens a small panel that stays above other apps. It shows the state, the chosen window in use, elapsed time, active time (without pauses) and the number of steps, with Pause or Resume and Stop. The main window has the same controls. Times come from a clock that stands still while the Mac is asleep.
 
 Pause and stop take effect in memory at once, and are then saved in the background. Anything observed before a pause or stop but delivered after it is dropped, even if recording has resumed by then. All that is kept of a pause is when it started and ended, and a generic reason.
 
 Closing the panel, closing the main window or quitting stops the recording and saves it for review. If saving fails, the recording ends as interrupted, the panel says why, and what was already saved can still be opened.
 
+### Several windows
+
+Going from one chosen window to another does not interrupt the recording. It adds one "window change" step, and the panel shows the new window. Coming back from a window you did not choose adds one only if you return to a different chosen window than before. An image from before is never one of the window used earlier: if a click is what brought a window to the front, there is no image from before it.
+
+If a window of an app you are recording is active but not chosen, the recording is suspended and the panel offers **Add this window**. It names neither the window nor its app, and nothing in the window is captured before you press the button. Adding it leaves a "scope change" step, and recording goes on when you return to the window. A window cannot be added if its app is excluded, even if you blocked it only after the start, or if it has closed. There is no offer when Demonstral cannot tell for certain which window is in front, and none for apps of which you chose no window. Windows cannot be removed during a recording.
+
+**This has only been tested with a stand-in for macOS**; see MW-01 to MW-12 in the [checklist](docs/real-mac-checklist.md).
+
 ### Automatic suspension
 
-About ten times a second during a recording, Demonstral checks whether the chosen window is safely in use. If not, it suspends the recording at once and the panel says why:
+About ten times a second during a recording, Demonstral checks whether one of the chosen windows is safely in use. If not, it suspends the recording at once and the panel says why:
 
 | Reason | How recording goes on |
 |---|---|
-| Another window is active, including Demonstral's own main window | By itself, on returning to the chosen window |
-| It is unclear whether something in front belongs to the chosen window: a menu, dialog, popover or other window that is not [tied to it](#menus-sheets-and-dialogs), whichever app it belongs to | By itself, once only the chosen window and what is tied to it are in use |
+| Another window is active, including Demonstral's own main window | By itself, on returning to any chosen window |
+| It is unclear whether something in front belongs to a chosen window: a menu, dialog, popover or other window that is not [tied to it](#menus-sheets-and-dialogs), whichever app it belongs to | By itself, once only a chosen window and what is tied to it are in use |
 | A macOS permission was turned off | Press Resume, once it is on again |
-| The chosen window closed | It cannot; press Stop |
+| The chosen window in use closed | Go to another chosen window and press Resume. If there is none, press Stop |
 | A secure field has focus | Press Resume, once it does not |
 | An app turned on secure keyboard entry | Press Resume, once it is off |
 | The checks failed, for example because the app cannot report which control has focus, or none finished for a second | Press Resume, once they work |
 
-Resume is refused, with the reason, while the cause remains. A manual pause never ends by itself, and pressing Pause while suspended prevents an automatic resume. A recording starts out suspended, until the chosen window is active. All that is kept of a suspension is when it started and ended, and the kind of reason.
+Resume is refused, with the reason, while the cause remains. A manual pause never ends by itself, and pressing Pause while suspended prevents an automatic resume. A recording starts out suspended, until a chosen window is active. All that is kept of a suspension is when it started and ended, and the kind of reason.
 
 The checks read permission status, the window list, which app is active, which of its windows and controls has focus, and whether that control is a secure field. They never read what a field contains. **They have only been tested with a stand-in for macOS**; [`docs/capture-trial.md`](docs/capture-trial.md#the-guard-during-a-recording) lists their limits.
 
@@ -118,11 +126,11 @@ A menu, sheet or dialog is recorded with the chosen window only if macOS Accessi
 
 - **Usually tied:** pop-up menus, context menus and their submenus, and sheets.
 - **Never tied:** menus of the menu bar, which belong to the whole app; dialogs that do not say which window they belong to; popovers and suggestion lists; other windows; and anything shown by another process. The last includes macOS security prompts, also inside a sheet of the app, and usually Open and Save panels. All of these suspend. Something another process shows is found if it is at least 40 points wide and high and not covered.
-- **Just opened:** a new window of the chosen app has a quarter of a second to become clear. Nothing is captured from it until then.
+- **Just opened:** a new window of a chosen app has a quarter of a second to become clear. Nothing is captured from it until then.
 
 ### Clicks, scrolls and drags
 
-From Start to Stop, Demonstral watches the main and right mouse buttons and scrolling through a passive macOS event tap that asks for no keyboard events, and for pointer movement only while a button is held. For each of them in the chosen window, or in something tied to it, it saves:
+From Start to Stop, Demonstral watches the main and right mouse buttons and scrolling through a passive macOS event tap that asks for no keyboard events, and for pointer movement only while a button is held. For each of them in a chosen window, or in something tied to it, it saves:
 
 - the time, the app and the window title
 - the control's role, label and bounds, measured from the window's top left corner even in a menu or sheet that extends beyond it, and that they came from macOS Accessibility
@@ -153,7 +161,7 @@ Stopping gives each of them a step, with a first instruction such as "Click “A
 
 ### Text entry and focus
 
-Demonstral does not observe the keyboard, and never reads the clipboard or what a field contains. While recording, and never while paused or suspended, it asks macOS Accessibility about ten times a second which control of the chosen window has the keyboard focus.
+Demonstral does not observe the keyboard, and never reads the clipboard or what a field contains. While recording, and never while paused or suspended, it asks macOS Accessibility about ten times a second which control of the chosen window in use has the keyboard focus.
 
 - **A field for text gets the focus:** one step, "Text entry: needs your input", with the field's label or "label unavailable". It stays one step for as long as the focus stays there, also if you click in the field again. Whether anything was typed is not known.
 - **Another control gets the focus,** such as with Tab: a step such as "Move the focus to “Approve” (button)". If it moved within half a second of a click, the click explains it and there is no extra step.
@@ -166,7 +174,7 @@ Demonstral does not observe the keyboard, and never reads the clipboard or what 
 
 ### Screenshots
 
-While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window about twice a second. It shows that window with the menus, sheets and dialogs tied to it, and nothing else: no other window, pointer or recorder panel. If one of them extends beyond the window, the image is larger and whatever none of them covers is blank. There is no image while the window and a menu are on displays of different scales. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of a click, scroll or drag is written to disk.
+While recording, and never while paused or suspended, Demonstral takes a screenshot of the chosen window in use about twice a second. It shows that window with the menus, sheets and dialogs tied to it, and nothing else: no other window, pointer or recorder panel. If one of them extends beyond the window, the image is larger and whatever none of them covers is blank. There is no image while the window and a menu are on displays of different scales. At most 3 are in memory at once, including one being taken and those still being saved. Only the evidence of a click, scroll or drag is written to disk.
 
 - **Before:** the last one that was finished before the button went down, and begun no more than 1 second before that.
 - **After:** the first one, up to 2 seconds after the release or the last scrolling, that is identical to the one before it. If there is none, or the window is used again or the focus moves without a click first, the last one in that time is kept and labelled "did not settle". A blinking text cursor or an animation is enough for that.
@@ -290,7 +298,7 @@ The parts of a folder or ZIP export:
 
 The JSON follows the schemas in [`schemas/bundle/1.0`](schemas/bundle/1.0).
 
-- **Left out:** window titles (there is only a neutral `window-1`), the name of the demonstration, positions on the screen, the journal, and everything that was deleted or redacted. Of excluded steps there is only the number. Images are written anew from their pixels, without any other data.
+- **Left out:** window titles (there are only neutral references such as `window-1`, numbered in the order you chose the windows), the name of the demonstration, positions on the screen, the journal, and everything that was deleted or redacted. Of excluded steps there is only the number. Images are written anew from their pixels, without any other data.
 - **Annotations** are part of the pixels of an image. Of a cropped image only what is inside the crop is in the file, and its size and position are those of the crop. `workflow.md` and `workflow.json` also describe every annotation in words, with the text of each label, as human-authored and not part of the screen. So does a text-only export, which leaves out the image itself.
 - **Included:** app names, and when recording was paused, suspended or incomplete, with a general reason.
 - **Order:** the steps are in the order of the guide. Each names its recorded events and their times, and `events.jsonl` stays in the order things happened. If the two orders differ, the known limitations say so. Steps that a person added are marked human-authored.

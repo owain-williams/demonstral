@@ -48,7 +48,9 @@ pub enum Found {
     /// It was in the selected window or something tied to it, and not in a secure field as far
     /// as that can be told.
     Inside {
-        /// The window's title.
+        /// The selected window, by its ID.
+        window: u32,
+        /// Its title.
         title: Option<String>,
         target: Target,
         /// Where a drag may be followed from here.
@@ -95,14 +97,48 @@ impl Guard {
     }
 }
 
+/// What was found at a point, before it is certain that it may be captured.
+pub(super) struct Sought {
+    title: Option<String>,
+    /// `None` if only the place is known, and an error if it may not be recorded.
+    pub(super) target: Result<Option<Target>, Box<Found>>,
+    /// The point, relative to the window.
+    at: Point,
+    place: Place,
+}
+
+impl Sought {
+    /// Call this only once the selected window `window` is known to be safely in use.
+    pub(super) fn into_found(self, window: u32) -> Found {
+        match self.target {
+            Ok(target) => Found::Inside {
+                window,
+                title: self.title,
+                target: target.unwrap_or(Target::Fallback {
+                    at: self.at,
+                    secure_field_check: SecureFieldCheck::Unavailable,
+                }),
+                place: self.place,
+            },
+            Err(refused) => *refused,
+        }
+    }
+}
+
 impl<S: Controls> Watch<S> {
-    fn look(&mut self, point: CGPoint, receiver: Option<u32>) -> Found {
+    /// Looks up what is at a point if it is in this window or may be tied to it. Otherwise says
+    /// why it is not looked up.
+    pub(super) fn seek(
+        &mut self,
+        point: CGPoint,
+        receiver: Option<u32>,
+    ) -> Result<Sought, Box<Found>> {
         let windows = self.source.on_screen_windows();
         let Some(selected) = self.selected(&windows) else {
-            return Found::Elsewhere;
+            return Err(Found::Elsewhere.into());
         };
         let frame = selected.frame;
-        let title = selected.title.clone();
+        let title = self.title(&windows);
         let pressed = match receiver {
             Some(id) => windows.iter().find(|window| window.id == id),
             None => topmost(&windows, point),
@@ -111,29 +147,29 @@ impl<S: Controls> Watch<S> {
             // What was pressed may have been a menu or sheet that has closed since.
             let has_closed = receiver.is_some_and(|id| !self.source.is_on_screen(id))
                 && self.source.frontmost_app() == Some(self.pid);
-            return if has_closed {
+            return Err(Box::new(if has_closed {
                 Found::Unchecked
             } else {
                 Found::Elsewhere
-            };
+            }));
         };
         if pressed.id != self.id && !self.may_be_tied(&windows, pressed) {
-            return Found::Elsewhere;
+            return Err(Found::Elsewhere.into());
         }
         if !contains(pressed.frame, point) {
             // If it was pressed, it has moved since.
-            return if receiver.is_some() {
+            return Err(Box::new(if receiver.is_some() {
                 Found::Unchecked
             } else {
                 Found::Elsewhere
-            };
+            }));
         }
         if receiver.is_none() {
             // The list cannot tell whether the Dock is in the way.
             match self.source.app_at(point) {
                 Ok(pid) if pid == self.pid => {}
-                Ok(_) => return Found::Elsewhere,
-                Err(_) => return Found::Unchecked,
+                Ok(_) => return Err(Found::Elsewhere.into()),
+                Err(_) => return Err(Found::Unchecked.into()),
             }
         }
 
@@ -149,12 +185,12 @@ impl<S: Controls> Watch<S> {
             Ok(control) => Some(control),
             Err(AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented) => None,
             Err(AXError::APIDisabled) => {
-                return Found::Unsafe(Surroundings {
+                return Err(Box::new(Found::Unsafe(Surroundings {
                     has_permissions: false,
                     ..Surroundings::SAFE
-                });
+                })));
             }
-            Err(_) => return Found::Unchecked,
+            Err(_) => return Err(Found::Unchecked.into()),
         };
         self.identify(frame);
         let target = match control {
@@ -163,24 +199,15 @@ impl<S: Controls> Watch<S> {
             None if pressed.id != self.id => Err(Found::Unchecked.into()),
             None => Ok(None),
         };
-        let surroundings = self.check();
-        if surroundings.risk().is_some() {
-            return Found::Unsafe(surroundings);
-        }
-        match target {
-            Ok(target) => Found::Inside {
-                title: title.filter(|title| !title.trim().is_empty()),
-                target: target.unwrap_or(Target::Fallback {
-                    at: Point {
-                        x: point.x - frame.origin.x,
-                        y: point.y - frame.origin.y,
-                    },
-                    secure_field_check: SecureFieldCheck::Unavailable,
-                }),
-                place,
+        Ok(Sought {
+            title,
+            target,
+            at: Point {
+                x: point.x - frame.origin.x,
+                y: point.y - frame.origin.y,
             },
-            Err(refused) => *refused,
-        }
+            place,
+        })
     }
 
     /// Whether a window could be a menu, sheet or dialog of the selected one.
@@ -332,7 +359,7 @@ pub(super) fn contains(frame: CGRect, point: CGPoint) -> bool {
 
 /// The frontmost visible window at a point, apart from the Dock and the menu bar, whose
 /// windows cover more than what they show. `windows` is front to back.
-fn topmost(windows: &[Window], point: CGPoint) -> Option<&Window> {
+pub(super) fn topmost(windows: &[Window], point: CGPoint) -> Option<&Window> {
     windows.iter().find(|window| {
         window.alpha > 0.0 && !FURNITURE.contains(&window.layer) && contains(window.frame, point)
     })
@@ -343,7 +370,10 @@ mod tests {
     use demonstral_policy::SuspendReason;
 
     use super::{
-        super::tests::{APP, Control, Fake, OTHER, window},
+        super::{
+            group::Group,
+            tests::{APP, Control, Fake, OTHER, window},
+        },
         *,
     };
 
@@ -351,7 +381,7 @@ mod tests {
     const AT: CGPoint = CGPoint { x: 130.0, y: 150.0 };
     const HERE: Option<u32> = Some(1);
 
-    fn ready(control: Control) -> Watch<Fake> {
+    fn ready(control: Control) -> Group<Fake> {
         let watch = Fake::watched();
         watch.source.front.set(APP);
         watch.source.app_at.set(Ok(APP));
@@ -382,6 +412,7 @@ mod tests {
 
     fn fallback() -> Found {
         Found::Inside {
+            window: 1,
             title: Some("Synthetic".into()),
             target: Target::Fallback {
                 at: Point { x: 30.0, y: 50.0 },
@@ -394,6 +425,7 @@ mod tests {
     #[test]
     fn a_labelled_control_is_described_relative_to_its_window() {
         let expected = |text: &str, source| Found::Inside {
+            window: 1,
             title: Some("Synthetic".into()),
             target: Target::Accessibility {
                 role: "AXButton".into(),
@@ -575,7 +607,7 @@ mod tests {
 
     /// The menu of the control, element 50, which opens over it and beyond the window. It has
     /// one item.
-    fn with_menu(control: Control) -> Watch<Fake> {
+    fn with_menu(control: Control) -> Group<Fake> {
         let watch = ready(control);
         watch
             .source

@@ -8,6 +8,7 @@ mod new_demonstration;
 mod recorder;
 mod review;
 mod sampling;
+mod scope;
 mod session_view;
 mod setup;
 mod system;

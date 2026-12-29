@@ -64,14 +64,17 @@ impl Recording {
     }
 
     /// Saves an event and returns its ID once it is durable. `at_ms` is monotonic time
-    /// since the recording started.
+    /// since the recording started. Only a change of scope can also be saved while paused, because
+    /// that is when the user makes one.
     pub fn append(
         &mut self,
         at_ms: u64,
         action: Action,
         evidence: Vec<AssetId>,
     ) -> Result<EventId> {
-        self.require_recording()?;
+        if !(matches!(action, Action::ScopeChange(_)) && self.record.state.is_active()) {
+            self.require_recording()?;
+        }
         let id = self.events.next_id();
         let saved = self.journal.append(&Record::Event(Event {
             id,

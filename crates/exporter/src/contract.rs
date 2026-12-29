@@ -304,23 +304,23 @@ pub struct Event {
 pub enum Action {
     Click {
         app: Text,
-        window: &'static str,
+        window: String,
         target: Target,
     },
     DoubleClick {
         app: Text,
-        window: &'static str,
+        window: String,
         target: Target,
     },
     RightClick {
         app: Text,
-        window: &'static str,
+        window: String,
         target: Target,
     },
     #[serde(rename_all = "camelCase")]
     Scroll {
         app: Text,
-        window: &'static str,
+        window: String,
         /// What the pointer was over at the start.
         target: Target,
         end_ms: u64,
@@ -331,7 +331,7 @@ pub enum Action {
     #[serde(rename_all = "camelCase")]
     Drag {
         app: Text,
-        window: &'static str,
+        window: String,
         /// What it began on.
         target: Target,
         button: &'static str,
@@ -342,16 +342,26 @@ pub enum Action {
     /// The keyboard focus moved to a control, other than by clicking it.
     FocusChange {
         app: Text,
-        window: &'static str,
+        window: String,
         target: Target,
     },
     /// The keyboard focus came to a field that text can be entered in.
     #[serde(rename_all = "camelCase")]
     TextEntry {
         app: Text,
-        window: &'static str,
+        window: String,
         target: Target,
         typed_text: &'static str,
+    },
+    /// The user went on in another window that is being recorded.
+    WindowChange {
+        app: Text,
+        window: String,
+    },
+    /// The user had another window recorded from here on. Not something to do.
+    ScopeChange {
+        app: Text,
+        window: String,
     },
     Checkpoint {
         label: Text,
@@ -367,7 +377,9 @@ impl Action {
             | Self::Scroll { app, .. }
             | Self::Drag { app, .. }
             | Self::FocusChange { app, .. }
-            | Self::TextEntry { app, .. } => Some(app),
+            | Self::TextEntry { app, .. }
+            | Self::WindowChange { app, .. }
+            | Self::ScopeChange { app, .. } => Some(app),
             Self::Checkpoint { .. } => None,
         }
     }

@@ -1,19 +1,25 @@
-//! Whether the selected window is safely in use. Reports only the facts that
+//! Whether one of the selected windows is safely in use. Reports only the facts that
 //! `demonstral-policy` needs, never which other app or window it saw.
 
 mod focus;
+mod group;
 mod look;
+mod selection;
 mod tie;
 
 pub use focus::Focused;
+pub use group::{ActiveWindow, Checked};
 pub use look::Found;
+pub use selection::Selection;
+
+use group::Group;
 
 use std::{
     thread,
     time::{Duration, Instant},
 };
 
-use demonstral_policy::{Focus, Surroundings, SuspendReason, WindowOwnership};
+use demonstral_policy::{Focus, WindowOwnership};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
 use objc2_application_services::AXError;
@@ -168,28 +174,29 @@ impl Source for Mac {
     }
 }
 
-/// Watches over one selected window.
-pub struct Guard(Watch<Mac>);
+/// Watches over the selected windows.
+pub struct Guard(Group<Mac>);
 
 impl Guard {
-    pub fn new(id: u32, pid: i32) -> Self {
-        Self(Watch::new(id, pid, Mac(Element::application(pid))))
+    pub fn new(selection: Selection) -> Self {
+        Self(Group::new(selection, |pid| Mac(Element::application(pid))))
     }
 
-    /// Checks everything once. Waits for the selected app to answer, so call it away from
+    /// Checks everything once. Waits for the selected apps to answer, so call it away from
     /// the UI thread.
-    pub fn surroundings(&mut self) -> Surroundings {
+    pub fn check(&mut self) -> Checked {
         autoreleasepool(|_| self.0.check())
     }
 
-    /// The selected window, followed by the menus, sheets and dialogs tied to it, back to
-    /// front. `None` if it is not on screen, or if it is not certain that everything in front
-    /// of it is tied to it.
+    /// The selected window that was in use last, followed by the menus, sheets and dialogs tied
+    /// to it, back to front. `None` if it is not on screen, or if it is not certain that
+    /// everything in front of it is tied to it.
     pub(crate) fn in_view(&mut self) -> Option<Vec<Window>> {
         self.0.in_view()
     }
 }
 
+/// Watches over one of them.
 struct Watch<S: Source> {
     id: u32,
     pid: i32,
@@ -204,6 +211,20 @@ struct Watch<S: Source> {
     last_focused: Option<S::Element>,
 }
 
+/// What one check finds out about one selected window.
+struct Seen {
+    /// Even if it is minimised or hidden.
+    exists: bool,
+    active: WindowOwnership,
+    /// It is active, or something tied to it is, whatever is in front of it.
+    has_focus: bool,
+    focus: Focus,
+    /// macOS refused Accessibility for lack of permission.
+    is_refused: bool,
+    /// The only thing in doubt is a window of the same app.
+    is_opening: bool,
+}
+
 impl<S: Source> Watch<S> {
     fn new(id: u32, pid: i32, source: S) -> Self {
         Self {
@@ -216,74 +237,80 @@ impl<S: Source> Watch<S> {
         }
     }
 
-    /// If something of the selected app has just opened in front of the window, waits a little
-    /// for it to become clear what it is.
-    fn check(&mut self) -> Surroundings {
-        let started = Instant::now();
-        loop {
-            let (surroundings, is_opening) = self.check_once();
-            if !is_opening
-                || surroundings.risk() != Some(SuspendReason::UnknownWindow)
-                || started.elapsed() >= OPENING
-            {
-                return surroundings;
-            }
-            self.source.wait();
-        }
-    }
-
-    /// Also returns whether the only thing in doubt is a window of the selected app.
-    fn check_once(&mut self) -> (Surroundings, bool) {
-        let windows = self.source.on_screen_windows();
-        let selected = self.selected(&windows);
-        // Even if another app is active: the window may close before this one ever is.
-        if let Some(window) = selected {
+    /// `front` is the active app, and `is_last` whether this window was in use last.
+    fn see(&mut self, windows: &[Window], front: Option<i32>, is_last: bool) -> Seen {
+        let selected = self.selected(windows);
+        // Even if another app is active: the window may close before this one ever is. An app that
+        // is in the background is not asked more often than that needs, because it may hang.
+        if let Some(window) = selected
+            && (is_last || front == Some(self.pid) || self.window.is_none())
+        {
             self.identify(window.frame);
         }
-        let mut surroundings = Surroundings {
-            has_permissions: self.source.has_permissions(),
-            window_exists: selected.is_some() || self.exists_off_screen(),
+        let mut seen = Seen {
+            exists: selected.is_some() || self.exists_off_screen(),
             active: WindowOwnership::Unknown,
+            has_focus: false,
             focus: Focus::Ordinary,
-            secure_input: self.source.secure_input(),
+            is_refused: false,
+            is_opening: false,
         };
-        if !surroundings.has_permissions || !surroundings.window_exists {
-            return (surroundings, false);
-        }
-
-        match self.source.frontmost_app() {
-            None => return (surroundings, false),
+        match front {
             Some(pid) if pid != self.pid => {
-                surroundings.active = WindowOwnership::Unselected;
-                return (surroundings, false);
+                seen.active = WindowOwnership::Unselected;
+                return seen;
             }
+            // Even if the window has closed: the user may want another one of the app instead.
             Some(_) => {}
+            None => return seen,
         }
-        let mut is_opening = false;
         let checked = if selected.is_some() {
             self.active()
         } else {
-            Ok(WindowOwnership::Unknown)
+            self.active_without_selected(windows)
         }
         .and_then(|active| Ok((active, self.focus()?)));
         match checked {
             Ok((active, focus)) => {
-                let in_front = in_front(&windows, self.id);
-                is_opening = in_front
+                let in_front = in_front(windows, self.id);
+                seen.is_opening = in_front
                     .as_ref()
                     .is_some_and(|front| front.iter().all(|window| window.pid == self.pid));
-                surroundings.active =
-                    if active.permits_capture() && self.tied(&windows, in_front).is_none() {
-                        WindowOwnership::Unknown
-                    } else {
-                        active
-                    };
-                surroundings.focus = focus;
+                seen.has_focus = active.permits_capture();
+                seen.active = if seen.has_focus && self.tied(windows, in_front).is_none() {
+                    WindowOwnership::Unknown
+                } else {
+                    active
+                };
+                seen.focus = focus;
             }
-            // The permission check can be slower to notice.
-            Err(Refused) => surroundings.has_permissions = false,
+            Err(Refused) => seen.is_refused = true,
         }
-        (surroundings, is_opening)
+        seen
+    }
+
+    /// The window of the app that has focus, by its ID, given that it is an ordinary one. `None`
+    /// if that is not certain.
+    fn other(&self, windows: &[Window]) -> Option<u32> {
+        let focused = self.source.focused_window().ok()?;
+        self.on_screen(&focused, windows)
+    }
+
+    /// The ID of a window of the app, if exactly one on screen is in its place.
+    fn on_screen(&self, window: &S::Element, windows: &[Window]) -> Option<u32> {
+        let frame = self.source.frame(window)?;
+        let mut matching = windows
+            .iter()
+            .filter(|window| (window.pid, window.layer, window.frame) == (self.pid, 0, frame));
+        let (Some(window), None) = (matching.next(), matching.next()) else {
+            return None;
+        };
+        Some(window.id)
+    }
+
+    fn title(&self, windows: &[Window]) -> Option<String> {
+        let title = self.selected(windows)?.title.clone();
+        title.filter(|title| !title.trim().is_empty())
     }
 
     fn in_view(&mut self) -> Option<Vec<Window>> {
@@ -363,6 +390,14 @@ impl<S: Source> Watch<S> {
         })
     }
 
+    /// Whether the window has closed by now, even if a window list from a moment ago has it.
+    fn has_closed(&self) -> bool {
+        let is_gone = |window| self.source.is_gone(window);
+        self.window.as_ref().is_some_and(is_gone)
+            || self.selected(&self.source.on_screen_windows()).is_none()
+                && !self.exists_off_screen()
+    }
+
     /// Whose window is active within the selected app.
     fn active(&self) -> Result<WindowOwnership, Refused> {
         let focused = match self.source.focused_window() {
@@ -380,6 +415,34 @@ impl<S: Source> Watch<S> {
         } else {
             // A dialog that does not say whose it is. If the element of the selected window is
             // gone, the next check finds another, or that the window has closed.
+            WindowOwnership::Unknown
+        })
+    }
+
+    /// The same while the selected window is minimised, on another desktop or closed. Only an
+    /// ordinary window on screen that is certainly another one counts as that.
+    fn active_without_selected(&self, windows: &[Window]) -> Result<WindowOwnership, Refused> {
+        let focused = match self.source.focused_window() {
+            Ok(focused) => focused,
+            Err(AXError::APIDisabled) => return Err(Refused),
+            Err(_) => return Ok(WindowOwnership::Unknown),
+        };
+        let may_be_selected = match &self.window {
+            Some(window) => focused == *window,
+            // Never identified, so only its place can tell it from the others.
+            None => {
+                let all = self.source.all_windows();
+                let selected = self.selected(&all).map(|window| window.frame);
+                selected.is_some() && selected == self.source.frame(&focused)
+            }
+        };
+        let is_other = !may_be_selected
+            && !self.is_within(&focused)
+            && self.source.is_ordinary(&focused)
+            && self.on_screen(&focused, windows).is_some();
+        Ok(if is_other {
+            WindowOwnership::Unselected
+        } else {
             WindowOwnership::Unknown
         })
     }
@@ -446,6 +509,7 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         collections::HashMap,
+        ops::{Deref, DerefMut},
     };
 
     use demonstral_engine::LabelSource;
@@ -584,14 +648,15 @@ mod tests {
     pub struct Fake {
         pub front: Cell<i32>,
         pub on_screen: RefCell<Vec<Window>>,
-        off_screen: RefCell<Vec<Window>>,
+        pub off_screen: RefCell<Vec<Window>>,
         /// Windows that Accessibility knows.
-        open: RefCell<Vec<Window>>,
+        pub open: RefCell<Vec<Window>>,
         pub focused: Cell<u32>,
         answers: Cell<bool>,
+        pub is_ordinary: Cell<bool>,
         /// Closes this window as soon as the app is next asked for its windows, or for the
         /// one that has focus.
-        closes_during_check: Cell<Option<u32>>,
+        pub closes_during_check: Cell<Option<u32>>,
         pub focused_secure: Cell<Secure>,
         pub focused_element: Cell<Result<u32, AXError>>,
         pub app_at: Cell<Result<i32, AXError>>,
@@ -609,16 +674,35 @@ mod tests {
     }
 
     impl Fake {
-        /// Shows window 1, while another app is active.
-        pub fn watched() -> Watch<Self> {
-            let selected = window(1, APP, 0, PLACE);
-            let fake = Self {
+        /// Shows window 1, which is the only selected one, while another app is active.
+        pub fn watched() -> Group<Self> {
+            Self::group(vec![Self::new(1, APP)])
+        }
+
+        /// Watches over the first window of each of these apps.
+        pub fn group(fakes: Vec<Self>) -> Group<Self> {
+            let selection = Selection::new([]);
+            let mut group = Group::new(selection.clone(), |_| unreachable!("all are known"));
+            for fake in fakes {
+                let window = fake.open.borrow()[0].clone();
+                selection.add(window.id, window.pid);
+                let watch = Watch::new(window.id, window.pid, fake);
+                group.watches.push(watch);
+            }
+            group
+        }
+
+        /// An app with one window, while another app is active.
+        pub fn new(id: u32, pid: i32) -> Self {
+            let selected = window(id, pid, 0, PLACE);
+            Self {
                 front: Cell::new(OTHER),
                 on_screen: vec![selected.clone()].into(),
                 off_screen: RefCell::default(),
                 open: vec![selected].into(),
-                focused: Cell::new(1),
+                focused: Cell::new(id),
                 answers: Cell::new(true),
+                is_ordinary: Cell::new(true),
                 closes_during_check: Cell::new(None),
                 focused_secure: Cell::new(Secure::No),
                 focused_element: Cell::new(Err(AXError::NoValue)),
@@ -630,8 +714,7 @@ mod tests {
                 lookup_takes: Cell::default(),
                 desktop: Cell::default(),
                 while_waiting: RefCell::default(),
-            };
-            Watch::new(1, APP, fake)
+            }
         }
 
         /// Adds an element, and has lookups find it.
@@ -665,7 +748,7 @@ mod tests {
         }
 
         /// Takes a window off screen without closing it.
-        fn minimise(&self, id: u32) {
+        pub fn minimise(&self, id: u32) {
             let mut on_screen = self.on_screen.borrow_mut();
             if let Some(index) = on_screen.iter().position(|window| window.id == id) {
                 self.off_screen.borrow_mut().push(on_screen.remove(index));
@@ -681,6 +764,21 @@ mod tests {
             } else {
                 Err(AXError::CannotComplete)
             }
+        }
+    }
+
+    /// Most tests are about a single window.
+    impl Deref for Group<Fake> {
+        type Target = Watch<Fake>;
+
+        fn deref(&self) -> &Watch<Fake> {
+            &self.watches[0]
+        }
+    }
+
+    impl DerefMut for Group<Fake> {
+        fn deref_mut(&mut self) -> &mut Watch<Fake> {
+            &mut self.watches[0]
         }
     }
 
@@ -728,7 +826,7 @@ mod tests {
         }
 
         fn is_ordinary(&self, _: &u32) -> bool {
-            true
+            self.is_ordinary.get()
         }
 
         fn is_gone(&self, id: &u32) -> bool {

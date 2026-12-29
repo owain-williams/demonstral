@@ -264,6 +264,7 @@ fn record_synthetic_steps(recording: &mut Recording) {
     let window = WindowContext {
         app: Some("Fixture".into()),
         title: Some("Fixture Controls".into()),
+        number: 1,
     };
     for index in 0..12 {
         let at_ms = 4200 + index * 6100;
@@ -422,6 +423,7 @@ fn renders_in_light_and_dark() {
             window: WindowContext {
                 app: Some("Fixture".into()),
                 title: Some("Fixture Controls".into()),
+                number: 1,
             },
             target,
             before: Image::Unavailable(NoImage::NotInTime),
@@ -556,7 +558,7 @@ fn renders_in_light_and_dark() {
                         panic!("not opened");
                     };
                     let setup = view.read(cx).setup().unwrap().clone();
-                    setup.update(cx, |setup, cx| setup.select(1, cx));
+                    setup.update(cx, |setup, cx| setup.toggle(1, cx));
                 })
                 .unwrap();
                 cx.run_until_parked();

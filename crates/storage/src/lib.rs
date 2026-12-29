@@ -45,7 +45,8 @@ pub use blocked_apps::BlockedAppsStore;
 pub use error::{Error, Result};
 pub use journal::{Asset, Journal, MissingAsset};
 pub use live::{
-    FocusChange, LiveRecording, Observation, Press, Refused, ResumeRefused, Sample, Status,
+    FocusChange, LiveRecording, NotSuspended, Observation, Press, Refused, ResumeRefused, Sample,
+    Status,
 };
 pub use picture::Pixels;
 pub use recording::Recording;

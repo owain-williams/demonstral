@@ -131,6 +131,7 @@ fn record_click(
         window: WindowContext {
             app: Some("Fixture".into()),
             title: Some("Fixture Controls".into()),
+            number: 1,
         },
         target,
         before,
@@ -318,6 +319,7 @@ fn a_drag_is_drawn_where_it_was_on_every_kind_of_display(cx: &mut TestAppContext
                     window: WindowContext {
                         app: Some("Fixture".into()),
                         title: None,
+                        number: 1,
                     },
                     target: button(),
                     before: Image::Captured(before),
@@ -1310,6 +1312,7 @@ fn record_text_entry(recording: &mut Recording, at_ms: u64, label: Option<&str>)
         window: WindowContext {
             app: Some("Fixture".into()),
             title: Some("Fixture Controls".into()),
+            number: 1,
         },
         target: Target::Accessibility {
             role: "AXTextField".into(),

@@ -14,7 +14,7 @@ use demonstral_engine::{
     Action, Bounds, Button, CapturedText, CutShort, Drag, Extent, FocusedControl, Image,
     Incomplete, IncompleteCause, Interaction, Label, LabelSource, Mapping, NoImage, Point, Scope,
     ScreenPoint, Screenshot, Scroll, SecureFieldCheck, SessionAction, SessionState, Shot, Target,
-    WindowContext,
+    WindowContext, WindowUsed,
 };
 use demonstral_model::{
     ApprovalGate, Area, BranchNote, Decision, Details, Kind, Mark, Parameter, ParameterType, Spot,
@@ -204,6 +204,7 @@ fn click(recording: &mut Recording, at_ms: u64, target: Target, before: Image, a
         window: WindowContext {
             app: Some("Fixture".into()),
             title: Some(TITLE.into()),
+            number: 1,
         },
         target,
         before,
@@ -529,6 +530,7 @@ fn typing() -> Fixture {
                 window: WindowContext {
                     app: Some("Fixture".into()),
                     title: Some(TITLE.into()),
+                    number: 1,
                 },
                 target: Target::Accessibility {
                     role: role.into(),
@@ -554,6 +556,7 @@ fn used() -> Interaction {
         window: WindowContext {
             app: Some("Fixture".into()),
             title: Some("Fixture Canvas".into()),
+            number: 1,
         },
         target: button(Some("Approve")),
         before: Image::Unavailable(NoImage::NotInTime),
@@ -643,6 +646,66 @@ fn every_gesture_is_exported_with_how_far_it_went_and_whether_it_was_cut_short()
         let plain = guide.replace('\\', "");
         assert!(plain.contains(text), "{text}\n{guide}");
     }
+}
+
+#[test]
+fn several_windows_are_told_apart_without_their_titles() {
+    let fixture = Fixture::new(|recording| {
+        let window = |app: &str, number| WindowContext {
+            app: Some(app.into()),
+            title: Some(format!("{TITLE} {number}")),
+            number,
+        };
+        let to = |app, number| {
+            Box::new(WindowUsed {
+                window: window(app, number),
+            })
+        };
+        let click = Interaction {
+            window: window("Browser", 2),
+            ..used()
+        };
+        for (at_ms, action) in [
+            (1000, Action::Click(Box::new(used()))),
+            (2000, Action::WindowChange(to("Browser", 2))),
+            (3000, Action::Click(Box::new(click))),
+            (4000, Action::ScopeChange(to("Fixture", 3))),
+        ] {
+            recording.append(at_ms, action, Vec::new()).unwrap();
+        }
+    });
+    fixture.finish_review();
+    let bundle = fixture.export("bundle").unwrap();
+    assert_sound(&bundle);
+    assert!(!has(&bundle, TITLE));
+    let events = events(&bundle);
+    let used: Vec<_> = events
+        .iter()
+        .map(|event| {
+            let action = &event["action"];
+            let part = |name: &str| action[name].as_str().unwrap().to_owned();
+            let app = action["app"]["text"].as_str().unwrap().to_owned();
+            [part("kind"), app, part("window")]
+        })
+        .collect();
+    let expected = [
+        ["click", "Fixture", "window-1"],
+        ["window-change", "Browser", "window-2"],
+        ["click", "Browser", "window-2"],
+        ["scope-change", "Fixture", "window-3"],
+    ];
+    assert_eq!(used, expected);
+    let workflow = json(&bundle, "workflow.json");
+    for (step, reason) in [(1, "window-change"), (3, "scope-change")] {
+        let evidence = &workflow["steps"][step]["evidence"];
+        assert_eq!(evidence["before"]["reason"], reason);
+        assert_eq!(evidence["after"]["reason"], reason);
+    }
+    let apps = &json(&bundle, "manifest.json")["recording"]["apps"];
+    assert_eq!(*apps, serde_json::json!(["Fixture", "Browser"]));
+    let guide = markdown(&bundle).replace('\\', "");
+    assert!(guide.contains("Change to window-2, in app"), "{guide}");
+    assert!(guide.contains("Another window was added to the recording: window-3"));
 }
 
 #[test]

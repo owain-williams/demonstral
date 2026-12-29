@@ -29,7 +29,7 @@ use objc2_core_graphics::{
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
-use crate::{Found, Guard};
+use crate::{Found, Guard, Selection};
 
 /// Everything the tap asks for: the main and right mouse buttons, movement while one of them is
 /// held, and scrolling. No other movement, and no keyboard event type.
@@ -757,8 +757,9 @@ fn double_click_interval() -> Duration {
 pub struct Observer(Arc<Shared>);
 
 impl Observer {
-    /// Looks up what is used in one window. `handler` decides whether each may be looked at.
-    pub fn start(id: u32, pid: i32, mut handler: Handler) -> Self {
+    /// Looks up what is used in the selected windows. `handler` decides whether each may be
+    /// looked at.
+    pub fn start(selection: Selection, mut handler: Handler) -> Self {
         let shared = Arc::new(Shared::new());
         let (sender, queue) = sync_channel(QUEUE);
         let callback_shared = shared.clone();
@@ -768,7 +769,7 @@ impl Observer {
         let worker_shared = shared.clone();
         let double_click = double_click_interval();
         thread::spawn(move || {
-            let mut guard = Guard::new(id, pid);
+            let mut guard = Guard::new(selection);
             work(
                 &worker_shared,
                 &queue,
