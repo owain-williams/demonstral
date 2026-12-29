@@ -27,6 +27,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
 # Without its default features it cannot load anything from the network.
 jsonschema = { version = "0.68", default-features = false }
+# For tests only: it shows what the libraries would log if the app had a logger.
+log = { version = "0.4", features = ["std"] }
 png = "0.18"
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }

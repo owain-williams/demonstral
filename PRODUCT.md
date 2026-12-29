@@ -32,7 +32,7 @@ Success metrics are undecided.
 - **Category:** agent demonstration workspace.
 - **One-liner:** Show an AI agent how you do a task, one meaningful interaction at a time.
 - **Mechanism:** it captures meaningful actions with contextual evidence rather than hours of idle video. Each step gets intent, an expected outcome, and privacy or approval boundaries before anything is exported.
-- **Local-first** is the stated design intent. It is not yet an implemented or verified property.
+- **Local-first** is the stated design intent. Automated checks show that the app has no code, dependency or system import that opens a connection, and that nothing captured or written gets into its logs. It has not been verified by watching the app during a whole recording and export on a real Mac; `docs/local-only.md` has the procedure.
 
 ## Operating Context
 

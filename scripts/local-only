@@ -1,0 +1,42 @@
+#!/bin/bash
+# Fails if a built binary of Demonstral could reach a network.
+#
+#   scripts/local-only <binary>
+#
+# Looks at what the binary imports from macOS, so it also covers what a dependency does by itself.
+# scripts/bundle runs it on every build. See docs/local-only.md.
+set -euo pipefail
+
+fail() { echo "local-only: $*" >&2; exit 1; }
+
+# System functions that open, accept or look up a connection.
+functions='^_(socket|connect|connectx|bind|listen|accept|sendto|sendmsg|recvfrom|recvmsg|getaddrinfo|gethostby.*|res_.*|DNSService.*|CFSocket.*|CFStreamCreatePair.*|CFReadStreamCreateForHTTP.*|CFHTTP.*|CFHost.*|CFNetService.*|nw_.*|SCNetwork.*|curl_.*|SSL.*)$'
+# Everything linked has to be part of macOS, and none of these.
+libraries='/(CFNetwork|Network|NetworkExtension|WebKit|MultipeerConnectivity|SystemConfiguration)\.framework/|/lib(curl|network|resolv)\.'
+# Objective-C classes and methods are found by name while the app runs, so they are no imports.
+names='NSURLSession|NSURLConnection|NSURLDownload|NSNetService|NSSocketPort|NWConnection|WKWebView|SUUpdater|SPUUpdater|[dD]ataWithContentsOfURL|[sS]tringWithContentsOfURL|initWithContentsOfURL'
+
+# Prints what a binary could reach a network with.
+findings() {
+  local imports linked text
+  imports="$(nm -u "$1" | awk '{ print $NF }')"
+  linked="$(otool -L "$1" | awk '/^\t/ { print $1 }')"
+  text="$(strings -a "$1")"
+  # An empty answer would let everything pass.
+  [[ -n "$imports" && -n "$linked" && -n "$text" ]] || fail "cannot read $1"
+  grep -E "$functions" <<<"$imports" | sort -u | sed 's/^_/imports /' || true
+  grep -E "$libraries" <<<"$linked" | sort -u | sed 's/^/links /' || true
+  grep -vE '^(/System/Library/Frameworks/|/usr/lib/)' <<<"$linked" | sort -u \
+    | sed 's/^/links something that is not part of macOS: /' || true
+  grep -oE "$names" <<<"$text" | sort -u | sed 's/^/names /' || true
+}
+
+[[ $# == 1 && -f "$1" ]] || fail "usage: scripts/local-only <binary>"
+# Shows first that a program that does connect would be noticed.
+control="$(findings /usr/bin/nc)"
+[[ "$control" == *"imports connect"* && "$control" == *"links "*Network.framework* ]] \
+  || fail "cannot tell that /usr/bin/nc uses the network, so this check does not work here"
+
+found="$(findings "$1")"
+[[ -z "$found" ]] || fail "$1 could reach a network:"$'\n'"$found"
+echo "$1 imports nothing that reaches a network"

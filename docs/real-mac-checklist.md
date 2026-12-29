@@ -345,6 +345,18 @@ Record a few clicks in Fixture Controls as under Screenshots, press Stop and pre
 | KV-18 | VoiceOver's own keys do not make the recording suspend or add steps. Note whether Control-Option-Command-P and -R still work, because VoiceOver uses Control-Option itself | not yet verified | | | | |
 | KV-19 | The gaps listed in `docs/accessibility.md` are as described, and there are no others. Note how text fields are read while typing | not yet verified | | | | |
 
+## Local only and logs
+
+Follow [Watch the app for connections](local-only.md#watch-the-app-for-connections). Any network socket is a failure.
+
+| ID | Item | Result | macOS | Machine | Build | Date |
+|---|---|---|---|---|---|---|
+| LO-01 | `./scripts/watch-network` ends with `PASS` after recording, review, preview and all three export formats in one run. Note how often it looked | not yet verified | | | | |
+| LO-02 | The same run includes a remote image in an instruction. The preview shows it as text, and no browser opens | not yet verified | | | | |
+| LO-03 | After that run, searching what macOS logged for the app finds none of the texts, labels and titles | not yet verified | | | | |
+| LO-04 | With Wi-Fi off and no cable, recording, review, preview and all three export formats work the same | not yet verified | | | | |
+| LO-05 | In `~/Library/Logs`, including `DiagnosticReports`, there is no file of Demonstral with any of the texts | not yet verified | | | | |
+
 ## Fixture app
 
 Build and launch with `./scripts/fixture`. The controls are described in [`fixture/README.md`](../fixture/README.md).
