@@ -45,7 +45,7 @@ The code for these exists and has automated tests. Those tests use synthetic rec
 | Local only | Make no network connections and log nothing captured or written; `docs/local-only.md` has the procedure | LO |
 | Long recordings | Stay responsive; `docs/baseline.md` has synthetic figures, which are not performance claims | BL |
 
-A developer probe has tried part of the macOS capture approach; `docs/capture-trial.md` lists what is still unverified. `docs/pilots` has the pilot instructions, and a sample bundle made from synthetic data. `README.md` describes each feature in detail.
+A developer probe has tried part of the macOS capture approach; `docs/capture-trial.md` lists what is still unverified. `docs/pilots` has the pilot instructions, the results in `docs/pilots/results` (none yet), and a sample bundle made from synthetic data. `README.md` describes each feature in detail.
 
 ## Users
 

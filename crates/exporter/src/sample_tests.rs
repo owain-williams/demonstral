@@ -229,6 +229,23 @@ fn the_sample_of_the_pilot_kit_is_sound_and_up_to_date() {
     );
 }
 
+/// The bundles of the pilots that people ran, in `docs/pilots/results`. There can be none. This
+/// checks only the files: whether a recording is real and what an agent understood is for people.
+#[test]
+fn every_bundle_in_the_pilot_results_is_sound_and_not_the_sample() {
+    let sample = json(&committed(), "manifest.json")["workflowId"].clone();
+    let results = committed().join("../../results");
+    for entry in fs::read_dir(results).unwrap() {
+        let bundle = entry.unwrap().path().join("bundle");
+        if !bundle.exists() {
+            continue;
+        }
+        println!("{}", bundle.display());
+        assert_sound(&bundle);
+        assert_ne!(json(&bundle, "manifest.json")["workflowId"], sample);
+    }
+}
+
 #[test]
 #[ignore = "replaces the sample in docs/pilots"]
 fn makes_the_sample() {
