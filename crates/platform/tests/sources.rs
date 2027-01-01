@@ -77,6 +77,13 @@ fn nothing_reads_the_clipboard_field_values_keys_or_the_whole_screen() {
     }
 }
 
+/// Away from the main thread, where the guard runs, its answer can stay the same when another app
+/// becomes active.
+#[test]
+fn nothing_asks_the_workspace_for_the_active_app() {
+    assert_eq!(users("frontmostApplication()"), [] as [PathBuf; 0]);
+}
+
 /// Playing a recording is for review only, so nothing in the app can use another one.
 #[test]
 fn nothing_sends_input_to_another_app() {
