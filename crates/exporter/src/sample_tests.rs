@@ -229,6 +229,54 @@ fn the_sample_of_the_pilot_kit_is_sound_and_up_to_date() {
     );
 }
 
+/// The `bundle` folder of every run in the pilot results. A bundle that failed validation is kept
+/// as evidence in `bundle-invalid` instead. Any other folder in a run is an error, so that a
+/// misspelt name does not go unchecked.
+fn bundles_to_check(results: &Path) -> std::result::Result<Vec<PathBuf>, PathBuf> {
+    let folders = |path: &Path| {
+        let paths = fs::read_dir(path).unwrap().map(|it| it.unwrap().path());
+        paths.filter(|path| path.is_dir()).collect::<Vec<_>>()
+    };
+    let mut bundles = Vec::new();
+    for folder in folders(results).iter().flat_map(|run| folders(run)) {
+        match folder.file_name().unwrap().to_str() {
+            Some("bundle") => bundles.push(folder),
+            Some("bundle-invalid") => {}
+            _ => return Err(folder),
+        }
+    }
+    Ok(bundles)
+}
+
+/// The bundles of the pilots that people ran, in `docs/pilots/results`. There can be none. This
+/// checks only the files: whether a recording is real and what an agent understood is for people.
+#[test]
+fn every_bundle_in_the_pilot_results_is_sound_and_not_the_sample() {
+    let sample = json(&committed(), "manifest.json")["workflowId"].clone();
+    let results = committed().join("../../results");
+    for bundle in bundles_to_check(&results).expect("only bundle and bundle-invalid in a run") {
+        println!("{}", bundle.display());
+        assert_sound(&bundle);
+        assert_ne!(json(&bundle, "manifest.json")["workflowId"], sample);
+    }
+}
+
+#[test]
+fn a_pilot_bundle_that_failed_validation_can_be_kept_but_not_under_another_name() {
+    let results = tempfile::tempdir().unwrap();
+    let folder = |path: &str| {
+        let path = results.path().join(path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    };
+    folder("scenario-1-run-1/bundle-invalid");
+    assert_eq!(bundles_to_check(results.path()), Ok(vec![]));
+    let sound = folder("scenario-1-run-2/bundle");
+    assert_eq!(bundles_to_check(results.path()), Ok(vec![sound]));
+    let misspelt = folder("scenario-1-run-3/bundel");
+    assert_eq!(bundles_to_check(results.path()), Err(misspelt));
+}
+
 #[test]
 #[ignore = "replaces the sample in docs/pilots"]
 fn makes_the_sample() {

@@ -383,7 +383,7 @@ GPUI is pinned to exactly 0.3.0, because it is pre-1.0 and changes between relea
 
 ## Pilots
 
-[`docs/pilots`](docs/pilots/README.md) has what a person needs to try out whether an AI agent understands a bundle, and understands it better than the screenshots alone: three scenarios with their keys, two fixed prompts, a scoring sheet and a sample bundle made from synthetic data. **No pilot has been run yet.**
+[`docs/pilots`](docs/pilots/README.md) has what a person needs to try out whether an AI agent understands a bundle, and understands it better than the screenshots alone: three scenarios with their keys, two fixed prompts, a scoring sheet and a sample bundle made from synthetic data. **No pilot has been run yet**; [`docs/pilots/results`](docs/pilots/results/README.md) has the status and every run.
 
 What a person has and has not tried on a real Mac is recorded in [`docs/real-mac-checklist.md`](docs/real-mac-checklist.md).
 

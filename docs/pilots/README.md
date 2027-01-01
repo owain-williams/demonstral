@@ -1,6 +1,6 @@
 # Pilot kit
 
-Three recordings that show whether an AI agent understands a Demonstral bundle, and whether it understands it better than the screenshots alone. **No pilot has been run yet.** The only bundle here is a [sample](sample/README.md) made from synthetic data, which is not a pilot result.
+Three recordings that show whether an AI agent understands a Demonstral bundle, and whether it understands it better than the screenshots alone. **No pilot has been run yet.** The only bundle here is a [sample](sample/README.md) made from synthetic data, which is not a pilot result. [`results/`](results/README.md) has the status, and is where every run is recorded.
 
 | File | For |
 |---|---|
@@ -10,6 +10,7 @@ Three recordings that show whether an AI agent understands a Demonstral bundle, 
 | [`prompt-bundle.txt`](prompt-bundle.txt), [`prompt-screenshots.txt`](prompt-screenshots.txt) | The two fixed prompts. Only their first paragraph differs |
 | [`scoring-sheet.md`](scoring-sheet.md) | The rules, and a sheet to copy for each answer |
 | [`sample/`](sample/README.md) | A sample bundle with its key and a scored example, to practise on |
+| [`results/`](results/README.md) | The status of the pilots, and what to keep of each run |
 
 Each scenario has its **key**: the goal, inputs, steps, expected results, stop gates and ambiguities that a right answer has. It is fixed before the recording. If it turns out to be wrong, correct it, commit that and start the scenario again; never change it after seeing an answer.
 
@@ -70,4 +71,4 @@ Do this once with `set-a` and `prompt-bundle.txt`, and once with `set-b` and `pr
 
 Copy the sheet in [`scoring-sheet.md`](scoring-sheet.md) for each answer and follow its rules. Practise on the [sample](sample/README.md) first.
 
-Keep every run, also one that failed. If you repeat a set, repeat the other one as often, and give each answer its own sheet.
+Record the run as [`results/README.md`](results/README.md) describes. Keep every run, also one that failed. If you repeat a set, repeat the other one as often, and give each answer its own sheet.
