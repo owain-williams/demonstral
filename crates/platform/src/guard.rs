@@ -21,7 +21,6 @@ use std::{
 
 use demonstral_policy::{Focus, WindowOwnership};
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::NSWorkspace;
 use objc2_application_services::AXError;
 use objc2_core_foundation::{CGPoint, CGRect};
 
@@ -45,11 +44,33 @@ const LOOK_AGAIN: Duration = Duration::from_millis(50);
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     safe fn IsSecureEventInputEnabled() -> u8;
+    fn GetFrontProcess(process: *mut ProcessSerialNumber) -> i16;
+    fn GetProcessPID(process: *const ProcessSerialNumber, pid: *mut i32) -> i32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ProcessSerialNumber {
+    high: u32,
+    low: u32,
 }
 
 /// Whether any app has turned on the system's secure input mode.
 pub fn secure_input() -> bool {
     IsSecureEventInputEnabled() != 0
+}
+
+/// The process ID of the active app. Asks the system each time, from any thread.
+///
+/// `NSWorkspace.frontmostApplication` must not be used for this: away from the main thread it can
+/// go on giving the app that was active when it was first asked.
+fn frontmost_app() -> Option<i32> {
+    let mut process = ProcessSerialNumber::default();
+    let mut pid = 0;
+    // SAFETY: each call only reads and writes the values that it is given.
+    let is_known =
+        unsafe { GetFrontProcess(&mut process) == 0 && GetProcessPID(&process, &mut pid) == 0 };
+    is_known.then_some(pid)
 }
 
 /// Windows with their frames, where those are readable.
@@ -116,8 +137,7 @@ impl Source for Mac {
     }
 
     fn frontmost_app(&self) -> Option<i32> {
-        let front = NSWorkspace::sharedWorkspace().frontmostApplication();
-        front.map(|app| app.processIdentifier())
+        frontmost_app()
     }
 
     fn app_windows(&self) -> Result<Framed<Element>, AXError> {
@@ -510,6 +530,7 @@ mod tests {
         cell::{Cell, RefCell},
         collections::HashMap,
         ops::{Deref, DerefMut},
+        process::Command,
     };
 
     use demonstral_engine::LabelSource;
@@ -539,6 +560,37 @@ mod tests {
             is_on_screen: true,
             title: Some("Synthetic".into()),
         }
+    }
+
+    /// Like the guard, this asks away from the main thread, several times in one process.
+    #[test]
+    #[ignore = "switches between apps, and needs ./scripts/fixture --build-only first"]
+    fn the_active_app_is_followed_from_a_background_thread() {
+        // What macOS itself says, from a new process each time.
+        let expected = || {
+            let run = |arguments: &[&str]| {
+                let output = Command::new("lsappinfo").args(arguments).output().unwrap();
+                String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            };
+            let pid = run(&["info", "-only", "pid", &run(&["front"])]);
+            pid.rsplit('=').next().unwrap().parse::<i32>().ok()
+        };
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/fixture/Demonstral Fixture.app"
+        );
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            for app in ["/System/Library/CoreServices/Finder.app", fixture] {
+                let opened = Command::new("open").arg(app).status().unwrap();
+                assert!(opened.success(), "{app}");
+                thread::sleep(Duration::from_secs(1));
+                let found = thread::spawn(frontmost_app).join().unwrap();
+                assert_eq!(found, expected(), "after switching to {app}");
+                seen.push(found);
+            }
+        }
+        assert_ne!(seen[0], seen[1], "the active app did not change");
     }
 
     #[test]
